@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { type InboxResult, isSandboxExecutionResult } from "@joelclaw/agent-execution";
 import { MACHINES_COLLECTION, writeRunBlob } from "@joelclaw/memory";
+import { resolveRedisEndpoint } from "@joelclaw/queue/src/redis-endpoint";
 import { Hono } from "hono";
 import { getConnInfo } from "hono/bun";
 import { connect as inngestConnect } from "inngest/connect";
@@ -16,6 +17,9 @@ import { webhookApp } from "./webhooks/server";
 // This file reads InboxResult artifacts from ~/.joelclaw/workspace/inbox/
 // which conform to the legacy InboxResult shape. Future work: migrate to
 // SandboxExecutionResult format for full contract alignment.
+
+// Reject invalid socket configuration before booting any worker surfaces.
+resolveRedisEndpoint();
 
 // ── Load webhook secrets from agent-secrets at startup ──────────
 // ADR-0048: Webhook providers read from process.env at verification time.

@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { $ } from "bun";
 import Redis from "ioredis";
 import { MODEL } from "../../../lib/models";
-import { getRedisPort } from "../../../lib/redis";
+import { createRedisClient } from "../../../lib/redis";
 import { emitOtelEvent } from "../../../observability/emit";
 
 const redisClass = Redis as unknown as {
@@ -255,9 +255,7 @@ let _redis: Redis | null = null;
 function getRedis(): Redis {
   if (!_redis) {
     const isTestEnv = process.env.NODE_ENV === "test" || process.env.BUN_TEST === "1";
-    _redis = new Redis({
-      host: process.env.REDIS_HOST ?? "localhost",
-      port: getRedisPort(),
+    _redis = createRedisClient({
       lazyConnect: true,
       retryStrategy: isTestEnv ? () => null : undefined,
     });

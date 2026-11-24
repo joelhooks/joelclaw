@@ -1,4 +1,4 @@
-import { getRedisPort } from "../../lib/redis";
+import { createRedisClient } from "../../lib/redis";
 
 /**
  * NAS soak monitoring for ADR-0088 revisit gate.
@@ -9,7 +9,7 @@ import { getRedisPort } from "../../lib/redis";
  */
 
 import { NAS_NVME_ROOT, NAS_SSH_HOST } from "@joelclaw/endpoint-resolver";
-import Redis from "ioredis";
+import type Redis from "ioredis";
 import { TodoistTaskAdapter } from "../../tasks/adapters/todoist";
 import { inngest } from "../client";
 
@@ -85,9 +85,7 @@ let redisClient: Redis | null = null;
 function getRedis(): Redis {
   if (redisClient) return redisClient;
   const isTest = process.env.NODE_ENV === "test" || process.env.BUN_TEST === "1";
-  redisClient = new Redis({
-    host: process.env.REDIS_HOST ?? "localhost",
-    port: getRedisPort(),
+  redisClient = createRedisClient({
     lazyConnect: true,
     retryStrategy: isTest ? () => null : undefined,
   });

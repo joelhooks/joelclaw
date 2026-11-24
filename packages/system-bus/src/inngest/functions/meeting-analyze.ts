@@ -15,7 +15,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import Redis from "ioredis";
+import { createRedisClient } from "../../lib/redis";
 import { cacheWrap } from "../../lib/cache";
 import { infer } from "../../lib/inference";
 import type { KnowledgeDoc } from "../../lib/typesense";
@@ -371,7 +371,7 @@ export const meetingAnalyze = inngest.createFunction(
 
     // Step 1: Check if already processed
     const alreadyProcessed = await step.run("check-processed", async () => {
-      const redis = new Redis({ host: "localhost", port: 6379, commandTimeout: 5000 });
+      const redis = createRedisClient({ commandTimeout: 5000 }, "loopback");
       try {
         const exists = await redis.sismember(REDIS_KEY_PROCESSED, meetingId);
         return exists === 1;
@@ -498,7 +498,7 @@ export const meetingAnalyze = inngest.createFunction(
 
     // Step 6: Mark as processed
     await step.run("mark-processed", async () => {
-      const redis = new Redis({ host: "localhost", port: 6379, commandTimeout: 5000 });
+      const redis = createRedisClient({ commandTimeout: 5000 }, "loopback");
       try {
         await redis.sadd(REDIS_KEY_PROCESSED, meetingId);
         await redis.expire(REDIS_KEY_PROCESSED, REDIS_TTL_DAYS * 86400);

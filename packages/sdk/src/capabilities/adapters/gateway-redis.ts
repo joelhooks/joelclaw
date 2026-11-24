@@ -3,6 +3,7 @@ import {
   type MessageEventDocument,
   type MessageEventTraceResult,
 } from "@joelclaw/message-event-log"
+import { redisConnectionOptions, resolveRedisEndpoint } from "@joelclaw/queue/src/redis-endpoint"
 import { createChannelDeliveryAudit, emitGatewayOtel } from "@joelclaw/telemetry"
 import { Effect, ParseResult, Schema } from "effect"
 import { type CapabilityPort, capabilityError } from "../contract"
@@ -129,11 +130,15 @@ function normalizeChannel(channel: string | undefined): string {
 
 async function connectRedis(): Promise<RedisClient> {
   const Redis = (await import("ioredis")).default
-  const configuredHost = (process.env.REDIS_HOST ?? "127.0.0.1").trim()
-  const host = configuredHost === "localhost" ? "127.0.0.1" : configuredHost
+  const endpoint = resolveRedisEndpoint(process.env, (env) => {
+    const configuredHost = (env.REDIS_HOST ?? "127.0.0.1").trim()
+    return {
+      host: configuredHost === "localhost" ? "127.0.0.1" : configuredHost,
+      port: Number.parseInt(env.REDIS_PORT ?? "6379", 10),
+    }
+  })
   const redis = new Redis({
-    host,
-    port: Number.parseInt(process.env.REDIS_PORT ?? "6379", 10),
+    ...redisConnectionOptions(endpoint),
     lazyConnect: true,
     enableOfflineQueue: false,
     maxRetriesPerRequest: 1,

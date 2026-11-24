@@ -9,7 +9,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import Redis from "ioredis";
+import { createRedisClient } from "../../lib/redis";
 import { inngest } from "../client";
 import type { GatewayContext } from "../middleware/gateway";
 import { meetingAnalyze } from "./meeting-analyze";
@@ -78,7 +78,7 @@ function listMeetings(range: string, start?: string, end?: string): MeetingSumma
 }
 
 async function getAlreadyProcessed(): Promise<Set<string>> {
-  const redis = new Redis({ host: "localhost", port: 6379, commandTimeout: 5000 });
+  const redis = createRedisClient({ commandTimeout: 5000 }, "loopback");
   try {
     const members = await redis.smembers(REDIS_KEY_PROCESSED);
     return new Set(members);
@@ -114,7 +114,7 @@ export const granolaBackfill = inngest.createFunction(
 
     // Step 1: Get already processed IDs
     const processed = await step.run("get-processed", async (): Promise<string[]> => {
-      const redis = new Redis({ host: "localhost", port: 6379, commandTimeout: 5000 });
+      const redis = createRedisClient({ commandTimeout: 5000 }, "loopback");
       try {
         return await redis.smembers(REDIS_KEY_PROCESSED);
       } catch {

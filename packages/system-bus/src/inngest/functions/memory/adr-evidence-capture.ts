@@ -1,5 +1,5 @@
-import Redis from "ioredis";
-import { getRedisPort } from "../../../lib/redis";
+import type Redis from "ioredis";
+import { createRedisClient } from "../../../lib/redis";
 import * as typesense from "../../../lib/typesense";
 import { emitOtelEvent } from "../../../observability/emit";
 import { inngest } from "../../client";
@@ -44,9 +44,7 @@ let redisClient: Redis | null = null;
 function getRedisClient(): Redis {
   if (!redisClient) {
     const isTestEnv = process.env.NODE_ENV === "test" || process.env.BUN_TEST === "1";
-    redisClient = new Redis({
-      host: process.env.REDIS_HOST ?? "localhost",
-      port: getRedisPort(),
+    redisClient = createRedisClient({
       lazyConnect: true,
       retryStrategy: isTestEnv ? () => null : undefined,
     });
