@@ -1,19 +1,38 @@
 import { describe, expect, test } from "bun:test";
 import fc from "fast-check";
 import { backoffMs, decide, MAX_BACKOFF_MS } from "../src/decide";
-import { STEPS, type CellEvent, type OwedMarkerState, type RunState, type Step } from "../src/types";
+import {
+  STEPS,
+  type CellEvent,
+  type OwedMarkerState,
+  type RunState,
+  type Step,
+} from "../src/types";
 import { capturedPayload, OBSERVED_APPENDED, SOURCE } from "./fixtures";
 
 const attempts = fc.oneof(fc.nat(16), fc.nat(Number.MAX_SAFE_INTEGER - 2));
 const now = fc.nat(Number.MAX_SAFE_INTEGER - MAX_BACKOFF_MS);
-const step = fc.constantFrom(...STEPS);
-const failure = fc.record({
+const stepArb = fc.constantFrom(...STEPS);
+const failureArb = fc.record({
   class: fc.constantFrom("transient" as const, "deterministic" as const),
   reason: fc.string(),
 });
 
+const eventArb = fc.oneof(
+  fc.record({ type: fc.constant("captured" as const), writer: fc.boolean() }),
+  fc.record({
+    type: fc.constant("step_succeeded" as const),
+    step: fc.constant("append" as const),
+    mode: fc.constantFrom("cell" as const, "shadow" as const),
+  }),
+  fc.constant({ type: "step_succeeded", step: "otel" } as const),
+  fc.record({ type: fc.constant("step_failed" as const), step: stepArb, failure: failureArb }),
+  fc.constant({ type: "replayed" } as const),
+);
+
 const inputs = fc
   .record({
+    event: eventArb,
     runId: fc.uuid(),
     sourceIdentity: fc.option(fc.constant(SOURCE), { nil: undefined }),
     at: now,
@@ -22,7 +41,7 @@ const inputs = fc
     hasVerdict: fc.boolean(),
     markers: fc.uniqueArray(
       fc.tuple(
-        step,
+        stepArb,
         fc.record({ attempts, state: fc.constantFrom("owed" as const, "dead" as const) }),
       ),
       { selector: ([key]) => key, maxLength: STEPS.length },
@@ -39,13 +58,20 @@ const inputs = fc
       duration_ms: fc.nat(),
     }),
   })
-  .chain((sample) => {
+  .map((sample) => {
     const { runId, at } = sample;
-    const payload = capturedPayload(runId, { source_identity: sample.sourceIdentity });
+    const payload = capturedPayload(
+      runId,
+      sample.sourceIdentity === undefined ? {} : { source_identity: sample.sourceIdentity },
+    );
     const observation = { ...OBSERVED_APPENDED, ...sample.observation };
     const state: RunState = {
       captured: sample.alreadyCaptured
-        ? { payload, session_key: payload.source_identity ?? runId, writer: sample.writer }
+        ? {
+            payload,
+            session_key: payload.source_identity ?? runId,
+            ...(sample.writer === undefined ? {} : { writer: sample.writer }),
+          }
         : null,
       owed: new Map(sample.markers),
       verdict: sample.hasVerdict
@@ -53,31 +79,37 @@ const inputs = fc
         : null,
       otelPending: new Set(sample.pending),
     };
-    return fc
-      .oneof(
-        fc.boolean().map((writer): CellEvent => ({ type: "captured", payload, at, writer })),
-        fc.constantFrom("cell" as const, "shadow" as const).map((mode): CellEvent => ({
-          type: "step_succeeded",
-          step: "append",
-          run_id: runId,
-          observation,
-          at,
-          mode,
-        })),
-        fc.constant<CellEvent>({ type: "step_succeeded", step: "otel", run_id: runId, at }),
-        fc.tuple(step, failure).map(([step, failure]): CellEvent => ({
-          type: "step_failed",
-          step,
-          run_id: runId,
-          failure,
-          at,
-        })),
-        fc.constant<CellEvent>({ type: "replayed", run_id: runId, at }),
-      )
-      .map((event) => ({ state, event }));
+    const shape = sample.event;
+    const event: CellEvent =
+      shape.type === "captured"
+        ? { ...shape, payload, at }
+        : shape.type === "step_succeeded" && shape.step === "append"
+          ? { ...shape, run_id: runId, observation, at }
+          : { ...shape, run_id: runId, at };
+    return { state, event };
   });
 
 const runs = { numRuns: 250 };
+
+const owedFailureInputs = fc.tuple(stepArb, attempts, now);
+
+function owedFailure(key: Step, previous: number, at: number) {
+  const runId = "run";
+  const state: RunState = {
+    captured: { session_key: runId, payload: capturedPayload(runId), writer: true },
+    owed: new Map([[key, { state: "owed", attempts: previous }]]),
+    verdict: null,
+    otelPending: new Set(),
+  };
+  const event = {
+    type: "step_failed",
+    run_id: runId,
+    step: key,
+    failure: { class: "transient", reason: "busy" },
+    at,
+  } satisfies CellEvent;
+  return { state, event };
+}
 
 describe("capture-cell backoff properties", () => {
   test("delay never decreases between successive attempts", () => {
@@ -91,11 +123,14 @@ describe("capture-cell backoff properties", () => {
 
   test("delay stays between zero and the cap", () => {
     fc.assert(
-      fc.property(attempts.map((previous) => previous + 1), (attempt) => {
-        const delay = backoffMs(attempt);
-        expect(delay).toBeGreaterThanOrEqual(0);
-        expect(delay).toBeLessThanOrEqual(MAX_BACKOFF_MS);
-      }),
+      fc.property(
+        attempts.map((previous) => previous + 1),
+        (attempt) => {
+          const delay = backoffMs(attempt);
+          expect(delay).toBeGreaterThanOrEqual(0);
+          expect(delay).toBeLessThanOrEqual(MAX_BACKOFF_MS);
+        },
+      ),
       runs,
     );
   });
@@ -104,23 +139,25 @@ describe("capture-cell backoff properties", () => {
 describe("capture-cell decide properties", () => {
   test("returns the same decision for equal inputs without throwing or mutating them", () => {
     fc.assert(
-      fc.property(inputs, ({ state, event }) => {
-        const before = structuredClone({ state, event });
-        const first = decide(state, event);
-        expect(Array.isArray(first.facts)).toBe(true);
-        expect(Array.isArray(first.owed)).toBe(true);
-        expect({ state, event }).toEqual(before);
-        const equal = structuredClone(before);
-        expect(decide(equal.state, equal.event)).toEqual(first);
-        expect(equal).toEqual(before);
+      fc.property(inputs, (input) => {
+        const first = structuredClone(input);
+        const second = structuredClone(input);
+        const decision = decide(first.state, first.event);
+        expect(Array.isArray(decision.facts)).toBe(true);
+        expect(Array.isArray(decision.owed)).toBe(true);
+        expect(first).toEqual(input);
+        const snapshot = structuredClone(decision);
+        expect(decide(second.state, second.event)).toEqual(snapshot);
+        expect(second).toEqual(input);
       }),
       runs,
     );
   });
 
-  test("late step outcomes never reschedule a dead or settled marker", () => {
+  test("late step outcomes make no changes for a dead or settled marker", () => {
+    const terminal = fc.tuple(stepArb, fc.boolean(), attempts, now, failureArb, fc.boolean());
     fc.assert(
-      fc.property(step, fc.boolean(), attempts, now, failure, (key, dead, previous, at, failure) => {
+      fc.property(terminal, ([key, dead, previous, at, failure, hasVerdict]) => {
         // The store represents a settled step by deleting its marker. An explicit
         // replay (or a shadow-to-writer adoption) can legitimately revive it.
         const runId = "run";
@@ -129,17 +166,29 @@ describe("capture-cell decide properties", () => {
         const state: RunState = {
           captured: { session_key: runId, payload: capturedPayload(runId), writer: true },
           owed,
-          verdict: null,
-          otelPending: new Set(),
+          verdict: hasVerdict
+            ? { ...OBSERVED_APPENDED, run_id: runId, verdict: "appended", decided_at: at }
+            : null,
+          otelPending: new Set(["append"]),
         };
         const outcome: CellEvent =
           key === "append"
-            ? { type: "step_succeeded", step: key, run_id: runId, at, observation: OBSERVED_APPENDED }
+            ? {
+                type: "step_succeeded",
+                step: key,
+                run_id: runId,
+                at,
+                observation: OBSERVED_APPENDED,
+              }
             : { type: "step_succeeded", step: key, run_id: runId, at };
-        expect(decide(state, outcome).owed).toEqual([]);
+        const before = structuredClone(state);
+        const noChanges = { facts: [], owed: [] };
+        expect(decide(state, outcome)).toEqual(noChanges);
+        expect(state).toEqual(before);
         expect(
-          decide(state, { type: "step_failed", step: key, run_id: runId, at, failure }).owed,
-        ).toEqual([]);
+          decide(state, { type: "step_failed", step: key, run_id: runId, at, failure }),
+        ).toEqual(noChanges);
+        expect(state).toEqual(before);
       }),
       runs,
     );
@@ -163,9 +212,27 @@ describe("capture-cell decide properties", () => {
 
   test("scheduled work is never due before the event", () => {
     fc.assert(
-      fc.property(inputs, ({ state, event }) => {
-        for (const change of decide(state, event).owed) {
-          if ("next_at" in change) expect(change.next_at).toBeGreaterThanOrEqual(event.at);
+      fc.property(owedFailureInputs, ([key, previous, at]) => {
+        const { state, event } = owedFailure(key, previous, at);
+        const { run_id } = event;
+        const decisions = [
+          decide(state, event),
+          decide(state, { type: "replayed", run_id, at }),
+          decide(
+            { ...state, owed: new Map(), captured: null },
+            {
+              type: "captured",
+              payload: capturedPayload(run_id),
+              at,
+            },
+          ),
+        ];
+        for (const { owed } of decisions) {
+          expect(owed.length).toBeGreaterThan(0);
+          for (const change of owed) {
+            if (!("next_at" in change)) throw new Error(`Expected scheduling, got ${change.kind}`);
+            expect(change.next_at).toBeGreaterThanOrEqual(at);
+          }
         }
       }),
       runs,
@@ -174,29 +241,17 @@ describe("capture-cell decide properties", () => {
 
   test("a transient failure consumes exactly one attempt and uses its delay", () => {
     fc.assert(
-      fc.property(step, attempts, now, (key, previous, at) => {
-        const runId = "run";
-        const state: RunState = {
-          captured: { session_key: runId, payload: capturedPayload(runId) },
-          owed: new Map([[key, { state: "owed", attempts: previous }]]),
-          verdict: null,
-          otelPending: new Set(),
-        };
-        const result = decide(state, {
-          type: "step_failed",
-          run_id: runId,
-          step: key,
-          failure: { class: "transient", reason: "busy" },
-          at,
-        });
+      fc.property(owedFailureInputs, ([key, previous, at]) => {
+        const { state, event } = owedFailure(key, previous, at);
+        const result = decide(state, event);
         expect(result.owed).toEqual([
           {
             kind: "retry",
-            run_id: runId,
-            step: key,
+            run_id: event.run_id,
+            step: event.step,
             attempts: previous + 1,
-            next_at: at + backoffMs(previous + 1),
-            reason: "busy",
+            next_at: event.at + backoffMs(previous + 1),
+            reason: event.failure.reason,
           },
         ]);
       }),
