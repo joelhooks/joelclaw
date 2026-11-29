@@ -167,7 +167,7 @@ describe("drain", () => {
     expect(collectAlerts(h.db, now + 1)).toEqual([]);
   });
 
-  test("exhausted transient failures keep the run and marker, alert once, and replay", async () => {
+  test("exhausted transient failures retain the run and alert once per death, even after replay", async () => {
     let busy = true;
     const h = harness({
       appendStep: () => {
@@ -178,29 +178,30 @@ describe("drain", () => {
     const payload = capturedPayload("exhausted-run");
     h.capture(payload);
     let now = 1_000;
-    for (let attempt = 1; attempt < MAX_ATTEMPTS; attempt += 1) {
+    const expectedAlert =
+      "capture-cell dead: run exhausted-run step append: transient failure exhausted after 100 attempts: SQLITE_BUSY: database is locked. Revive with: capture-cell replay exhausted-run";
+    for (let cycle = 0; cycle < 2; cycle += 1) {
+      for (let attempt = 1; attempt < MAX_ATTEMPTS; attempt += 1) {
+        await h.drain.settle();
+        const delay = backoffMs(attempt);
+        h.advance(delay);
+        now += delay;
+      }
       await h.drain.settle();
-      const delay = backoffMs(attempt);
-      h.advance(delay);
-      now += delay;
-    }
-    await h.drain.settle();
-    const dead = readRunState(h.db, payload.run_id);
-    expect(dead.captured?.payload).toEqual(payload);
-    expect(h.owed()).toEqual([
-      { run_id: payload.run_id, step: "append", state: "dead", attempts: MAX_ATTEMPTS },
-    ]);
-    expect(readHealth(h.db, now)).toMatchObject({ depth: 0, dead: 1 });
-    expect(collectAlerts(h.db, now)).toEqual([
-      expect.stringContaining("capture-cell dead: run exhausted-run step append:"),
-    ]);
-    expect(collectAlerts(h.db, now)).toEqual([]);
+      expect(readRunState(h.db, payload.run_id).captured?.payload).toEqual(payload);
+      expect(h.owed()).toEqual([
+        { run_id: payload.run_id, step: "append", state: "dead", attempts: MAX_ATTEMPTS },
+      ]);
+      expect(readHealth(h.db, now)).toMatchObject({ depth: 0, dead: 1 });
+      expect(collectAlerts(h.db, now)).toEqual([expectedAlert]);
+      expect(collectAlerts(h.db, now)).toEqual([]);
 
-    expect(replay(h.db, payload.run_id, now)).toBe(true);
-    expect(readRunState(h.db, payload.run_id).owed.get("append")).toEqual({
-      state: "owed",
-      attempts: 0,
-    });
+      expect(replay(h.db, payload.run_id, now)).toBe(true);
+      expect(readRunState(h.db, payload.run_id).owed.get("append")).toEqual({
+        state: "owed",
+        attempts: 0,
+      });
+    }
     busy = false;
     await h.drain.settle();
     h.drain.stop();

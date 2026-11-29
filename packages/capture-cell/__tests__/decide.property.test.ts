@@ -275,7 +275,7 @@ describe("capture-cell decide properties", () => {
                 run_id: runId,
                 step,
                 attempts: previous + 1,
-                reason: event.failure.reason,
+                reason: `transient failure exhausted after ${previous + 1} attempts: ${event.failure.reason}`,
                 replay: `capture-cell replay ${runId}`,
                 at,
               },

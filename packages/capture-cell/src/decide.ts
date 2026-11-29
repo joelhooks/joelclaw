@@ -212,7 +212,10 @@ function decideFailed(
       run_id: runId,
       step,
       attempts,
-      reason: failure.reason,
+      reason:
+        failure.class === "transient"
+          ? `transient failure exhausted after ${attempts} attempts: ${failure.reason}`
+          : failure.reason,
       replay: replayCommand(runId),
       at,
     },

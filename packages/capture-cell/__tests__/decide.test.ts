@@ -294,6 +294,14 @@ describe("decide", () => {
     expect(backoffMs(MAX_ATTEMPTS - 1)).toBe(MAX_BACKOFF_MS);
   });
 
+  test("backoff totals 7h 38m 31s before the final attempt", () => {
+    let totalMs = 0;
+    for (let attempt = 1; attempt < MAX_ATTEMPTS; attempt += 1) {
+      totalMs += backoffMs(attempt);
+    }
+    expect(totalMs).toBe((7 * 3_600 + 38 * 60 + 31) * 1_000);
+  });
+
   test("replay revives a dead marker and re-owes a settled one", () => {
     const dead = stateWith({
       ...capturedState,
