@@ -97,6 +97,8 @@ wzrrd publish --file ./site --slug demo
 
 Projects can add `wzrrd.config.json` with `site.slug` and `publish.source` so agents can run `wzrrd publish` without guessing. Schema: `https://wzrrd.sh/schema/config.json`.
 
+- `joel/gdoc-review-mdsvx`: static document review with nested tabs, quote-linked comments, and copyable notes. Run `wzrrd init --template joel/gdoc-review-mdsvx --slug <slug> --title "<title>"`, edit `src/lib/review.json` with shareable content, then build and publish `./build` without `--index`.
+
 ## Safety defaults
 
 - The CLI is non-interactive by default for agents.
