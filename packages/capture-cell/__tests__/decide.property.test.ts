@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import fc from "fast-check";
-import { backoffMs, decide, MAX_BACKOFF_MS } from "../src/decide";
+import { backoffMs, decide, MAX_ATTEMPTS, MAX_BACKOFF_MS } from "../src/decide";
 import {
   STEPS,
   type CellEvent,
@@ -91,10 +91,9 @@ const inputs = fc
 
 const runs = { numRuns: 250 };
 
-const owedFailureInputs = fc.tuple(stepArb, attempts, now);
+const retryableFailureInputs = fc.tuple(stepArb, fc.nat(MAX_ATTEMPTS - 2), now);
 
-function owedFailure(key: Step, previous: number, at: number) {
-  const runId = "run";
+function owedFailure(key: Step, previous: number, at: number, runId = "run") {
   const state: RunState = {
     captured: { session_key: runId, payload: capturedPayload(runId), writer: true },
     owed: new Map([[key, { state: "owed", attempts: previous }]]),
@@ -212,7 +211,7 @@ describe("capture-cell decide properties", () => {
 
   test("scheduled work is never due before the event", () => {
     fc.assert(
-      fc.property(owedFailureInputs, ([key, previous, at]) => {
+      fc.property(retryableFailureInputs, ([key, previous, at]) => {
         const { state, event } = owedFailure(key, previous, at);
         const { run_id } = event;
         const decisions = [
@@ -239,21 +238,50 @@ describe("capture-cell decide properties", () => {
     );
   });
 
-  test("a transient failure consumes exactly one attempt and uses its delay", () => {
+  test("below the cap, a transient failure consumes exactly one attempt and uses its delay", () => {
     fc.assert(
-      fc.property(owedFailureInputs, ([key, previous, at]) => {
+      fc.property(retryableFailureInputs, ([key, previous, at]) => {
         const { state, event } = owedFailure(key, previous, at);
-        const result = decide(state, event);
-        expect(result.owed).toEqual([
-          {
-            kind: "retry",
-            run_id: event.run_id,
-            step: event.step,
-            attempts: previous + 1,
-            next_at: event.at + backoffMs(previous + 1),
-            reason: event.failure.reason,
-          },
-        ]);
+        expect(decide(state, event)).toEqual({
+          facts: [],
+          owed: [
+            {
+              kind: "retry",
+              run_id: event.run_id,
+              step: event.step,
+              attempts: previous + 1,
+              next_at: event.at + backoffMs(previous + 1),
+              reason: event.failure.reason,
+            },
+          ],
+        });
+      }),
+      runs,
+    );
+  });
+
+  test("at or above the cap, a transient failure marks the same step dead without scheduling", () => {
+    const overCap = fc.integer({ min: MAX_ATTEMPTS, max: Number.MAX_SAFE_INTEGER - 2 });
+    fc.assert(
+      fc.property(stepArb, overCap, now, fc.uuid(), (step, over, at, runId) => {
+        for (const previous of [MAX_ATTEMPTS - 1, over]) {
+          const { state, event } = owedFailure(step, previous, at, runId);
+          // The dead owed change retains the row and is the existing alert's input.
+          expect(decide(state, event)).toEqual({
+            facts: [],
+            owed: [
+              {
+                kind: "dead",
+                run_id: runId,
+                step,
+                attempts: previous + 1,
+                reason: event.failure.reason,
+                replay: `capture-cell replay ${runId}`,
+                at,
+              },
+            ],
+          });
+        }
       }),
       runs,
     );
