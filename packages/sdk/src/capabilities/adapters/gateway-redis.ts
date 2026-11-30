@@ -315,7 +315,24 @@ export const gatewayRedisNotifyAdapter: CapabilityPort<typeof commands> = {
           const priority = args.priority ?? "normal"
           const normalizedChannel = normalizeChannel(args.channel)
           const type = args.type?.trim() || "notify.message"
-          const source = args.source?.trim() || "cli/notify"
+          const source = args.source?.trim() || "cli/notify";
+          if (process.env.JOELCLAW_GATEWAY_ENABLED !== "1") {
+            void emitGatewayOtel({
+              level: "warn",
+              source: "cli",
+              component: "notify",
+              action: "channel.delivery.gateway_retired",
+              success: false,
+              metadata: { source, producer: args.source ?? null },
+            });
+            return yield* Effect.fail(
+              capabilityError(
+                "GATEWAY_RETIRED",
+                "The gateway was removed on 10-02. No notification was queued.",
+                "Send alerts to the owning desk over Rat King. Only for messages addressed to Joel, use dark-wizard's `scripts/message-shitrat.mjs`.",
+              ),
+            );
+          }
           const message = args.message.trim()
 
           if (message.length === 0) {
@@ -380,7 +397,7 @@ export const gatewayRedisNotifyAdapter: CapabilityPort<typeof commands> = {
                 `Failed to resolve notify targets: ${String(error)}`,
                 "Check Redis gateway session state with `joelclaw gateway status`."
               ),
-          })
+          }).pipe(Effect.onError(() => Effect.promise(() => redis.quit().catch(() => {}))));
 
           const targetLists = targets.map(queueKey)
           const targetNotifyChannels = targets.map(notifyKey)

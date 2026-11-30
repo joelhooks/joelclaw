@@ -194,8 +194,16 @@ test("worker and Redis-using callback subprocesses use only the configured Unix 
     expect(unix.accepted).toBe(2);
     const cliArgs = ["--preload", preload, cli];
     expect(await run([...cliArgs, "loop", "status"], socketEnv, dir)).toContain("no loops in Redis");
-    expect(await run([...cliArgs, "notify", "send", "socket test", "--event-id", eventId], socketEnv, dir))
-      .toContain(eventId);
+    expect(
+      await run(
+        [...cliArgs, "notify", "send", "socket test", "--event-id", eventId],
+        {
+          ...socketEnv,
+          JOELCLAW_GATEWAY_ENABLED: "1",
+        },
+        dir,
+      ),
+    ).toContain(eventId);
     expect(await run([...cliArgs, "notify", "wait", eventId, "--source", "socket-test", "--timeout", "1s"], socketEnv, dir))
       .toContain("fake-receipt");
     await run(["--preload", preload, "-e", `
