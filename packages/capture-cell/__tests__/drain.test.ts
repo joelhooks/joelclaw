@@ -2,9 +2,10 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { collectAlerts } from "../src/alerts";
 import { walCheckFor } from "../src/cell";
+import { backoffMs, MAX_ATTEMPTS } from "../src/decide";
 import { createDrain, type DrainDeps, type WalCheck } from "../src/drain";
 import { BlobUnreadableError } from "../src/failure";
-import { fold, openOutbox, readHealth, replay } from "../src/outbox";
+import { fold, openOutbox, readHealth, readRunState, replay } from "../src/outbox";
 import { shadowAppend } from "../src/shadow-append";
 import type { AppendObservation, CapturedPayload } from "../src/types";
 import { capturedPayload, OBSERVED_APPENDED, SOURCE, tempRoot } from "./fixtures";
@@ -144,7 +145,7 @@ describe("drain", () => {
     expect(h.shipped.map((event) => event.id)).toEqual(["capture-cell:r1:append"]);
   });
 
-  test("a transient failure never goes dead and trips the age alert once", async () => {
+  test("transient failures below the cap trip the age alert once", async () => {
     const h = harness({
       appendStep: () => {
         throw Object.assign(new Error("disk I/O error"), { code: "SQLITE_IOERR" });
@@ -164,6 +165,49 @@ describe("drain", () => {
     expect(alerts).toHaveLength(1);
     expect(alerts[0]).toContain("capture-cell stalled");
     expect(collectAlerts(h.db, now + 1)).toEqual([]);
+  });
+
+  test("exhausted transient failures retain the run and alert once per death, even after replay", async () => {
+    let busy = true;
+    const h = harness({
+      appendStep: () => {
+        if (busy) throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+        return OBSERVED_APPENDED;
+      },
+    });
+    const payload = capturedPayload("exhausted-run");
+    h.capture(payload);
+    let now = 1_000;
+    const expectedAlert =
+      "capture-cell dead: run exhausted-run step append: transient failure exhausted after 100 attempts: SQLITE_BUSY: database is locked. Revive with: capture-cell replay exhausted-run";
+    for (let cycle = 0; cycle < 2; cycle += 1) {
+      for (let attempt = 1; attempt < MAX_ATTEMPTS; attempt += 1) {
+        await h.drain.settle();
+        const delay = backoffMs(attempt);
+        h.advance(delay);
+        now += delay;
+      }
+      await h.drain.settle();
+      expect(readRunState(h.db, payload.run_id).captured?.payload).toEqual(payload);
+      expect(h.owed()).toEqual([
+        { run_id: payload.run_id, step: "append", state: "dead", attempts: MAX_ATTEMPTS },
+      ]);
+      expect(readHealth(h.db, now)).toMatchObject({ depth: 0, dead: 1 });
+      expect(collectAlerts(h.db, now)).toEqual([expectedAlert]);
+      expect(collectAlerts(h.db, now)).toEqual([]);
+
+      expect(replay(h.db, payload.run_id, now)).toBe(true);
+      expect(readRunState(h.db, payload.run_id).owed.get("append")).toEqual({
+        state: "owed",
+        attempts: 0,
+      });
+    }
+    busy = false;
+    await h.drain.settle();
+    h.drain.stop();
+    expect(h.owed()).toEqual([]);
+    expect(h.shipped.map((event) => event.id)).toEqual(["capture-cell:exhausted-run:append"]);
+    h.db.close();
   });
 
   test("the WAL stop pauses shadow reads, records why, and resumes", async () => {
