@@ -1,4 +1,4 @@
-import { getRedisClient, getRedisPort } from "../../lib/redis";
+import { createRedisClient, getRedisClient } from "../../lib/redis";
 
 /**
  * System health check — ping core services.
@@ -19,7 +19,6 @@ import {
   resolveEndpoint,
   summarizeSkippedCandidates,
 } from "@joelclaw/endpoint-resolver";
-import Redis from "ioredis";
 import { pushNotification, pushSystemStatus } from "../../lib/convex";
 import * as typesense from "../../lib/typesense";
 import { emitOtelEvent } from "../../observability/emit";
@@ -628,13 +627,9 @@ function summarizeEvidenceForOtel(
 }
 
 async function warnOtelGapViaEvents(
-  redisHost: string,
-  redisPort: number,
   payload: HealthSelfHealingRequest & { attempt: number },
 ): Promise<void> {
-  const redis = new Redis({
-    host: redisHost,
-    port: redisPort,
+  const redis = createRedisClient({
     lazyConnect: true,
     connectTimeout: 3_000,
   });
@@ -695,7 +690,7 @@ async function checkKubernetes(options?: K8sHealthProbeOptions): Promise<Service
 }
 
 async function checkRedis(): Promise<ServiceStatus> {
-  const redis = new Redis({ host: "localhost", port: 6379, lazyConnect: true, connectTimeout: 3000 });
+  const redis = createRedisClient({ lazyConnect: true, connectTimeout: 3000 }, "loopback");
   redis.on("error", () => {});
   try {
     const pong = await redis.ping();
@@ -1420,10 +1415,7 @@ export const checkSystemHealth = inngest.createFunction(
     );
 
     if (!otelHealthResult.stored) {
-      const otelRedisPort = getRedisPort();
       await warnOtelGapViaEvents(
-        process.env.REDIS_HOST ?? "localhost",
-        otelRedisPort,
         {
           sourceFunction: "system/check-system-health",
           targetComponent: "otel_events",
@@ -1838,12 +1830,7 @@ export const checkSystemHealth = inngest.createFunction(
 
       await withTiming(stepDurationsMs, "signals.emit-memory-write-gate-drift", async () =>
         step.run("emit-memory-write-gate-drift", async () => {
-          const redis = new Redis({
-            host: "localhost",
-            port: 6379,
-            lazyConnect: true,
-            connectTimeout: 3000,
-          });
+          const redis = createRedisClient({ lazyConnect: true, connectTimeout: 3000 }, "loopback");
           redis.on("error", (e) => console.error("[write-gate-drift] redis error:", e));
 
           try {

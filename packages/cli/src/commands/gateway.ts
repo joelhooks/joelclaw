@@ -1,6 +1,7 @@
 import { execSync } from "node:child_process"
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import { Args, Command, Options } from "@effect/cli"
+import { redisConnectionOptions, resolveRedisEndpoint } from "@joelclaw/queue/src/redis-endpoint"
 import { Console, Effect } from "effect"
 import { executeCapabilityCommand } from "../capabilities/runtime"
 import { type NextAction, respond, respondError } from "../response"
@@ -19,13 +20,19 @@ type OptionalText = { _tag: "Some"; value: string } | { _tag: "None" }
 
 // ── Helpers ──────────────────────────────────────────────────────────
 
+function gatewayRedisConnectionOptions() {
+  return redisConnectionOptions(resolveRedisEndpoint(process.env, (env) => ({
+    host: env.REDIS_HOST ?? "localhost",
+    port: parseInt(env.REDIS_PORT ?? "6379", 10),
+  })))
+}
+
 function makeRedis() {
   return Effect.tryPromise({
     try: async () => {
       const Redis = (await import("ioredis")).default
       const redis = new Redis({
-        host: process.env.REDIS_HOST ?? "localhost",
-        port: parseInt(process.env.REDIS_PORT ?? "6379", 10),
+        ...gatewayRedisConnectionOptions(),
         lazyConnect: true,
         connectTimeout: 3000,
         commandTimeout: 5000,
@@ -222,8 +229,7 @@ async function inspectGatewayRedisStatus(): Promise<{
   try {
     const Redis = (await import("ioredis")).default
     redis = new Redis({
-      host: process.env.REDIS_HOST ?? "localhost",
-      port: parseInt(process.env.REDIS_PORT ?? "6379", 10),
+      ...gatewayRedisConnectionOptions(),
       lazyConnect: true,
       connectTimeout: 3000,
       commandTimeout: 5000,

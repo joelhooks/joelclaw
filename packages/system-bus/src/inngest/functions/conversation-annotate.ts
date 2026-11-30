@@ -2,9 +2,9 @@ import { execSync } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import Redis from "ioredis";
+import type Redis from "ioredis";
 import { infer } from "../../lib/inference";
-import { getRedisPort } from "../../lib/redis";
+import { createRedisClient } from "../../lib/redis";
 import { emitOtelEvent } from "../../observability/emit";
 import { inngest } from "../client";
 import { pushGatewayEvent } from "./agent-loop/utils";
@@ -179,9 +179,7 @@ function normalizeUrgency(value: unknown): ConversationAnnotationSummary["urgenc
 function getRedis(): Redis {
   if (redisClient) return redisClient;
   const isTest = process.env.NODE_ENV === "test" || process.env.BUN_TEST === "1";
-  redisClient = new Redis({
-    host: process.env.REDIS_HOST ?? "localhost",
-    port: getRedisPort(),
+  redisClient = createRedisClient({
     lazyConnect: true,
     retryStrategy: isTest ? () => null : undefined,
   });

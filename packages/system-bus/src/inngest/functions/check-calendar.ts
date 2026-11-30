@@ -1,4 +1,4 @@
-import { getRedisPort } from "../../lib/redis";
+import { createRedisClient } from "../../lib/redis";
 
 /**
  * Calendar check — surface today's events for context.
@@ -6,7 +6,7 @@ import { getRedisPort } from "../../lib/redis";
  * Only notifies gateway once per 4 hours with today's schedule.
  */
 
-import Redis from "ioredis";
+import type Redis from "ioredis";
 import { getCurrentTasks, hasTaskMatching } from "../../tasks";
 import { inngest } from "../client";
 import { pushGatewayEvent } from "./agent-loop/utils";
@@ -19,9 +19,7 @@ let redisClient: Redis | null = null;
 function getRedis(): Redis {
   if (redisClient) return redisClient;
   const isTest = process.env.NODE_ENV === "test" || process.env.BUN_TEST === "1";
-  redisClient = new Redis({
-    host: process.env.REDIS_HOST ?? "localhost",
-    port: getRedisPort(),
+  redisClient = createRedisClient({
     lazyConnect: true,
     retryStrategy: isTest ? () => null : undefined,
   });

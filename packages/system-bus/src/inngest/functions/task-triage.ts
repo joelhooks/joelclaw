@@ -1,4 +1,4 @@
-import { getRedisPort } from "../../lib/redis";
+import { createRedisClient } from "../../lib/redis";
 
 /**
  * Task triage — Sonnet reviews the human-facing Todoist surface via TaskPort.
@@ -10,7 +10,7 @@ import { getRedisPort } from "../../lib/redis";
  * Only notifies gateway when actionable items found. 2h cooldown.
  */
 
-import Redis from "ioredis";
+import type Redis from "ioredis";
 import { infer } from "../../lib/inference";
 import { checkCircuit, recordFailure, recordSuccess } from "../../lib/inference-circuit";
 import { emitOtelEvent } from "../../observability/emit";
@@ -137,9 +137,7 @@ let redisClient: Redis | null = null;
 function getRedis(): Redis {
   if (redisClient) return redisClient;
   const isTest = process.env.NODE_ENV === "test" || process.env.BUN_TEST === "1";
-  redisClient = new Redis({
-    host: process.env.REDIS_HOST ?? "localhost",
-    port: getRedisPort(),
+  redisClient = createRedisClient({
     lazyConnect: true,
     retryStrategy: isTest ? () => null : undefined,
   });
