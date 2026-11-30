@@ -26,6 +26,9 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--summary", required=True)
     parser.add_argument("--body", default="")
     parser.add_argument("--latch")
+    # Who must act on the alert. verify-voice pages the fleet desk, which owns voice health
+    # (Switchboard 3n3jnobgbkmao); other callers keep the Switchboard.
+    parser.add_argument("--to", default="switchboard")
     args = parser.parse_args(argv)
 
     latch = LATCH_DIR / f"{args.latch}.sha" if args.latch else None
@@ -34,7 +37,7 @@ def main(argv: list[str]) -> int:
         print("unchanged; not re-sent")
         return 0
 
-    result = ratking_cli.send("switchboard", args.summary, args.body or args.summary, timeout=15.0)
+    result = ratking_cli.send(args.to, args.summary, args.body or args.summary, timeout=15.0)
     print(f"{result.status} {result.id or result.detail}")
     if result.ok and latch:
         latch.parent.mkdir(parents=True, exist_ok=True)
