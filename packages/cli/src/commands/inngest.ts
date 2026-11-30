@@ -1,3 +1,5 @@
+import { homedir } from "node:os"
+import { fileURLToPath } from "node:url"
 import { Args, Command, Options } from "@effect/cli"
 import { createComposedRecallRequest, runComposedRecallCli } from "@joelclaw/recall"
 import { Console, Effect } from "effect"
@@ -7,7 +9,7 @@ import { respond, respondError } from "../response"
 import { isTypesenseApiKeyError, resolveTypesenseApiKey } from "../typesense-auth"
 
 const cfg = loadConfig()
-const HOME_DIR = process.env.HOME ?? "/Users/joel"
+const HOME_DIR = homedir()
 const WORKER_URL = cfg.workerUrl
 const WORKER_REGISTER_URL = `${WORKER_URL}/api/inngest`
 const WORKER_LABEL = "com.joel.system-bus-worker"
@@ -541,6 +543,7 @@ type WorkerExpectedBinding = {
 }
 
 function readLaunchdPlistValue(plistPath: string, keyPath: string): string | null {
+  if (process.platform !== "darwin") return null
   const proc = Bun.spawnSync([
     "plutil",
     "-extract",
@@ -965,15 +968,12 @@ function runJoelclawJsonCommand(
   const env = { ...process.env }
   delete env.TYPESENSE_API_KEY
 
-  const direct = executeJsonCommand(["joelclaw", ...args], env)
-  const binaryMissing =
-    direct.exitCode !== 0 &&
-    /command not found|no such file|not found/iu.test(direct.stderr)
-  if (!binaryMissing) return direct
-  return executeJsonCommand(
-    ["bun", "run", "/Users/joel/Code/joelhooks/joelclaw/packages/cli/src/cli.ts", ...args],
-    env,
-  )
+  // Bun.spawnSync throws when the executable is absent; there is no stderr to inspect.
+  const executable = Bun.which("joelclaw", { PATH: env.PATH })
+  const command = executable
+    ? [executable, ...args]
+    : [process.execPath, "run", fileURLToPath(new URL("../cli.ts", import.meta.url)), ...args]
+  return executeJsonCommand(command, env)
 }
 
 type WorkerLaunchdBinding = {
@@ -4698,6 +4698,7 @@ export const inngestCmd = Command.make("inngest", {}, () =>
 )
 
 export const __inngestTestUtils = {
+  runJoelclawJsonCommand,
   parseCsvList,
   buildSweepStalePredicate,
   parseSqliteJsonRows,

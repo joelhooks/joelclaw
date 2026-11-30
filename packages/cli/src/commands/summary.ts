@@ -1,3 +1,4 @@
+import { homedir } from "node:os"
 import { Command, Options } from "@effect/cli"
 import { Console, Effect } from "effect"
 import { respond } from "../response"
@@ -91,7 +92,7 @@ type PodRow = {
   age: string
 }
 
-const HOME_DIR = process.env.HOME ?? "/Users/joel"
+const HOME_DIR = homedir()
 const JOELCLAW_REPO = `${HOME_DIR}/Code/joelhooks/joelclaw`
 const VAULT_REPO = `${HOME_DIR}/Vault`
 const ADR_REPO = `${VAULT_REPO}/docs/decisions`
