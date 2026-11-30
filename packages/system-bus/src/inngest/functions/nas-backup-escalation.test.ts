@@ -18,7 +18,7 @@ function setup(action: "retry" | "escalate", notifyError?: Error) {
     text: JSON.stringify({
       action,
       reason: "fixture decision",
-      routeTo: "system/backup.redis",
+      routeTo: "system/backup.typesense",
       delayMs: 30_000,
     }),
   } as never);
@@ -34,8 +34,8 @@ function setup(action: "retry" | "escalate", notifyError?: Error) {
       id: "event-backup",
       name: "system/backup.failure.detected",
       data: {
-        targetFunctionId: "system/backup.redis",
-        target: "redis",
+        targetFunctionId: "system/backup.typesense",
+        target: "typesense",
         attempt: 100,
         error: "permission denied",
       },
@@ -55,6 +55,20 @@ function setup(action: "retry" | "escalate", notifyError?: Error) {
 }
 
 describe("backup escalation delivery", () => {
+  test("ignores a failure from the retired Redis backup without scheduling or notifying", async () => {
+    const { context, infer, notify, sendEvent, steps } = setup("retry");
+    context.event.data.targetFunctionId = "system/backup.redis";
+    context.event.data.target = "redis";
+    await expect(handler(context)).resolves.toEqual({
+      status: "skipped",
+      reason: "retired_redis_backup",
+    });
+    expect(infer).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
+    expect(sendEvent).not.toHaveBeenCalled();
+    expect(steps).toEqual([]);
+  });
+
   test("direct escalation calls notifyJoel needs_joel inside a durable step", async () => {
     const { context, notify, sendEvent, steps } = setup("escalate");
     await expect(handler(context)).resolves.toMatchObject({ status: "escalated" });

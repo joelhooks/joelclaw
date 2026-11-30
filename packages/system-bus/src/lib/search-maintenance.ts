@@ -12,6 +12,7 @@ import {
 } from "@joelclaw/incident-latch";
 import { Effect } from "effect";
 import { emitOtelEvent } from "../observability/emit";
+import { NotifyAgentUncertainError } from "./notify-agent";
 import { getRedisClient } from "./redis";
 
 export type CaptureSegment = {
@@ -329,6 +330,7 @@ export async function sendHardAlert(input: {
   quietWindowMs: number;
   attemptCap: number;
   runCommand?: CommandRunner;
+  deliver?: (message: string) => Promise<void>;
   latch?: IncidentLatch;
   emitEvent?: AlertTelemetryEmitter;
 }): Promise<HardAlertReceipt> {
@@ -348,14 +350,29 @@ export async function sendHardAlert(input: {
     };
   }
 
-  const runCommand = input.runCommand ?? defaultCommandRunner;
-  const eventId = decision.kind === "final-notice"
-    ? stableAlertId(`${input.eventId}:final-notice`)
-    : input.eventId;
-  const message = decision.kind === "final-notice"
-    ? `${input.message}\nStill broken. Alert cap reached; stopped trying until recovery.`
-    : input.message;
+  const message =
+    decision.kind === "final-notice"
+      ? `${input.message}\nStill broken. Alert cap reached; stopped trying until recovery.`
+      : input.message;
 
+  if (input.deliver) {
+    try {
+      await input.deliver(message);
+      return { sent: true, receiptConfirmed: true, receiptDetail: null, latch: decision };
+    } catch (error) {
+      // An uncertain delivery must not be retried immediately.
+      if (!(error instanceof NotifyAgentUncertainError)) {
+        await Effect.runPromise(latch.resolve(input.latchKey));
+      }
+      throw error;
+    }
+  }
+
+  const runCommand = input.runCommand ?? defaultCommandRunner;
+  const eventId =
+    decision.kind === "final-notice"
+      ? stableAlertId(`${input.eventId}:final-notice`)
+      : input.eventId;
   try {
     const sent = await runCommand([
       "joelclaw",

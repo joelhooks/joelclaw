@@ -66,15 +66,33 @@ export function isRatKingName(value: unknown): value is string {
   return typeof value === "string" && /^[a-z][a-z0-9-]*(\/[a-z0-9-]+)?$/.test(value);
 }
 
-export async function notifyAgent(
+export function notifyFleetDesk(
+  input: { summary: string; message: string; source: string },
+  dependencies: NotifyAgentDependencies = defaults,
+): Promise<void> {
+  return sendAgent(
+    { ...input, to: "fleet-compute/fleet-desk" },
+    dependencies,
+    "joelclaw/system-bus",
+  );
+}
+
+export function notifyAgent(
   input: NotifyAgentInput,
   dependencies: NotifyAgentDependencies = defaults,
+): Promise<void> {
+  return sendAgent(input, dependencies, dependencies.env.JOELCLAW_RATKING_NAME?.trim());
+}
+
+async function sendAgent(
+  input: NotifyAgentInput,
+  dependencies: NotifyAgentDependencies,
+  sender: string | undefined,
 ): Promise<void> {
   // Lifecycle: validate -> running -> sent | refused | lease-held | uncertain.
   // Timeout also means uncertain: killing a sender does not undo an accepted send.
   let failure: NotifyAgentError | NotifyAgentUncertainError | undefined;
   try {
-    const sender = dependencies.env.JOELCLAW_RATKING_NAME?.trim();
     if (!sender || !isRatKingName(sender)) throw new NotifyAgentError("missing_name");
     if (!isRatKingName(input.to)) throw new NotifyAgentError("invalid_recipient");
     const cc = input.cc ?? [];

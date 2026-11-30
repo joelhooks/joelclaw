@@ -101,6 +101,48 @@ function memoryLatchStore(): IncidentLatchStore {
 }
 
 describe("function registration and cron run health", () => {
+  test("skips the retired stale sweep without relaxing registration repair", async () => {
+    const retired = "system-bus-host-conversation-thread-stale-sweep";
+    const expected = expectedMap();
+    expected.set(retired, { name: "Retired stale sweep", triggers: ["CRON:0 * * * *"] });
+    const registered = registeredMap();
+    let registrationAttempts = 0;
+    const checked: string[] = [];
+    const result = await runFunctionHealthCheck(
+      dependencies({
+        expected: async () => expected,
+        registered: async () => registered,
+        register: async () => {
+          registrationAttempts += 1;
+          registered.set(retired, { ...registeredMap().get(SLUG)!, slug: retired });
+        },
+        readLastSuccessfulRun: async ({ slug }) => {
+          checked.push(slug);
+          return null;
+        },
+      }),
+    );
+    expect(registrationAttempts).toBe(1);
+    expect(result.registration.missingBefore).toEqual([retired]);
+    expect(result.registration.missingAfter).toEqual([]);
+    expect(checked).toEqual([SLUG]);
+    expect(result.cron.checked).toBe(1);
+  });
+
+  test("fails the health check when a stale-cron alert is refused", async () => {
+    const failure = new Error("Rat King refused the send");
+    await expect(
+      runFunctionHealthCheck(
+        dependencies({
+          readLastSuccessfulRun: async () => null,
+          notifyDeadCron: async () => {
+            throw failure;
+          },
+        }),
+      ),
+    ).rejects.toBe(failure);
+  });
+
   test("re-registers a missing function and proves it appeared", async () => {
     let registered = new Map<string, RegisteredFunctionSpec>();
     let registrationPuts = 0;

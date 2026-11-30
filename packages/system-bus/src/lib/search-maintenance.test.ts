@@ -167,6 +167,43 @@ describe("search health projection", () => {
 });
 
 describe("hard alert delivery", () => {
+  test("custom delivery obeys the latch and rejects send failures", async () => {
+    const messages: string[] = [];
+    const failure = new Error("Rat King refused the send");
+    const options = {
+      eventId: "fixture-alert",
+      source: "fixture",
+      message: "fixture message",
+      latchKey: "fixture",
+      quietWindowMs: 60_000,
+      attemptCap: 3,
+      latch: alwaysOpenLatch,
+      emitEvent: async () => undefined,
+      runCommand: async () => {
+        throw new Error("legacy CLI called");
+      },
+      deliver: async (message: string) => {
+        messages.push(message);
+      },
+    };
+    await expect(sendHardAlert(options)).resolves.toMatchObject({
+      sent: true,
+      receiptConfirmed: true,
+    });
+    await expect(
+      sendHardAlert({ ...options, latch: latchWith("repeat-silenced") }),
+    ).resolves.toMatchObject({ sent: false });
+    expect(messages).toEqual(["fixture message"]);
+    await expect(
+      sendHardAlert({
+        ...options,
+        deliver: async () => {
+          throw failure;
+        },
+      }),
+    ).rejects.toBe(failure);
+  });
+
   test("uses notify alert and waits for terminal delivery", async () => {
     const commands: readonly string[][] = [];
     await sendHardAlert({

@@ -39,11 +39,9 @@ import { conversationAnnotate } from "./conversation-annotate";
 import { conversationThreadAggregate } from "./conversation-thread-aggregate";
 import { conversationThreadEnrich } from "./conversation-thread-enrich";
 import { conversationThreadStaleSweep } from "./conversation-thread-stale-sweep";
-import { criticalDbScheduledRebuild, criticalDbStalenessCheck } from "./critical-db-maintenance";
 import { dailyDigest } from "./daily-digest";
 import { dailyTokenUsageReport } from "./daily-token-usage-report";
 import { defectWatchWeekly } from "./defect-watch-weekly";
-import { deliveryVolumeMeter } from "./delivery-volume-meter";
 import { discoveryCapture } from "./discovery-capture";
 import { docsIngest } from "./docs-ingest";
 import {
@@ -84,7 +82,6 @@ import { messageEventConsumer } from "./message-event-consumer";
 import { messageReactionBridge, neatMemoryReactionGrade } from "./message-reactions";
 import {
   backupFailureRouter,
-  backupRedis,
   backupTypesense,
   rotateLogs,
   rotateOtel,
@@ -240,8 +237,6 @@ export const hostFunctionDefinitions = [
   memoryRunCaptured,
   captureGrowthNotify,
   typesenseStartupBudgetCheck,
-  criticalDbScheduledRebuild,
-  criticalDbStalenessCheck,
   taskTriage,
   checkSessions,
   checkTriggers,
@@ -271,7 +266,6 @@ export const hostFunctionDefinitions = [
   dailyDigest,
   dailyTokenUsageReport,
   defectWatchWeekly,
-  deliveryVolumeMeter,
   wikiEditionBuild,
   sleepModeRequested,
   wakeModeRequested,
@@ -286,7 +280,6 @@ export const hostFunctionDefinitions = [
   nasSoakSample,
   nasSoakReview,
   backupTypesense,
-  backupRedis,
   backupFailureRouter,
   verifyAgentSessionCaptureBackups,
   rotateSessions,

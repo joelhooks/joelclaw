@@ -1,9 +1,6 @@
 import { CronExpressionParser } from "cron-parser";
-import {
-  resolveHardAlert,
-  sendHardAlert,
-  stableAlertId,
-} from "../../lib/search-maintenance";
+import { notifyFleetDesk } from "../../lib/notify-agent";
+import { resolveHardAlert, sendHardAlert, stableAlertId } from "../../lib/search-maintenance";
 import { emitOtelEvent } from "../../observability/emit";
 import { inngest } from "../client";
 import {
@@ -18,6 +15,8 @@ const REGISTRATION_ATTEMPT_CAP = 3;
 const REGISTRATION_BACKOFF_MS = 1_000;
 const CRON_ALERT_QUIET_MS = 24 * 60 * 60_000;
 const CRON_ALERT_ATTEMPT_CAP = 3;
+// The audit retires this writer. Some worker revisions still register it.
+const UNWATCHED_CRONS = ["conversation-thread-stale-sweep"];
 const WORKER_REGISTRATION_URL =
   process.env.SYSTEM_BUS_REGISTRATION_URL ?? "http://127.0.0.1:3111/api/inngest";
 const HEALTH_MONITOR_STARTED_AT = Date.now();
@@ -215,6 +214,7 @@ export async function runFunctionHealthCheck(
   const healthy: CronHealthFinding[] = [];
 
   for (const [slug, spec] of expected) {
+    if (UNWATCHED_CRONS.some((id) => slug === id || slug.endsWith(`-${id}`))) continue;
     const crons = cronExpressions(spec);
     if (crons.length === 0) continue;
     const registeredFunction = registered.get(slug);
@@ -276,6 +276,11 @@ async function registerWorker(): Promise<void> {
   }
 }
 
+function deadCronLatchKey(slug: string): string {
+  // Old latch counts came from alerts queued to the now-retired gateway.
+  return `inngest:function-health:rat-king:dead-cron:${slug}`;
+}
+
 async function notifyDeadCron(finding: CronHealthFinding): Promise<boolean> {
   const lastRun = finding.lastSuccessfulRun?.startedAt ?? "never";
   const eventId = stableAlertId(
@@ -284,7 +289,13 @@ async function notifyDeadCron(finding: CronHealthFinding): Promise<boolean> {
   const receipt = await sendHardAlert({
     eventId,
     source: "inngest-function-health",
-    latchKey: `inngest:function-health:dead-cron:${finding.slug}`,
+    latchKey: deadCronLatchKey(finding.slug),
+    deliver: (message) =>
+      notifyFleetDesk({
+        summary: `Inngest cron has stopped completing: ${finding.slug}`,
+        source: "inngest-function-health",
+        message,
+      }),
     quietWindowMs: CRON_ALERT_QUIET_MS,
     attemptCap: CRON_ALERT_ATTEMPT_CAP,
     message: [
@@ -309,7 +320,7 @@ export function productionFunctionHealthDependencies(): FunctionHealthDependenci
     readLastSuccessfulRun,
     notifyDeadCron,
     resolveDeadCron: async (slug) => {
-      await resolveHardAlert({ latchKey: `inngest:function-health:dead-cron:${slug}` });
+      await resolveHardAlert({ latchKey: deadCronLatchKey(slug) });
     },
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     now: Date.now,

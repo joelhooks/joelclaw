@@ -1,15 +1,10 @@
 import { execSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { createWriteStream } from "node:fs";
 import { readdir, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
-import {
-  DEFAULT_SERVICE_PLACEMENT,
-  NAS_BACKUPS_HDD_ROOT,
-  NAS_BACKUPS_REMOTE_ROOT,
-} from "@joelclaw/endpoint-resolver";
+import { NAS_BACKUPS_HDD_ROOT, NAS_BACKUPS_REMOTE_ROOT } from "@joelclaw/endpoint-resolver";
 import { $ } from "bun";
 import { NonRetriableError } from "inngest";
 import { buildAgentSessionBackupCommand } from "../../lib/agent-session-backup-command";
@@ -18,14 +13,12 @@ import { loadBackupFailureRouterConfig } from "../../lib/backup-failure-router-c
 import { infer } from "../../lib/inference";
 import { assertAllowedModel } from "../../lib/models";
 import { notifyJoel } from "../../lib/notify-joel";
-import { resolveHardAlert, sendHardAlert, stableAlertId } from "../../lib/search-maintenance";
 import { emitMeasuredOtelEvent, emitOtelEvent } from "../../observability/emit";
 import { inngest } from "../client";
 
 const HOME_DIR = process.env.HOME ?? homedir();
 
 const BACKUP_ROUTER_CONFIG = loadBackupFailureRouterConfig();
-const NAS_NVME_ROOT = BACKUP_ROUTER_CONFIG.transport.nasNvmeRoot; // fast shared storage (1.78TB NVMe)
 const NAS_HDD_ROOT = BACKUP_ROUTER_CONFIG.transport.nasHddRoot; // bulk archive (57TB HDD RAID5)
 
 const TYPESENSE_URL = process.env.TYPESENSE_URL ?? "http://localhost:8108";
@@ -52,21 +45,6 @@ const TYPESENSE_SNAPSHOT_RETENTION_COUNT = parsePositiveIntEnv(
 const TYPESENSE_BACKUP_ROOT = `${NAS_BACKUPS_HDD_ROOT}/typesense`;
 const TYPESENSE_STAGE_ROOT = "/tmp/joelclaw/typesense-snapshots";
 const TYPESENSE_BACKUP_REMOTE_ROOT = `${NAS_BACKUPS_REMOTE_ROOT}/typesense`;
-
-const REDIS_POD = "redis-0";
-const REDIS_NAMESPACE = "joelclaw";
-const CONFIGURED_K8S_HOST = DEFAULT_SERVICE_PLACEMENT.hosts.find((host) =>
-  host.services.includes("k8s"),
-)?.hostname;
-const K8S_OPERATOR_HOST = process.env.K8S_OPERATOR_HOST?.trim() || CONFIGURED_K8S_HOST || "";
-const K8S_KUBECTL_PATH = process.env.K8S_KUBECTL_PATH?.trim() || "/opt/homebrew/bin/kubectl";
-const K8S_OPERATOR_SSH_FLAGS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"];
-const REDIS_BACKUP_ALERT_LATCH_KEY = "backup:redis";
-const REDIS_BACKUP_ALERT_QUIET_MS = 6 * 60 * 60 * 1000;
-const REDIS_BACKUP_ALERT_ATTEMPT_CAP = 3;
-const REDIS_BACKUP_ROOT = `${NAS_BACKUPS_HDD_ROOT}/redis`;
-const REDIS_BACKUP_REMOTE_ROOT = `${NAS_BACKUPS_REMOTE_ROOT}/redis`;
-const REDIS_BACKUP_STAGING_ROOT = `${TYPESENSE_STAGE_ROOT}/redis`;
 
 const BACKUP_RECOVERY_WINDOW_HOURS = BACKUP_ROUTER_CONFIG.transport.recoveryWindowHours;
 const BACKUP_MAX_ATTEMPTS = BACKUP_ROUTER_CONFIG.transport.maxAttempts;
@@ -111,10 +89,10 @@ const AGENT_SESSION_CENTRAL_URL =
   process.env.JOELCLAW_CENTRAL_URL?.trim() ||
   "http://127.0.0.1:3111";
 
-type BackupTarget = "typesense" | "redis";
+type BackupTarget = "typesense";
 export type TypesenseSnapshotSource = "local" | "k8s";
 type BackupFailureAction = "retry" | "pause" | "escalate";
-type BackupFunctionId = "system/backup.typesense" | "system/backup.redis";
+type BackupFunctionId = "system/backup.typesense";
 type BackupFailureDecision = {
   action: BackupFailureAction;
   delayMs: number;
@@ -366,7 +344,6 @@ function normalizeFailureDecision(
   const delaySecondsCandidate = parseAttempt(record?.delaySeconds, Number.NaN);
   const waitMinutesCandidate = parseAttempt(record?.waitMinutes, Number.NaN);
   const waitHoursCandidate = parseAttempt(record?.waitHours, Number.NaN);
-  const routeCandidate = String(record?.routeTo ?? fallbackTarget) as BackupFunctionId | string;
 
   const action: BackupFailureAction =
     actionText.includes("retry") || actionText.includes("try")
@@ -380,10 +357,6 @@ function normalizeFailureDecision(
     typeof record?.reason === "string" && record.reason.length > 0
       ? record.reason
       : "No reason supplied.";
-  const parsedTarget =
-    routeCandidate === "system/backup.redis" || routeCandidate === "system/backup.typesense"
-      ? routeCandidate
-      : fallbackTarget;
   const rawDelay =
     delayMsCandidate > 0
       ? delayMsCandidate
@@ -405,7 +378,7 @@ function normalizeFailureDecision(
     reason,
     confidence: Number.isFinite(confidenceCandidate) ? confidenceCandidate : 0.5,
     model: typeof record?.model === "string" ? record.model : BACKUP_FAILURE_ROUTER_MODEL,
-    routeTo: parsedTarget,
+    routeTo: fallbackTarget,
   };
 }
 
@@ -461,7 +434,7 @@ async function analyzeBackupFailureWithPi(
     "Use Codex-style structured prompting: return only the requested JSON object, no prose, no markdown, no hidden reasoning.",
     "System shape:",
     "- Event bus is Inngest; this function is a failure router invoked from backup failure events.",
-    "- Backup functions: `system/backup.typesense`, `system/backup.redis`.",
+    "- Backup function: `system/backup.typesense`.",
     "- Failure event: `system/backup.failure.detected`; retry event: `system/backup.retry.requested`.",
     "- If this decision requests another run, this function emits `system/backup.retry.requested`.",
     "Operational skills to honor where relevant:",
@@ -470,7 +443,7 @@ async function analyzeBackupFailureWithPi(
     "- observability- and gateway-related flows stay structured and auditable.",
     "Return one strict JSON object and nothing else.",
     "Schema:",
-    `{\n  "action": "retry|pause|escalate",\n  "delayMs": number,\n  "reason": string,\n  "routeTo": "system/backup.typesense|system/backup.redis",\n  "confidence": number (0-1)\n}`,
+    `{\n  "action": "retry|pause|escalate",\n  "delayMs": number,\n  "reason": string,\n  "routeTo": "system/backup.typesense",\n  "confidence": number (0-1)\n}`,
     "Use action=retry for recoverable transport failures or transient infra issues.",
     "Use action=pause when transient conditions likely require a bounded wait before a single reattempt.",
     "Use action=escalate when retries are unlikely to help.",
@@ -812,26 +785,6 @@ function createBackupOnFailureHandler(
         },
       });
     }
-
-    if (target === "redis") {
-      await step.run("alert-redis-backup-failure", async () => {
-        await sendHardAlert({
-          eventId: stableAlertId(
-            `redis-backup-failure:${event.id ?? payload.backupFailureDetectedAt}`,
-          ),
-          source: "redis-backup",
-          latchKey: REDIS_BACKUP_ALERT_LATCH_KEY,
-          quietWindowMs: REDIS_BACKUP_ALERT_QUIET_MS,
-          attemptCap: REDIS_BACKUP_ALERT_ATTEMPT_CAP,
-          message: [
-            "🚨 Redis backup failed",
-            `Target: ${K8S_OPERATOR_HOST} Kubernetes pod ${REDIS_NAMESPACE}/${REDIS_POD}`,
-            `Error: ${payload.error.slice(0, 500)}`,
-            "The backup run failed. No new RDB backup was confirmed.",
-          ].join("\n"),
-        });
-      });
-    }
   };
 }
 
@@ -852,23 +805,10 @@ function resolveEventAttempt(eventData: Record<string, unknown> | undefined): nu
   return parseAttempt(eventData.attempt, 0);
 }
 
-function normalizeFailureTarget(value: unknown): BackupTarget {
-  return value === "redis" ? "redis" : "typesense";
-}
-
-function normalizeFailureTargetFunction(value: unknown): BackupFunctionId {
-  return value === "system/backup.redis" ? "system/backup.redis" : "system/backup.typesense";
-}
-
-function normalizeTargetFromFunction(value: BackupFunctionId): BackupTarget {
-  return value === "system/backup.redis" ? "redis" : "typesense";
-}
-
 function normalizeRetryData(raw: Record<string, unknown>): BackupFailureEventData {
-  const targetFunctionId = normalizeFailureTargetFunction(raw.targetFunctionId);
   return {
-    targetFunctionId,
-    target: normalizeFailureTarget(raw.target),
+    targetFunctionId: "system/backup.typesense",
+    target: "typesense",
     error: stringifyFailureError(raw.error ?? "Unknown backup failure"),
     backupFailureDetectedAt:
       typeof raw.backupFailureDetectedAt === "string"
@@ -1078,52 +1018,6 @@ async function copyDirectoryWithFallback(
   }
 }
 
-async function copyFileWithFallback(
-  source: string,
-  localDestination: string,
-  remoteDestination: string,
-): Promise<RetryResult> {
-  const localDir = dirname(localDestination);
-  const remoteDir = dirname(remoteDestination);
-
-  try {
-    const { mode, attempts } = await runWithBackupTransport(
-      `copy file ${source} to backup target`,
-      localDir,
-      remoteDir,
-      async () => {
-        await runShell(`mkdir -p ${localDir}`, $`mkdir -p ${localDir}`.quiet().nothrow());
-        await runShell(
-          `cp ${source} ${localDestination}`,
-          $`cp ${source} ${localDestination}`.quiet().nothrow(),
-        );
-        return;
-      },
-      async () => {
-        await ensureRemoteDirectory(remoteDir);
-        await runShell(
-          `scp ${source} to remote backup`,
-          $`scp ${NAS_SSH_ARGS} ${source} ${NAS_SSH_HOST}:${remoteDestination}`.quiet().nothrow(),
-        );
-        return;
-      },
-    );
-
-    return { mode, attempts };
-  } catch (error) {
-    const queuedPath = queuePathForDestination(localDestination);
-    const queuedDir = dirname(queuedPath);
-    await runShell(`mkdir -p ${queuedDir}`, $`mkdir -p ${queuedDir}`.quiet().nothrow());
-    await runShell(`cp ${source} ${queuedPath}`, $`cp ${source} ${queuedPath}`.quiet().nothrow());
-    return {
-      mode: "queued",
-      attempts: BACKUP_MAX_ATTEMPTS,
-      queuedPath,
-      queuedReason: stringifyFailureError(error),
-    };
-  }
-}
-
 function toText(value: Buffer | Uint8Array | string): string {
   if (typeof value === "string") return value.trim();
   return Buffer.from(value).toString("utf8").trim();
@@ -1141,138 +1035,6 @@ async function runShell(command: string, run: Promise<ShellResult>): Promise<She
   const result = await run;
   if (result.exitCode !== 0) throw commandError(command, result);
   return result;
-}
-
-type RedisSourceCommandRunner = (
-  command: string[],
-  options?: { stdoutPath?: string },
-) => Promise<ShellResult>;
-
-async function defaultRedisSourceCommandRunner(
-  command: string[],
-  options: { stdoutPath?: string } = {},
-): Promise<ShellResult> {
-  const process = Bun.spawn(command, {
-    stdout: options.stdoutPath ? Bun.file(options.stdoutPath) : "pipe",
-    stderr: "pipe",
-  });
-  const [exitCode, stdout, stderr] = await Promise.all([
-    process.exited,
-    options.stdoutPath
-      ? Promise.resolve("")
-      : new Response(process.stdout as ReadableStream<Uint8Array>).text(),
-    new Response(process.stderr as ReadableStream<Uint8Array>).text(),
-  ]);
-  return { exitCode, stdout, stderr };
-}
-
-function redisOperatorCommand(remoteCommand: string[]): string[] {
-  if (!/^(?:[\w.-]+@)?[a-zA-Z0-9][a-zA-Z0-9.-]*$/.test(K8S_OPERATOR_HOST)) {
-    throw new Error("Set K8S_OPERATOR_HOST or configure a private k8s placement");
-  }
-  return ["ssh", ...K8S_OPERATOR_SSH_FLAGS, K8S_OPERATOR_HOST, ...remoteCommand];
-}
-
-async function runRedisOperatorCommand(
-  label: string,
-  remoteCommand: string[],
-  runner: RedisSourceCommandRunner,
-  options?: { stdoutPath?: string },
-): Promise<ShellResult> {
-  return runShell(label, runner(redisOperatorCommand(remoteCommand), options));
-}
-
-export async function stageRedisBackupFromCluster(
-  stagingPath: string,
-  dependencies: {
-    runCommand?: RedisSourceCommandRunner;
-    sleep?: (milliseconds: number) => Promise<void>;
-    maxPolls?: number;
-  } = {},
-): Promise<{ lastSaveEpoch: number }> {
-  const runCommand = dependencies.runCommand ?? defaultRedisSourceCommandRunner;
-  const sleep = dependencies.sleep ?? Bun.sleep;
-  const maxPolls = dependencies.maxPolls ?? 120;
-
-  await runRedisOperatorCommand(
-    `remote kubectl preflight on ${K8S_OPERATOR_HOST}`,
-    ["test", "-x", K8S_KUBECTL_PATH],
-    runCommand,
-  );
-
-  const beforeResult = await runRedisOperatorCommand(
-    `read Redis LASTSAVE via ${K8S_OPERATOR_HOST}`,
-    [K8S_KUBECTL_PATH, "exec", "-n", REDIS_NAMESPACE, REDIS_POD, "--", "redis-cli", "LASTSAVE"],
-    runCommand,
-  );
-  const beforeLastSaveEpoch = Number.parseInt(toText(beforeResult.stdout), 10);
-  if (!Number.isFinite(beforeLastSaveEpoch) || beforeLastSaveEpoch <= 0) {
-    throw new Error(`Redis LASTSAVE returned invalid output on ${K8S_OPERATOR_HOST}`);
-  }
-
-  const triggerResult = await runRedisOperatorCommand(
-    `kubectl exec -n ${REDIS_NAMESPACE} ${REDIS_POD} -- redis-cli BGSAVE via ${K8S_OPERATOR_HOST}`,
-    [K8S_KUBECTL_PATH, "exec", "-n", REDIS_NAMESPACE, REDIS_POD, "--", "redis-cli", "BGSAVE"],
-    runCommand,
-  );
-  if (!/background saving (?:started|scheduled)/iu.test(toText(triggerResult.stdout))) {
-    throw new Error(
-      `Redis BGSAVE was not accepted on ${K8S_OPERATOR_HOST}: ${toText(triggerResult.stdout)}`,
-    );
-  }
-
-  let lastSaveEpoch = 0;
-  let completed = false;
-  for (let poll = 0; poll < maxPolls; poll += 1) {
-    const result = await runRedisOperatorCommand(
-      `read Redis persistence status via ${K8S_OPERATOR_HOST}`,
-      [
-        K8S_KUBECTL_PATH,
-        "exec",
-        "-n",
-        REDIS_NAMESPACE,
-        REDIS_POD,
-        "--",
-        "redis-cli",
-        "INFO",
-        "persistence",
-      ],
-      runCommand,
-    );
-    const persistence = toText(result.stdout);
-    const inProgress = /(?:^|\n)rdb_bgsave_in_progress:1\r?(?:\n|$)/u.test(persistence);
-    const succeeded = /(?:^|\n)rdb_last_bgsave_status:ok\r?(?:\n|$)/u.test(persistence);
-    const lastSaveMatch = persistence.match(/(?:^|\n)rdb_last_save_time:(\d+)\r?(?:\n|$)/u);
-    lastSaveEpoch = Number.parseInt(lastSaveMatch?.[1] ?? "0", 10);
-    if (!inProgress) {
-      if (!succeeded || lastSaveEpoch < beforeLastSaveEpoch) {
-        throw new Error(
-          `Redis BGSAVE finished without a successful persistence status on ${K8S_OPERATOR_HOST}`,
-        );
-      }
-      completed = true;
-      break;
-    }
-    await sleep(1_000);
-  }
-  if (!completed) {
-    throw new Error(
-      `Redis BGSAVE did not finish after ${maxPolls} persistence checks on ${K8S_OPERATOR_HOST}`,
-    );
-  }
-
-  await runRedisOperatorCommand(
-    `stream Redis RDB from ${K8S_OPERATOR_HOST}`,
-    [K8S_KUBECTL_PATH, "exec", "-n", REDIS_NAMESPACE, REDIS_POD, "--", "cat", "/data/dump.rdb"],
-    runCommand,
-    { stdoutPath: stagingPath },
-  );
-  const stagedFile = Bun.file(stagingPath);
-  if (!(await stagedFile.exists()) || stagedFile.size <= 0) {
-    throw new Error(`Redis RDB stream produced an empty staging file at ${stagingPath}`);
-  }
-
-  return { lastSaveEpoch };
 }
 
 function formatLosAngelesParts(now = new Date()): { year: string; month: string; day: string } {
@@ -1936,108 +1698,6 @@ export const backupTypesense = inngest.createFunction(
   },
 );
 
-export const backupRedis = inngest.createFunction(
-  {
-    id: "system/backup.redis",
-    name: "Backup Redis RDB to NAS",
-    concurrency: { limit: 1 },
-    retries: 2,
-    onFailure: createBackupOnFailureHandler("system/backup.redis", "redis"),
-  },
-  [{ cron: "TZ=America/Los_Angeles 30 3 * * *" }, { event: BACKUP_RETRY_REQUEST_EVENT }],
-  async ({ step, event }) => {
-    const metadata: Record<string, unknown> = {
-      schedule: "daily_330am_pt",
-      mount: NAS_HDD_ROOT,
-      sourceHost: K8S_OPERATOR_HOST,
-      sourceNamespace: REDIS_NAMESPACE,
-      sourcePod: REDIS_POD,
-    };
-
-    const eventData = event.data as Record<string, unknown> | undefined;
-    if (!isRetryEventForFunction(eventData, "system/backup.redis")) {
-      return { skipped: true, reason: "event-target-mismatch" };
-    }
-
-    const attempt = resolveEventAttempt(eventData);
-    let transportMode: BackupMode = "local";
-    let transportAttempts = 0;
-    let transportQueuedPath: string | null = null;
-    let transportQueuedReason: string | null = null;
-
-    if (attempt > 0) {
-      metadata.retryAttempt = attempt;
-    }
-
-    return emitMeasuredOtelEvent(
-      {
-        level: "info",
-        source: "worker",
-        component: "nas-backup",
-        action: "system.backup.redis",
-        metadata,
-      },
-      async () => {
-        const dateStamp = await step.run("resolve-date-stamp", async () => getDateStamp());
-        const destinationPath = `${REDIS_BACKUP_ROOT}/dump-${dateStamp}.rdb`;
-        const stagingPath = `${REDIS_BACKUP_STAGING_ROOT}/${dateStamp}/dump.rdb`;
-        const remoteDestinationPath = `${REDIS_BACKUP_REMOTE_ROOT}/dump-${dateStamp}.rdb`;
-
-        await step.run("prepare-redis-backup-dir", async () => {
-          await ensureDir(REDIS_BACKUP_STAGING_ROOT);
-          await ensureDir(dirname(stagingPath));
-          await runShell(`rm -f ${stagingPath}`, $`rm -f ${stagingPath}`.quiet().nothrow());
-        });
-
-        const source = await step.run("stage-redis-backup-from-cluster", async () =>
-          stageRedisBackupFromCluster(stagingPath),
-        );
-
-        await step.run("copy-redis-rdb-to-nas", async () => {
-          const result = await copyFileWithFallback(
-            stagingPath,
-            destinationPath,
-            remoteDestinationPath,
-          );
-          transportMode = result.mode;
-          transportAttempts = result.attempts;
-          transportQueuedPath = result.queuedPath ?? null;
-          transportQueuedReason = result.queuedReason ?? null;
-        });
-
-        await step.run("cleanup-redis-stage", async () => {
-          await runShell(`rm -f ${stagingPath}`, $`rm -f ${stagingPath}`.quiet().nothrow());
-        });
-
-        await step.run("resolve-redis-backup-alert", async () => {
-          await resolveHardAlert({ latchKey: REDIS_BACKUP_ALERT_LATCH_KEY, allClear: true });
-        });
-
-        metadata.date = dateStamp;
-        metadata.sourceLastSaveEpoch = source.lastSaveEpoch;
-        metadata.destinationPath = destinationPath;
-        metadata.remoteDestinationPath = remoteDestinationPath;
-        metadata.retryAttempt = attempt;
-        metadata.transportMode = transportMode;
-        metadata.transportAttempts = transportAttempts;
-        metadata.transportQueuedPath = transportQueuedPath;
-        metadata.transportQueuedReason = transportQueuedReason;
-
-        return {
-          date: dateStamp,
-          sourceHost: K8S_OPERATOR_HOST,
-          sourceLastSaveEpoch: source.lastSaveEpoch,
-          transportMode,
-          transportAttempts,
-          transportQueuedPath,
-          transportQueuedReason,
-          destinationPath,
-        };
-      },
-    );
-  },
-);
-
 export const backupFailureRouter = inngest.createFunction(
   {
     id: "system/backup.failure.router",
@@ -2049,14 +1709,24 @@ export const backupFailureRouter = inngest.createFunction(
   async ({
     event,
     step,
-  }: BackupRouterContext): Promise<{
-    status: "escalated" | "scheduled";
-    targetFunctionId: BackupFunctionId;
-    reason?: string;
-    attempt: number;
-    delayMs?: number;
-  }> => {
+  }: BackupRouterContext): Promise<
+    | {
+        status: "escalated" | "scheduled";
+        targetFunctionId: BackupFunctionId;
+        reason?: string;
+        attempt: number;
+        delayMs?: number;
+      }
+    | { status: "skipped"; reason: "retired_redis_backup" }
+  > => {
     const eventDataRaw = (event.data ?? {}) as Record<string, unknown>;
+    // Historical failure events can outlive the removed function.
+    if (
+      eventDataRaw.targetFunctionId === "system/backup.redis" ||
+      eventDataRaw.target === "redis"
+    ) {
+      return { status: "skipped", reason: "retired_redis_backup" };
+    }
     const payload = normalizeRetryData(eventDataRaw);
     const attempt = parseAttempt(eventDataRaw.attempt, 0);
     const isRetry = attempt > 0;
@@ -2144,7 +1814,7 @@ export const backupFailureRouter = inngest.createFunction(
         data: {
           ...payload,
           targetFunctionId: decision.routeTo,
-          target: normalizeTargetFromFunction(decision.routeTo),
+          target: payload.target,
           attempt: retryAttempt,
           nextAttempt: retryAttempt,
           decision,
