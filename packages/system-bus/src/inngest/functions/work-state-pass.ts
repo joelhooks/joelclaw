@@ -136,6 +136,7 @@ const NOTIFIED_STATE_VERSION = 2;
 
 export type NotifiedState = {
   version: typeof NOTIFIED_STATE_VERSION;
+  baselinePending?: boolean;
   updatedAt: string;
   runId: string;
   notified: Record<
@@ -636,8 +637,14 @@ function emptyState(): NotifiedState {
 function readNotifiedState(path: string): NotifiedState {
   if (!existsSync(path)) return emptyState();
   try {
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<NotifiedState>;
-    // v1 only proved a gateway enqueue, not a Rat King delivery.
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as Omit<
+      Partial<NotifiedState>,
+      "version"
+    > & {
+      version?: number;
+    };
+    // v1 only proved a gateway enqueue; rebaseline with a count, not old threads.
+    if (parsed.version === 1) return { ...emptyState(), baselinePending: true };
     if (
       parsed.version !== NOTIFIED_STATE_VERSION ||
       !parsed.notified ||
@@ -648,6 +655,7 @@ function readNotifiedState(path: string): NotifiedState {
     const runId = typeof parsed.runId === "string" ? parsed.runId : "legacy";
     return {
       version: NOTIFIED_STATE_VERSION,
+      baselinePending: parsed.baselinePending === true,
       updatedAt:
         typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date(0).toISOString(),
       runId,
@@ -714,6 +722,7 @@ function nextNotifiedState(params: {
   }
   return {
     version: NOTIFIED_STATE_VERSION,
+    baselinePending: params.previous.baselinePending === true && params.currentFindings.length > 0,
     updatedAt: params.nowIso,
     runId: params.runId,
     notified,
@@ -726,6 +735,7 @@ async function sendWake(
     newFindings: WorkStateFinding[];
     totalFindings: number;
     seededScenario: boolean;
+    baseline?: boolean;
   },
   notify: typeof notifyFleetDesk = notifyFleetDesk,
 ): Promise<void> {
@@ -735,19 +745,25 @@ async function sendWake(
     .map((finding) => `#${finding.channelName} ${finding.kind}: ${finding.permalink}`)
     .join("\n");
   const more = Math.max(0, params.newFindings.length - 5);
-  const message = [
-    `${params.seededScenario ? "[seeded proof] " : ""}Slack work-state pass found ${params.newFindings.length} new threshold crossing${params.newFindings.length === 1 ? "" : "s"} (${params.totalFindings} active).`,
-    preview,
-    more > 0 ? `…and ${more} more in the observation page.` : "",
-    `Observation: ${params.pagePath}`,
-    "Recall/full context before acting; this wake carries pointers only.",
-  ]
-    .filter(Boolean)
-    .join("\n");
+  const summary = params.baseline
+    ? `Slack work-state baseline: ${params.totalFindings} active findings`
+    : `${params.seededScenario ? "[seeded proof] " : ""}Slack work-state pass: ${findingCount} new finding${findingCount === 1 ? "" : "s"}`;
+  const message = params.baseline
+    ? `Rat King cutover: ${params.totalFindings} active findings. See the observation page for details.\nObservation: ${params.pagePath}`
+    : [
+        `${params.seededScenario ? "[seeded proof] " : ""}Slack work-state pass found ${params.newFindings.length} new threshold crossing${params.newFindings.length === 1 ? "" : "s"} (${params.totalFindings} active).`,
+        preview,
+        more > 0 ? `…and ${more} more in the observation page.` : "",
+        `Observation: ${params.pagePath}`,
+        "Recall/full context before acting; this wake carries pointers only.",
+      ]
+        .filter(Boolean)
+        .join("\n");
   await notify({
-    summary: `${params.seededScenario ? "[seeded proof] " : ""}Slack work-state pass: ${findingCount} new finding${findingCount === 1 ? "" : "s"}`,
+    summary,
     source: COMPONENT,
     message,
+    encrypt: true,
   });
 }
 
@@ -1031,6 +1047,7 @@ export const workStatePass = inngest.createFunction(
             newFindings,
             totalFindings: findings.length,
             seededScenario,
+            baseline: previous.baselinePending,
           });
         } catch (error) {
           if (!(error instanceof NotifyAgentUncertainError)) {
@@ -1048,6 +1065,7 @@ export const workStatePass = inngest.createFunction(
         }
         next = {
           ...reserved,
+          baselinePending: false,
           notified: Object.fromEntries(
             Object.entries(reserved.notified).map(([key, entry]) => [
               key,

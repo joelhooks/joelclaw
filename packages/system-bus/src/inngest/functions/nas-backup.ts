@@ -12,7 +12,8 @@ import { runAgentSessionBackup } from "../../lib/agent-session-backup-runner";
 import { loadBackupFailureRouterConfig } from "../../lib/backup-failure-router-config";
 import { infer } from "../../lib/inference";
 import { assertAllowedModel } from "../../lib/models";
-import { notifyJoel } from "../../lib/notify-joel";
+import { notifyFleetDesk } from "../../lib/notify-agent";
+import { redactJoelMessage } from "../../lib/notify-joel";
 import { emitMeasuredOtelEvent, emitOtelEvent } from "../../observability/emit";
 import { inngest } from "../client";
 
@@ -62,7 +63,6 @@ const NAS_BACKUP_PREFER_REMOTE = process.env.NAS_BACKUP_PREFER_REMOTE === "1";
 const BACKUP_FAILURE_EVENT = "system/backup.failure.detected";
 const SELF_HEALING_REQUEST_EVENT = "system/self.healing.requested";
 const BACKUP_RETRY_REQUEST_EVENT = "system/backup.retry.requested";
-const GATEWAY_SEND_MESSAGE_EVENT = "gateway/send.message";
 const BACKUP_FAILURE_MODEL_ROUTER_ENABLED =
   process.env.JOELCLAW_BACKUP_FAILURE_MODEL_ROUTER === "1";
 
@@ -600,11 +600,7 @@ type BackupRouterContext = {
         | Array<{
             name: string;
             data: BackupRetryEventData;
-          }>
-        | {
-            name: typeof GATEWAY_SEND_MESSAGE_EVENT;
-            data: { channel?: string; text: string; audit?: { producer?: string } };
-          },
+          }>,
     ) => Promise<{ ids: string[] }>;
   };
 };
@@ -618,18 +614,20 @@ function backupFailureAlertText(input: {
 }): string {
   const title =
     input.status === "exhausted" ? "Backup retry budget exhausted" : "Backup failure escalated";
-  return [
-    `🚨 ${title}`,
-    `target: ${input.payload.targetFunctionId}`,
-    `attempt: ${input.attempt}/${BACKUP_ROUTER_MAX_RETRIES}`,
-    `action: ${input.decision.action}`,
-    `reason: ${input.decision.reason}`,
-    `error: ${input.payload.error.slice(0, 500)}`,
-    input.eventId ? `event: ${input.eventId}` : undefined,
-    "next: fix the storage/snapshot failure before re-enabling retries",
-  ]
-    .filter(Boolean)
-    .join("\n");
+  return redactJoelMessage(
+    [
+      `🚨 ${title}`,
+      `target: ${input.payload.targetFunctionId}`,
+      `attempt: ${input.attempt}/${BACKUP_ROUTER_MAX_RETRIES}`,
+      `action: ${input.decision.action}`,
+      `reason: ${input.decision.reason}`,
+      `error: ${input.payload.error.slice(0, 500)}`,
+      input.eventId ? `event: ${input.eventId}` : undefined,
+      "next: fix the storage/snapshot failure before re-enabling retries",
+    ]
+      .filter(Boolean)
+      .join("\n"),
+  );
 }
 
 function createBackupOnFailureHandler(
@@ -1786,8 +1784,8 @@ export const backupFailureRouter = inngest.createFunction(
           },
         });
         await step.run("alert-backup-retry-budget-exceeded", () =>
-          notifyJoel({
-            kind: "needs_joel",
+          notifyFleetDesk({
+            summary: "Typesense backup retry budget exhausted",
             source: "nas-backup-retry-budget",
             message: backupFailureAlertText({
               payload,
@@ -1849,8 +1847,8 @@ export const backupFailureRouter = inngest.createFunction(
     });
 
     await step.run("alert-backup-failure-escalated", () =>
-      notifyJoel({
-        kind: "needs_joel",
+      notifyFleetDesk({
+        summary: "Typesense backup failure escalated",
         source: "nas-backup-escalation",
         message: backupFailureAlertText({
           payload,

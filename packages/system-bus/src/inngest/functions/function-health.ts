@@ -1,6 +1,11 @@
 import { CronExpressionParser } from "cron-parser";
 import { notifyFleetDesk } from "../../lib/notify-agent";
-import { resolveHardAlert, sendHardAlert, stableAlertId } from "../../lib/search-maintenance";
+import {
+  checkHardAlert,
+  deliverHardAlert,
+  resolveHardAlert,
+  stableAlertId,
+} from "../../lib/search-maintenance";
 import { emitOtelEvent } from "../../observability/emit";
 import { inngest } from "../client";
 import {
@@ -15,8 +20,11 @@ const REGISTRATION_ATTEMPT_CAP = 3;
 const REGISTRATION_BACKOFF_MS = 1_000;
 const CRON_ALERT_QUIET_MS = 24 * 60 * 60_000;
 const CRON_ALERT_ATTEMPT_CAP = 3;
-// The audit retires this writer. Some worker revisions still register it.
-const UNWATCHED_CRONS = ["conversation-thread-stale-sweep"];
+const UNWATCHED_CRONS = [
+  "conversation-thread-stale-sweep", // Audit retires the conversation collection and its writers.
+  "gateway/behavior.daily-review", // The gateway this reviews was retired.
+  "telegram-noise-rate-guard", // The gateway-owned Telegram queue no longer has a reader.
+];
 const WORKER_REGISTRATION_URL =
   process.env.SYSTEM_BUS_REGISTRATION_URL ?? "http://127.0.0.1:3111/api/inngest";
 const HEALTH_MONITOR_STARTED_AT = Date.now();
@@ -44,11 +52,13 @@ export interface FunctionHealthDependencies {
   expected: () => Promise<ExpectedFunctionMap>;
   registered: () => Promise<RegisteredFunctionMap>;
   register: () => Promise<void>;
-  readLastSuccessfulRun: (
-    fn: RegisteredFunctionSpec,
-  ) => Promise<LastSuccessfulRun | null>;
-  notifyDeadCron: (finding: CronHealthFinding) => Promise<boolean | void>;
-  resolveDeadCron: (slug: string) => Promise<void>;
+  readLastSuccessfulRun: (fn: RegisteredFunctionSpec) => Promise<LastSuccessfulRun | null>;
+  checkDeadCron: (
+    finding: CronHealthFinding,
+  ) => Promise<Pick<Awaited<ReturnType<typeof checkHardAlert>>, "speak" | "kind">>;
+  resolveDeadCron: (slug: string) => Promise<boolean>;
+  sendDigest: (digest: CronHealthDigest) => Promise<{ accepted: true }>;
+  report: (outcome: FunctionHealthOutcome) => Promise<void>;
   sleep: (ms: number) => Promise<void>;
   now: () => number;
   monitorStartedAt: number;
@@ -71,6 +81,18 @@ export type FunctionHealthResult = {
     stale: CronHealthFinding[];
     healthy: CronHealthFinding[];
   };
+};
+
+type CronHealthDigest = {
+  stale: CronHealthFinding[];
+  recovered: CronHealthFinding[];
+  finalNotices: string[];
+};
+
+type FunctionHealthOutcome = {
+  result: FunctionHealthResult;
+  failures: string[];
+  digest: "not-needed" | "accepted" | "failed";
 };
 
 function escapeGqlString(value: string): string {
@@ -185,9 +207,9 @@ function missingFunctions(
   return [...expected.keys()].filter((slug) => !registered.has(slug)).sort();
 }
 
-export async function runFunctionHealthCheck(
+async function collectFunctionHealthOutcome(
   dependencies: FunctionHealthDependencies,
-): Promise<FunctionHealthResult> {
+): Promise<FunctionHealthOutcome> {
   const expected = await dependencies.expected();
   let registered = await dependencies.registered();
   const missingBefore = missingFunctions(expected, registered);
@@ -212,58 +234,97 @@ export async function runFunctionHealthCheck(
   const now = dependencies.now();
   const stale: CronHealthFinding[] = [];
   const healthy: CronHealthFinding[] = [];
+  const recovered: CronHealthFinding[] = [];
+  const finalNotices: string[] = [];
+  const failures: string[] = [];
+  let shouldSend = false;
 
   for (const [slug, spec] of expected) {
     if (UNWATCHED_CRONS.some((id) => slug === id || slug.endsWith(`-${id}`))) continue;
     const crons = cronExpressions(spec);
-    if (crons.length === 0) continue;
     const registeredFunction = registered.get(slug);
-    if (!registeredFunction) continue;
+    if (!registeredFunction || crons.length === 0) continue;
 
-    const cadenceMs = cronScheduleCadenceMs(crons, now);
-    const cron = crons.join(" | ");
-    const staleAfterMs = cadenceMs * 2;
-    const lastSuccessfulRun = await dependencies.readLastSuccessfulRun(
-      registeredFunction,
-    );
-    const lastRunMs = lastSuccessfulRun
-      ? Date.parse(lastSuccessfulRun.startedAt)
-      : Number.NaN;
-    const ageMs = Number.isFinite(lastRunMs) ? Math.max(0, now - lastRunMs) : null;
-    const finding: CronHealthFinding = {
-      slug,
-      name: spec.name,
-      cron,
-      cadenceMs,
-      staleAfterMs,
-      lastSuccessfulRun,
-      ageMs,
-      stale: ageMs === null
-        ? now - dependencies.monitorStartedAt > staleAfterMs
-        : ageMs > staleAfterMs,
-    };
+    try {
+      const cadenceMs = cronScheduleCadenceMs(crons, now);
+      const staleAfterMs = cadenceMs * 2;
+      const lastSuccessfulRun = await dependencies.readLastSuccessfulRun(registeredFunction);
+      const lastRunMs = lastSuccessfulRun ? Date.parse(lastSuccessfulRun.startedAt) : Number.NaN;
+      const ageMs = Number.isFinite(lastRunMs) ? Math.max(0, now - lastRunMs) : null;
+      const finding: CronHealthFinding = {
+        slug,
+        name: spec.name,
+        cron: crons.join(" | "),
+        cadenceMs,
+        staleAfterMs,
+        lastSuccessfulRun,
+        ageMs,
+        stale:
+          ageMs === null
+            ? now - dependencies.monitorStartedAt > staleAfterMs
+            : ageMs > staleAfterMs,
+      };
 
-    if (finding.stale) {
-      stale.push(finding);
-      await dependencies.notifyDeadCron(finding);
-    } else {
-      healthy.push(finding);
-      await dependencies.resolveDeadCron(slug);
+      if (finding.stale) {
+        stale.push(finding);
+        const decision = await dependencies.checkDeadCron(finding);
+        shouldSend ||= decision.speak;
+        if (decision.kind === "final-notice") finalNotices.push(slug);
+      } else {
+        healthy.push(finding);
+        if (await dependencies.resolveDeadCron(slug)) recovered.push(finding);
+      }
+    } catch (error) {
+      failures.push(`${slug}: ${String(error).slice(0, 300)}`);
     }
   }
 
-  return {
-    registration: {
-      expected: expected.size,
-      registered: registered.size,
-      missingBefore,
-      missingAfter,
-      attempts,
-      repaired: missingBefore.length > 0 && missingAfter.length === 0,
-      errors: registrationErrors,
+  let digest: FunctionHealthOutcome["digest"] = "not-needed";
+  if (shouldSend || recovered.length > 0) {
+    try {
+      const receipt = await dependencies.sendDigest({ stale, recovered, finalNotices });
+      if (receipt.accepted) digest = "accepted";
+    } catch (error) {
+      failures.push(`cron digest: ${String(error).slice(0, 300)}`);
+      digest = "failed";
+    }
+  }
+
+  const outcome: FunctionHealthOutcome = {
+    result: {
+      registration: {
+        expected: expected.size,
+        registered: registered.size,
+        missingBefore,
+        missingAfter,
+        attempts,
+        repaired: missingBefore.length > 0 && missingAfter.length === 0,
+        errors: registrationErrors,
+      },
+      cron: { checked: stale.length + healthy.length, stale, healthy },
     },
-    cron: { checked: stale.length + healthy.length, stale, healthy },
+    failures,
+    digest,
   };
+  // Telemetry failure must not turn a mailbox acceptance into another send.
+  await dependencies.report(outcome).catch(() => undefined);
+  return outcome;
+}
+
+function finishFunctionHealthCheck(outcome: FunctionHealthOutcome): FunctionHealthResult {
+  if (outcome.failures.length > 0) {
+    throw new AggregateError(
+      outcome.failures.map((failure) => new Error(failure)),
+      `Function health finished with ${outcome.failures.length} failure(s): ${outcome.failures[0]}`,
+    );
+  }
+  return outcome.result;
+}
+
+export async function runFunctionHealthCheck(
+  dependencies: FunctionHealthDependencies,
+): Promise<FunctionHealthResult> {
+  return finishFunctionHealthCheck(await collectFunctionHealthOutcome(dependencies));
 }
 
 async function registerWorker(): Promise<void> {
@@ -281,34 +342,44 @@ function deadCronLatchKey(slug: string): string {
   return `inngest:function-health:rat-king:dead-cron:${slug}`;
 }
 
-async function notifyDeadCron(finding: CronHealthFinding): Promise<boolean> {
-  const lastRun = finding.lastSuccessfulRun?.startedAt ?? "never";
-  const eventId = stableAlertId(
-    `inngest-dead-cron:${finding.slug}:${finding.lastSuccessfulRun?.startedAt ?? "never"}`,
-  );
-  const receipt = await sendHardAlert({
-    eventId,
-    source: "inngest-function-health",
+const CRON_ALERT_SOURCE = "inngest-function-health";
+
+async function checkDeadCron(finding: CronHealthFinding) {
+  return checkHardAlert({
+    eventId: stableAlertId(
+      `inngest-dead-cron:${finding.slug}:${finding.lastSuccessfulRun?.startedAt ?? "never"}`,
+    ),
+    source: CRON_ALERT_SOURCE,
     latchKey: deadCronLatchKey(finding.slug),
-    deliver: (message) =>
-      notifyFleetDesk({
-        summary: `Inngest cron has stopped completing: ${finding.slug}`,
-        source: "inngest-function-health",
-        message,
-      }),
     quietWindowMs: CRON_ALERT_QUIET_MS,
     attemptCap: CRON_ALERT_ATTEMPT_CAP,
-    message: [
-      "🚨 Inngest cron has stopped completing runs",
-      `Function: ${finding.name}`,
-      `Slug: ${finding.slug}`,
-      `Cron: ${finding.cron}`,
-      `Last successful run: ${lastRun}`,
-      `Expected cadence: ${Math.floor(finding.cadenceMs / 60_000)} minutes`,
-      "Registration exists, but run recency failed. Inspect the Inngest runtime and queue binding.",
-    ].join("\n"),
   });
-  return receipt.sent;
+}
+
+function cronDigestMessage(digest: CronHealthDigest): string {
+  const final = new Set(digest.finalNotices);
+  const line = (finding: CronHealthFinding) => {
+    const time = Date.parse(finding.lastSuccessfulRun?.startedAt ?? "");
+    const lastRun = Number.isFinite(time) ? new Date(time).toISOString() : "never";
+    return `- ${finding.slug} (last success: ${lastRun})${final.has(finding.slug) ? " [alert cap reached]" : ""}`;
+  };
+  return [
+    `Stale crons (${digest.stale.length}):`,
+    ...digest.stale.map(line),
+    "",
+    `Recovered crons (${digest.recovered.length}):`,
+    ...digest.recovered.map(line),
+  ].join("\n");
+}
+
+async function sendCronDigest(digest: CronHealthDigest): Promise<{ accepted: true }> {
+  const message = cronDigestMessage(digest);
+  const summary = `Inngest cron health: ${digest.stale.length} stale, ${digest.recovered.length} recovered`;
+  return deliverHardAlert({
+    eventId: crypto.randomUUID(),
+    source: CRON_ALERT_SOURCE,
+    deliver: () => notifyFleetDesk({ summary, source: CRON_ALERT_SOURCE, message }),
+  });
 }
 
 export function productionFunctionHealthDependencies(): FunctionHealthDependencies {
@@ -318,10 +389,11 @@ export function productionFunctionHealthDependencies(): FunctionHealthDependenci
     registered: () => getRegisteredFunctions(config.appId),
     register: registerWorker,
     readLastSuccessfulRun,
-    notifyDeadCron,
-    resolveDeadCron: async (slug) => {
-      await resolveHardAlert({ latchKey: deadCronLatchKey(slug) });
-    },
+    checkDeadCron,
+    resolveDeadCron: async (slug) =>
+      (await resolveHardAlert({ latchKey: deadCronLatchKey(slug) })).resolved,
+    sendDigest: sendCronDigest,
+    report: reportFunctionHealthOutcome,
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     now: Date.now,
     monitorStartedAt: HEALTH_MONITOR_STARTED_AT,
@@ -330,19 +402,24 @@ export function productionFunctionHealthDependencies(): FunctionHealthDependenci
   };
 }
 
-export async function runProductionFunctionHealthCheck(): Promise<FunctionHealthResult> {
-  const result = await runFunctionHealthCheck(productionFunctionHealthDependencies());
+async function reportFunctionHealthOutcome(outcome: FunctionHealthOutcome): Promise<void> {
+  const { result, failures, digest } = outcome;
+  const success =
+    result.registration.missingAfter.length === 0 &&
+    result.cron.stale.length === 0 &&
+    failures.length === 0;
   await emitOtelEvent({
-    level: result.registration.missingAfter.length > 0 || result.cron.stale.length > 0
-      ? "fatal"
-      : "info",
+    level: success ? "info" : "fatal",
     source: "system-bus",
-    component: "inngest-function-health",
+    component: CRON_ALERT_SOURCE,
     action: "inngest.function_health.checked",
-    success: result.registration.missingAfter.length === 0 && result.cron.stale.length === 0,
-    metadata: result,
+    success,
+    metadata: { ...result, failures, digest },
   });
-  return result;
+}
+
+export function runProductionFunctionHealthCheck(): Promise<FunctionHealthResult> {
+  return runFunctionHealthCheck(productionFunctionHealthDependencies());
 }
 
 export const functionRegistrationAndRunHealth = inngest.createFunction(
@@ -350,12 +427,14 @@ export const functionRegistrationAndRunHealth = inngest.createFunction(
     id: "check/function-registration-and-runs",
     concurrency: { limit: 1 },
   },
-  [
-    { cron: "0 * * * *" },
-    { event: "inngest/function-health.requested" },
-  ],
-  async ({ step }) =>
-    step.run("assert-function-registration-and-runs", runProductionFunctionHealthCheck),
+  [{ cron: "0 * * * *" }, { event: "inngest/function-health.requested" }],
+  async ({ step }) => {
+    // Memoize the outcome before throwing so Inngest retries cannot resend this digest.
+    const outcome = await step.run("check-cron-health-and-send-digest", () =>
+      collectFunctionHealthOutcome(productionFunctionHealthDependencies()),
+    );
+    return finishFunctionHealthCheck(outcome);
+  },
 );
 
 export const __functionHealthTestUtils = {
@@ -364,4 +443,5 @@ export const __functionHealthTestUtils = {
   REGISTRATION_ATTEMPT_CAP,
   REGISTRATION_BACKOFF_MS,
   splitCronExpression,
+  cronDigestMessage,
 };

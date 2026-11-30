@@ -7,6 +7,8 @@ import {
   classifySearchProjection,
   detectCaptureGrowth,
   parseStartupBudgetMs,
+  checkHardAlert,
+  deliverHardAlert,
   sendHardAlert,
   stableAlertId,
 } from "./search-maintenance";
@@ -167,41 +169,43 @@ describe("search health projection", () => {
 });
 
 describe("hard alert delivery", () => {
-  test("custom delivery obeys the latch and rejects send failures", async () => {
-    const messages: string[] = [];
-    const failure = new Error("Rat King refused the send");
+  test("Rat King emits the hard-alert telemetry and reports acceptance, not delivery", async () => {
+    const events: unknown[] = [];
     const options = {
       eventId: "fixture-alert",
       source: "fixture",
-      message: "fixture message",
       latchKey: "fixture",
       quietWindowMs: 60_000,
       attemptCap: 3,
       latch: alwaysOpenLatch,
-      emitEvent: async () => undefined,
-      runCommand: async () => {
-        throw new Error("legacy CLI called");
-      },
-      deliver: async (message: string) => {
-        messages.push(message);
+      emitEvent: async (event: unknown) => {
+        events.push(event);
       },
     };
-    await expect(sendHardAlert(options)).resolves.toMatchObject({
-      sent: true,
-      receiptConfirmed: true,
-    });
+    await expect(checkHardAlert(options)).resolves.toMatchObject({ speak: true });
+    await expect(deliverHardAlert({ ...options, deliver: async () => undefined })).resolves.toEqual(
+      { accepted: true },
+    );
+    expect(events).toEqual([
+      expect.objectContaining({
+        action: "alert.latch.checked",
+        metadata: expect.objectContaining({ eventId: "fixture-alert", alertSource: "fixture" }),
+      }),
+      expect.objectContaining({
+        action: "alert.receipt.unconfirmed",
+        metadata: expect.objectContaining({ eventId: "fixture-alert", accepted: true }),
+      }),
+    ]);
+    const failure = new Error("Rat King refused the send");
     await expect(
-      sendHardAlert({ ...options, latch: latchWith("repeat-silenced") }),
-    ).resolves.toMatchObject({ sent: false });
-    expect(messages).toEqual(["fixture message"]);
-    await expect(
-      sendHardAlert({
+      deliverHardAlert({
         ...options,
         deliver: async () => {
           throw failure;
         },
       }),
     ).rejects.toBe(failure);
+    expect(events).toHaveLength(2);
   });
 
   test("uses notify alert and waits for terminal delivery", async () => {

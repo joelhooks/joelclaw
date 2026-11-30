@@ -195,12 +195,35 @@ describe("notification hygiene", () => {
           notified: { [first.key]: { status: "notified" } },
         }),
       );
-      expect(selectNewFindings([first], __workStatePassTestUtils.readNotifiedState(path))).toEqual([
-        first,
-      ]);
+      const state = __workStatePassTestUtils.readNotifiedState(path);
+      expect(state.baselinePending).toBe(true);
+      expect(selectNewFindings([first], state)).toEqual([first]);
     } finally {
       await rm(dir, { recursive: true });
     }
+  });
+
+  test("v1 cutover sends a single encrypted count and no individual finding pointers", async () => {
+    const first = finding();
+    const notify = mock(async () => undefined);
+    await __workStatePassTestUtils.sendWake(
+      {
+        pagePath: "/test/observation.svx",
+        newFindings: [first, finding("another")],
+        totalFindings: 157,
+        seededScenario: false,
+        baseline: true,
+      },
+      notify,
+    );
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledWith({
+      summary: "Slack work-state baseline: 157 active findings",
+      source: "work-state-pass",
+      message:
+        "Rat King cutover: 157 active findings. See the observation page for details.\nObservation: /test/observation.svx",
+      encrypt: true,
+    });
   });
 
   test("sends only the finding pointers and propagates failed delivery", async () => {
@@ -220,6 +243,7 @@ describe("notification hygiene", () => {
       summary: "Slack work-state pass: 1 new finding",
       source: "work-state-pass",
       message: expect.stringContaining(first.permalink),
+      encrypt: true,
     });
     expect(notify).toHaveBeenCalledWith(
       expect.objectContaining({

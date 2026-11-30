@@ -66,14 +66,16 @@ export function isRatKingName(value: unknown): value is string {
   return typeof value === "string" && /^[a-z][a-z0-9-]*(\/[a-z0-9-]+)?$/.test(value);
 }
 
+/** Fleet bodies are preformatted. Redact free-form input and encrypt private pointers at the call site. */
 export function notifyFleetDesk(
-  input: { summary: string; message: string; source: string },
+  input: { summary: string; message: string; source: string; encrypt?: boolean },
   dependencies: NotifyAgentDependencies = defaults,
 ): Promise<void> {
   return sendAgent(
     { ...input, to: "fleet-compute/fleet-desk" },
     dependencies,
     "joelclaw/system-bus",
+    { body: input.message, encrypt: input.encrypt },
   );
 }
 
@@ -88,6 +90,7 @@ async function sendAgent(
   input: NotifyAgentInput,
   dependencies: NotifyAgentDependencies,
   sender: string | undefined,
+  fleet?: { body: string; encrypt?: boolean },
 ): Promise<void> {
   // Lifecycle: validate -> running -> sent | refused | lease-held | uncertain.
   // Timeout also means uncertain: killing a sender does not undo an accepted send.
@@ -106,6 +109,7 @@ async function sendAgent(
       input.to,
       ...cc.flatMap((name) => ["--cc", name]),
       ...(input.quiet ? ["--quiet"] : []),
+      ...(fleet?.encrypt ? ["--encrypt"] : []),
       "--summary",
       redactJoelMessage(input.summary).replace(/\s+/gu, " ").trim().slice(0, 280),
       "--body",
@@ -113,7 +117,7 @@ async function sendAgent(
       "--json",
     ];
     const process = dependencies.spawn(argv, {
-      stdin: new TextEncoder().encode(redactJoelMessage(input.message)),
+      stdin: new TextEncoder().encode(fleet?.body ?? redactJoelMessage(input.message)),
       stdout: "ignore",
       stderr: "ignore",
     });
