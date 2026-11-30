@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test"
-import { resolve } from "node:path"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
 import { __inngestTestUtils } from "./inngest"
 
 const {
@@ -18,7 +21,36 @@ const {
   connectMessageKindName,
 } = __inngestTestUtils
 
-const CLI_ENTRY = resolve(process.cwd(), "packages/cli/src/cli.ts")
+const CLI_ENTRY = fileURLToPath(new URL("../cli.ts", import.meta.url))
+
+test.skipIf(process.platform !== "linux")("resolves the CLI fallback from another cwd without a PATH install", () => {
+  const scratch = mkdtempSync(join(tmpdir(), "joelclaw-cli-fallback-"))
+  try {
+    const modulePath = fileURLToPath(new URL("./inngest.ts", import.meta.url))
+    const subprocess = Bun.spawnSync([process.execPath, "-e", `
+      import { __inngestTestUtils } from ${JSON.stringify(modulePath)}
+      const result = __inngestTestUtils.runJoelclawJsonCommand(["nas", "heal"])
+      console.log(JSON.stringify(result))
+    `], {
+      cwd: scratch,
+      env: { PATH: scratch, INNGEST_EVENT_KEY: "test-event-key", INNGEST_SIGNING_KEY: "test-signing-key" },
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: 15_000,
+    })
+    expect(subprocess.stderr.toString()).toBe("")
+    expect(subprocess.exitCode).toBe(0)
+    expect(JSON.parse(subprocess.stdout.toString())).toMatchObject({
+      command: [process.execPath, "run", CLI_ENTRY, "nas", "heal"],
+      parsed: {
+        ok: false,
+        error: { code: "H10_WORKER_RESTART_FAILED", message: expect.stringContaining("macOS launchd") },
+      },
+    })
+  } finally {
+    rmSync(scratch, { recursive: true, force: true })
+  }
+}, 20_000)
 
 type JsonEnvelope = Record<string, unknown>
 

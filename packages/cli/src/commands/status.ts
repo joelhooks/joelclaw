@@ -1,4 +1,5 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs"
+import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 import { Command, Options } from "@effect/cli"
 import { RECALL_LANE_ORDER } from "@joelclaw/recall"
@@ -69,7 +70,7 @@ const AGENT_DISPATCH_CANARY_INBOX_PREFIXES = [
   "health-agent-dispatch-timeout-",
 ] as const
 const AGENT_DISPATCH_CANARY_INBOX_DIR = join(
-  process.env.HOME || "/Users/joel",
+  homedir(),
   ".joelclaw",
   "workspace",
   "inbox",

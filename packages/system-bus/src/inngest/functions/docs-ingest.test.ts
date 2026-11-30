@@ -9,11 +9,31 @@ import {
   buildBackfillClassification,
   buildChunkRecords,
   buildExtractedTextPath,
+  extractPdfText,
   mergeDocumentPathAliases,
   resetManifestInferenceCache,
   resolveBackfillConcepts,
   resolveManifestInference,
 } from "./docs-ingest";
+
+test("PDF extraction reports missing Java or an invalid explicit JAVA_HOME before spawning", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "docs-java-"));
+  const previousPath = process.env.PATH;
+  const previousJavaHome = process.env.JAVA_HOME;
+  process.env.PATH = dir;
+  delete process.env.JAVA_HOME;
+  try {
+    await expect(extractPdfText(join(dir, "sample.pdf"))).rejects.toThrow("PDF extraction requires Java");
+    process.env.JAVA_HOME = dir;
+    await expect(extractPdfText(join(dir, "sample.pdf"))).rejects.toThrow("JAVA_HOME does not contain an executable bin/java");
+  } finally {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    if (previousJavaHome === undefined) delete process.env.JAVA_HOME;
+    else process.env.JAVA_HOME = previousJavaHome;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 function buildSampleChunkRecords() {
   const docId = "doc-test-1";
