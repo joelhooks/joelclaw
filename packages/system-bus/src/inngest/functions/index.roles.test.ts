@@ -55,6 +55,20 @@ test("retired observation producers and maintenance are not registered", () => {
   }
 });
 
+test("retired gateway meter and backup jobs are not registered in either role", () => {
+  const registered = [...hostFunctionIds, ...clusterFunctionIds];
+  for (const retired of [
+    "gateway/delivery-volume-meter",
+    "search/critical-db-rebuild",
+    "search/critical-db-staleness",
+    "system/backup.redis",
+  ]) {
+    expect(registered).not.toContain(retired);
+  }
+  expect(hostFunctionIds).toContain("system/backup.typesense");
+  expect(hostFunctionIds).toContain("system/backup.failure.router");
+});
+
 test("host role registers only the thin joelclaw-video client", () => {
   expect(hostFunctionIds).toContain("joelclaw-video-publish");
   expect(hostFunctionIds).not.toContain("joelclaw-video-hello");

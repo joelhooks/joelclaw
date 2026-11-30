@@ -39,13 +39,11 @@ export { conversationAnnotate } from "./conversation-annotate";
 export { conversationThreadAggregate } from "./conversation-thread-aggregate";
 export { conversationThreadEnrich } from "./conversation-thread-enrich";
 export { conversationThreadStaleSweep } from "./conversation-thread-stale-sweep";
-export { criticalDbScheduledRebuild, criticalDbStalenessCheck } from "./critical-db-maintenance";
 export { dailyDigest } from "./daily-digest";
 export {
   clearDeliveryVolumeLatch,
   countDeliveryVolume,
   createDeliveryVolumeMeterFunction,
-  deliveryVolumeMeter,
   measureDeliveryVolume,
   PAGE_THRESHOLD,
   TARGET_DELIVERIES_PER_DAY,
@@ -103,7 +101,6 @@ export {
 } from "./message-reactions";
 export {
   backupFailureRouter,
-  backupRedis,
   backupTypesense,
   rotateLogs,
   rotateOtel,
