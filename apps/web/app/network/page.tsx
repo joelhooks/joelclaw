@@ -12,6 +12,7 @@ import { headers } from "next/headers";
 import { Suspense } from "react";
 import { SITE_NAME } from "@/lib/constants";
 import { api } from "@/lib/convex-api";
+import { readConvexDeployKey } from "@/lib/convex-env";
 
 type NetworkNode = {
   publicName: string;
@@ -60,9 +61,6 @@ function readConvexUrl(): string {
   return normalizeEnv(process.env.CONVEX_URL) || normalizeEnv(process.env.NEXT_PUBLIC_CONVEX_URL);
 }
 
-function readConvexDeployKey(): string {
-  return normalizeEnv(process.env.CONVEX_DEPLOY_KEY);
-}
 
 const HAS_CONVEX_CLIENT = readConvexUrl().length > 0;
 
