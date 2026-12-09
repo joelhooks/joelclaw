@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import Redis from "ioredis";
+import type Redis from "ioredis";
 
 /**
  * Gateway health monitor (general + channel-specific).
@@ -9,7 +9,7 @@ import Redis from "ioredis";
  * ADR-0062: Heartbeat fan-out check function.
  * ADR-0090: O11y triage alignment with streak-based suppression + escalation.
  */
-import { getRedisPort, isAlertSuppressed } from "../../lib/redis";
+import { createRedisClient, isAlertSuppressed } from "../../lib/redis";
 import * as typesense from "../../lib/typesense";
 import { emitOtelEvent } from "../../observability/emit";
 import { inngest } from "../client";
@@ -66,9 +66,7 @@ function getRedis(): Redis {
   if (redisClient) return redisClient;
 
   const isTest = process.env.NODE_ENV === "test" || process.env.BUN_TEST === "1";
-  redisClient = new Redis({
-    host: process.env.REDIS_HOST ?? "localhost",
-    port: getRedisPort(),
+  redisClient = createRedisClient({
     lazyConnect: true,
     retryStrategy: isTest ? () => null : undefined,
   });
@@ -563,7 +561,15 @@ function buildChannelAlertPrompt(channels: ChannelHealthSummary[]): string {
   return lines.join("\n");
 }
 
+function diagnoseGateway() {
+  return runJoelclawEnvelope<GatewayDiagnoseResult>(
+    ["gateway", "diagnose", "--hours", "1", "--lines", "120"],
+    60_000,
+  );
+}
+
 export const __checkGatewayHealthTestUtils = {
+  diagnoseGateway,
   buildGeneralAlertPrompt,
   buildOperatorActionReceipt,
   operatorActionReceiptPath,
@@ -585,12 +591,7 @@ export const checkGatewayHealth = inngest.createFunction(
       loadMutedChannelsFromRedis()
     );
 
-    const diagnose = await step.run("diagnose-gateway", async () =>
-      runJoelclawEnvelope<GatewayDiagnoseResult>(
-        ["gateway", "diagnose", "--hours", "1", "--lines", "120"],
-        60_000,
-      )
-    );
+    const diagnose = await step.run("diagnose-gateway", async () => diagnoseGateway());
 
     let diagnoseError: string | undefined;
     let diagnoseSummary: string | undefined;

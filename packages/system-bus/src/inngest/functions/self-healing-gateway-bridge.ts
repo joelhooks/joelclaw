@@ -1,10 +1,8 @@
-import Redis from "ioredis";
-import { getRedisPort } from "../../lib/redis";
+import type Redis from "ioredis";
+import { createRedisClient } from "../../lib/redis";
 import { emitOtelEvent } from "../../observability/emit";
 import { inngest } from "../client";
 
-const SELF_HEALING_REDIS_HOST = process.env.REDIS_HOST ?? "localhost";
-const SELF_HEALING_REDIS_PORT = getRedisPort();
 
 const GATEWAY_SESSION_SET = "joelclaw:gateway:sessions";
 const GATEWAY_EVENT_LIST = "joelclaw:events:gateway";
@@ -167,9 +165,7 @@ function pickRetryPolicy(policy: HealthContextInput["retryPolicy"] | undefined) 
 }
 
 async function openRedis(): Promise<Redis> {
-  const redis = new Redis({
-    host: SELF_HEALING_REDIS_HOST,
-    port: SELF_HEALING_REDIS_PORT,
+  const redis = createRedisClient({
     lazyConnect: true,
     connectTimeout: 3_000,
     commandTimeout: 4_000,

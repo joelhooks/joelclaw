@@ -3,8 +3,8 @@ import { basename, extname, join, parse } from "node:path";
 import { NAS_HDD_ROOT } from "@joelclaw/endpoint-resolver";
 import { $ } from "bun";
 import { NonRetriableError } from "inngest";
-import Redis from "ioredis";
-import { getRedisPort } from "../../lib/redis";
+import type Redis from "ioredis";
+import { createRedisClient } from "../../lib/redis";
 import { emitMeasuredOtelEvent } from "../../observability/emit";
 import { inngest } from "../client";
 import { pushGatewayEvent } from "./agent-loop/utils";
@@ -88,9 +88,7 @@ function getRedis(): Redis {
   if (redisClient) return redisClient;
   const isTest =
     process.env.NODE_ENV === "test" || process.env.BUN_TEST === "1";
-  redisClient = new Redis({
-    host: process.env.REDIS_HOST ?? "localhost",
-    port: getRedisPort(),
+  redisClient = createRedisClient({
     connectTimeout: 3_000,
     commandTimeout: 5_000,
     maxRetriesPerRequest: 1,

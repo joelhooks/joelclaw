@@ -11,7 +11,7 @@ import {
 import { homedir, hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { NonRetriableError, RetryAfterError } from "inngest";
-import { getRedisClient } from "../../lib/redis";
+import { notifyFleetDesk, NotifyAgentUncertainError } from "../../lib/notify-agent";
 import { emitOtelEvent } from "../../observability/emit";
 import { inngest } from "../client";
 
@@ -132,18 +132,23 @@ export type WorkStatePassLastRun = {
   error?: string;
 };
 
+const NOTIFIED_STATE_VERSION = 2;
+
 export type NotifiedState = {
-  version: 1;
+  version: typeof NOTIFIED_STATE_VERSION;
+  baselinePending?: boolean;
   updatedAt: string;
   runId: string;
-  notified: Record<string, {
-    notifiedAt: string;
-    kind: FindingKind;
-    workState: WorkState;
-    status: "reserved" | "notified";
-    runId: string;
-    deliveryEventId?: string;
-  }>;
+  notified: Record<
+    string,
+    {
+      notifiedAt: string;
+      kind: FindingKind;
+      workState: WorkState;
+      status: "reserved" | "notified";
+      runId: string;
+    }
+  >;
 };
 
 type CommandResult = { stdout: string; stderr: string };
@@ -284,17 +289,6 @@ function findingKey(
   workState: WorkState,
 ): string {
   return `${channelId}:${rootTs}:${kind}:${workState}`;
-}
-
-function deliveryEventId(findings: WorkStateFinding[]): string {
-  const bytes = createHash("sha256")
-    .update(`work-state-pass\n${findings.map((finding) => finding.key).sort().join("\n")}`)
-    .digest()
-    .subarray(0, 16);
-  bytes[6] = (bytes[6]! & 0x0f) | 0x40;
-  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
-  const hex = bytes.toString("hex");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 export function classifyChannelRoots(params: {
@@ -632,34 +626,56 @@ async function writeObservationPage(params: {
 }
 
 function emptyState(): NotifiedState {
-  return { version: 1, updatedAt: new Date(0).toISOString(), runId: "none", notified: {} };
+  return {
+    version: NOTIFIED_STATE_VERSION,
+    updatedAt: new Date(0).toISOString(),
+    runId: "none",
+    notified: {},
+  };
 }
 
 function readNotifiedState(path: string): NotifiedState {
   if (!existsSync(path)) return emptyState();
   try {
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<NotifiedState>;
-    if (parsed.version !== 1 || !parsed.notified || typeof parsed.notified !== "object") return emptyState();
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as Omit<
+      Partial<NotifiedState>,
+      "version"
+    > & {
+      version?: number;
+    };
+    // v1 only proved a gateway enqueue; rebaseline with a count, not old threads.
+    if (parsed.version === 1) return { ...emptyState(), baselinePending: true };
+    if (
+      parsed.version !== NOTIFIED_STATE_VERSION ||
+      !parsed.notified ||
+      typeof parsed.notified !== "object"
+    ) {
+      return emptyState();
+    }
     const runId = typeof parsed.runId === "string" ? parsed.runId : "legacy";
     return {
-      version: 1,
-      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date(0).toISOString(),
+      version: NOTIFIED_STATE_VERSION,
+      baselinePending: parsed.baselinePending === true,
+      updatedAt:
+        typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date(0).toISOString(),
       runId,
       notified: Object.fromEntries(
         Object.entries(parsed.notified).flatMap(([key, value]) => {
           if (!value || typeof value !== "object") return [];
           const entry = value as Partial<NotifiedState["notified"][string]>;
           if (!entry.notifiedAt || !entry.kind || !entry.workState) return [];
-          return [[key, {
-            notifiedAt: entry.notifiedAt,
-            kind: entry.kind,
-            workState: entry.workState,
-            status: entry.status === "reserved" ? "reserved" : "notified",
-            runId: typeof entry.runId === "string" ? entry.runId : runId,
-            ...(typeof entry.deliveryEventId === "string"
-              ? { deliveryEventId: entry.deliveryEventId }
-              : {}),
-          }]];
+          return [
+            [
+              key,
+              {
+                notifiedAt: entry.notifiedAt,
+                kind: entry.kind,
+                workState: entry.workState,
+                status: entry.status === "reserved" ? "reserved" : "notified",
+                runId: typeof entry.runId === "string" ? entry.runId : runId,
+              },
+            ],
+          ];
         }),
       ),
     };
@@ -682,51 +698,11 @@ export function selectNewFindings(
   });
 }
 
-async function reconcileDeliveredReservations(
-  state: NotifiedState,
-  nowMs: number,
-  wasQueued: (eventId: string) => Promise<boolean>,
-): Promise<{ state: NotifiedState; reconciled: number }> {
-  const staleDeliveryIds = new Set(
-    Object.values(state.notified).flatMap((entry) => {
-      if (entry.status !== "reserved" || !entry.deliveryEventId) return [];
-      const reservedAt = Date.parse(entry.notifiedAt);
-      if (Number.isFinite(reservedAt) && nowMs - reservedAt < RESERVED_WAKE_TTL_MS) return [];
-      return [entry.deliveryEventId];
-    }),
-  );
-  const delivered = new Set<string>();
-  for (const eventId of staleDeliveryIds) {
-    if (await wasQueued(eventId)) delivered.add(eventId);
-  }
-  if (delivered.size === 0) return { state, reconciled: 0 };
-  let reconciled = 0;
-  const notified = Object.fromEntries(
-    Object.entries(state.notified).map(([key, entry]) => {
-      if (
-        entry.status === "reserved" &&
-        entry.deliveryEventId &&
-        delivered.has(entry.deliveryEventId)
-      ) {
-        reconciled += 1;
-        return [key, { ...entry, status: "notified" as const }];
-      }
-      return [key, entry];
-    }),
-  );
-  return { state: { ...state, notified }, reconciled };
-}
-
-async function notificationWasQueued(eventId: string): Promise<boolean> {
-  return (await getRedisClient().exists(`joelclaw:notify:idempotency:${eventId}`)) === 1;
-}
-
 function nextNotifiedState(params: {
   previous: NotifiedState;
   currentFindings: WorkStateFinding[];
   newEntries: WorkStateFinding[];
   newStatus: "reserved" | "notified";
-  newDeliveryEventId?: string;
   runId: string;
   nowIso: string;
 }): NotifiedState {
@@ -741,62 +717,54 @@ function nextNotifiedState(params: {
         workState: finding.workState,
         status: params.newStatus,
         runId: params.runId,
-        ...(params.newDeliveryEventId
-          ? { deliveryEventId: params.newDeliveryEventId }
-          : {}),
       };
     } else if (prior) notified[finding.key] = prior;
   }
-  return { version: 1, updatedAt: params.nowIso, runId: params.runId, notified };
+  return {
+    version: NOTIFIED_STATE_VERSION,
+    baselinePending: params.previous.baselinePending === true && params.currentFindings.length > 0,
+    updatedAt: params.nowIso,
+    runId: params.runId,
+    notified,
+  };
 }
 
-async function sendWake(params: {
-  runId: string;
-  eventId: string;
-  pagePath: string;
-  newFindings: WorkStateFinding[];
-  totalFindings: number;
-  seededScenario: boolean;
-}): Promise<void> {
-  const eventId = params.eventId;
+async function sendWake(
+  params: {
+    pagePath: string;
+    newFindings: WorkStateFinding[];
+    totalFindings: number;
+    seededScenario: boolean;
+    baseline?: boolean;
+  },
+  notify: typeof notifyFleetDesk = notifyFleetDesk,
+): Promise<void> {
+  const findingCount = params.newFindings.length;
   const preview = params.newFindings
     .slice(0, 5)
     .map((finding) => `#${finding.channelName} ${finding.kind}: ${finding.permalink}`)
     .join("\n");
   const more = Math.max(0, params.newFindings.length - 5);
-  const message = [
-    `${params.seededScenario ? "[seeded proof] " : ""}Slack work-state pass found ${params.newFindings.length} new threshold crossing${params.newFindings.length === 1 ? "" : "s"} (${params.totalFindings} active).`,
-    preview,
-    more > 0 ? `…and ${more} more in the observation page.` : "",
-    `Observation: ${params.pagePath}`,
-    "Recall/full context before acting; this wake carries pointers only.",
-  ].filter(Boolean).join("\n");
-  await runCommand(
-    "joelclaw",
-    [
-      "notify",
-      "send",
-      message,
-      "--priority",
-      "normal",
-      "--source",
-      COMPONENT,
-      "--type",
-      "slack.work_state.findings",
-      "--event-id",
-      eventId,
-      "--context",
-      JSON.stringify({
-        runId: params.runId,
-        deliveryEventId: eventId,
-        pagePath: params.pagePath,
-        newFindings: params.newFindings.length,
-        totalFindings: params.totalFindings,
-        seededScenario: params.seededScenario,
-      }),
-    ],
-    30_000,
-  );
+  const summary = params.baseline
+    ? `Slack work-state baseline: ${params.totalFindings} active findings`
+    : `${params.seededScenario ? "[seeded proof] " : ""}Slack work-state pass: ${findingCount} new finding${findingCount === 1 ? "" : "s"}`;
+  const message = params.baseline
+    ? `Rat King cutover: ${params.totalFindings} active findings. See the observation page for details.\nObservation: ${params.pagePath}`
+    : [
+        `${params.seededScenario ? "[seeded proof] " : ""}Slack work-state pass found ${params.newFindings.length} new threshold crossing${params.newFindings.length === 1 ? "" : "s"} (${params.totalFindings} active).`,
+        preview,
+        more > 0 ? `…and ${more} more in the observation page.` : "",
+        `Observation: ${params.pagePath}`,
+        "Recall/full context before acting; this wake carries pointers only.",
+      ]
+        .filter(Boolean)
+        .join("\n");
+  await notify({
+    summary,
+    source: COMPONENT,
+    message,
+    encrypt: true,
+  });
 }
 
 async function emitStage(params: {
@@ -1049,20 +1017,7 @@ export const workStatePass = inngest.createFunction(
       : null;
 
     const wakeResult = await step.run("dispatch-work-state-wake", async () => {
-      const loaded = readNotifiedState(config.notifiedStatePath);
-      const reconciliation = await reconcileDeliveredReservations(
-        loaded,
-        Date.parse(completedAt),
-        notificationWasQueued,
-      );
-      const previous = reconciliation.state;
-      if (reconciliation.reconciled > 0) {
-        await emitStage({
-          action: "slack.work_state.pass.wake_reconciled",
-          runId,
-          metadata: { reconciled: reconciliation.reconciled },
-        });
-      }
+      const previous = readNotifiedState(config.notifiedStatePath);
       const newFindings = selectNewFindings(findings, previous, Date.parse(completedAt));
       let wakes = 0;
       let next = nextNotifiedState({
@@ -1075,30 +1030,29 @@ export const workStatePass = inngest.createFunction(
       });
       if (newFindings.length > 0 && config.wakeMode === "notify") {
         if (!pagePath) throw new Error("Cannot wake without an observation page pointer");
-        const eventId = deliveryEventId(newFindings);
         const reserved = nextNotifiedState({
           previous,
           currentFindings: findings,
           newEntries: newFindings,
           newStatus: "reserved",
-          newDeliveryEventId: eventId,
           runId,
           nowIso: completedAt,
         });
-        // Reserve before the external side effect. A worker crash may defer a wake,
-        // but it cannot send the same state transition twice on retry.
+        // A crash or uncertain send leaves a reservation until the next eligible pass.
+        // Rat King does not deduplicate a later send after that reservation expires.
         atomicWrite(config.notifiedStatePath, `${JSON.stringify(reserved, null, 2)}\n`);
         try {
           await sendWake({
-            runId,
-            eventId,
             pagePath,
             newFindings,
             totalFindings: findings.length,
             seededScenario,
+            baseline: previous.baselinePending,
           });
         } catch (error) {
-          atomicWrite(config.notifiedStatePath, `${JSON.stringify(next, null, 2)}\n`);
+          if (!(error instanceof NotifyAgentUncertainError)) {
+            atomicWrite(config.notifiedStatePath, `${JSON.stringify(next, null, 2)}\n`);
+          }
           const message = error instanceof Error ? error.message : String(error);
           await emitStage({
             action: "slack.work_state.pass.wake_failed",
@@ -1111,6 +1065,7 @@ export const workStatePass = inngest.createFunction(
         }
         next = {
           ...reserved,
+          baselinePending: false,
           notified: Object.fromEntries(
             Object.entries(reserved.notified).map(([key, entry]) => [
               key,
@@ -1190,9 +1145,9 @@ export const __workStatePassTestUtils = {
   SHIPPED_REACTION,
   RESERVED_WAKE_TTL_MS,
   WORK_STATE_PASS_CRON,
-  deliveryEventId,
   nextNotifiedState,
-  reconcileDeliveredReservations,
+  readNotifiedState,
+  sendWake,
   secretScan,
   slackGet,
 };

@@ -27,6 +27,9 @@ export const VERDICT_ACTION = "capture.cell.shadow.verdict";
 export const MAX_BACKOFF_MS = 5 * 60_000;
 const BASE_BACKOFF_MS = 1_000;
 
+/** Includes the first attempt; 99 backoffs buy 7h 38m 31s before the final attempt. */
+export const MAX_ATTEMPTS = 100;
+
 const NOTHING: Decision = { facts: [], owed: [] };
 
 /** One key per session: runs of a session never race the overlap check. */
@@ -187,8 +190,7 @@ function decideFailed(
   const marker = state.owed.get(step);
   if (marker?.state !== "owed") return NOTHING;
   const attempts = marker.attempts + 1;
-  if (failure.class === "transient") {
-    // Transient failures never go dead: they back off and trip the age alarm.
+  if (failure.class === "transient" && attempts < MAX_ATTEMPTS) {
     return {
       facts: [],
       owed: [
@@ -203,13 +205,17 @@ function decideFailed(
       ],
     };
   }
+  // The retained dead row is what collectAlerts reads, regardless of failure class.
   const owed: OwedChange[] = [
     {
       kind: "dead",
       run_id: runId,
       step,
       attempts,
-      reason: failure.reason,
+      reason:
+        failure.class === "transient"
+          ? `transient failure exhausted after ${attempts} attempts: ${failure.reason}`
+          : failure.reason,
       replay: replayCommand(runId),
       at,
     },

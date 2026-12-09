@@ -1,7 +1,7 @@
 import { createHmac } from "node:crypto";
 import { $ } from "bun";
-import Redis from "ioredis";
-import { getRedisPort } from "../../lib/redis";
+import type Redis from "ioredis";
+import { createRedisClient } from "../../lib/redis";
 import { inngest } from "../client";
 import type { GatewayContext } from "../middleware/gateway";
 
@@ -12,8 +12,6 @@ const COOLDOWN_SECONDS = 1800;
 const DAILY_KEY_PREFIX = "joelclaw:x:daily";
 const COOLDOWN_KEY = "joelclaw:x:cooldown";
 const URLS_KEY = "joelclaw:x:urls";
-const REDIS_HOST = process.env.REDIS_HOST ?? "localhost";
-const REDIS_PORT = getRedisPort();
 
 type PostCategory = "post" | "adr" | "discovery" | "digest";
 
@@ -70,9 +68,7 @@ function getDateKey(now: Date = new Date()): string {
 }
 
 function createRedis(): Redis {
-  return new Redis({
-    host: REDIS_HOST,
-    port: REDIS_PORT,
+  return createRedisClient({
     commandTimeout: 5000,
   });
 }

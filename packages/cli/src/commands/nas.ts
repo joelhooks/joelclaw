@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { homedir } from "node:os"
 import { dirname } from "node:path"
 import { Command, Options } from "@effect/cli"
 import { NAS_HDD_ROOT, NAS_NVME_ROOT, NAS_SSH_HOST } from "@joelclaw/endpoint-resolver";
@@ -51,7 +52,7 @@ const cfg = loadConfig()
 const WORKER_URL = cfg.workerUrl
 const WORKER_REGISTER_URL = `${WORKER_URL}/api/inngest`
 const WORKER_LABEL = "com.joel.system-bus-worker"
-const HOME_DIR = process.env.HOME ?? "/Users/joel"
+const HOME_DIR = homedir()
 const SYSTEM_BUS_CONFIG_PATH = `${HOME_DIR}/.joelclaw/system-bus.config.json`
 const DEFAULT_SELF_HEALING_CONFIG = {
   selfHealing: {
@@ -758,6 +759,16 @@ const nasHealCmd = Command.make(
   },
   ({ reason, waitMs, restartWaitMs, hours }) =>
     Effect.gen(function* () {
+      if (process.platform !== "darwin") {
+        yield* Console.log(respondError(
+          "nas heal",
+          "NAS heal cannot restart a worker on this platform: this command uses macOS launchd.",
+          "H10_WORKER_RESTART_FAILED",
+          "Use the configured system-bus worker host and its service controller.",
+        ))
+        return
+      }
+
       const inngestClient = yield* Inngest
 
       const restarted = yield* restartWorker().pipe(Effect.either)

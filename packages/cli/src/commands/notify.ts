@@ -135,6 +135,7 @@ const notifySend = Command.make(
     Effect.gen(function* () {
       const parsedContext = parseContextJson(context)
       if (!parsedContext) {
+        process.exitCode = 1;
         yield* Console.log(
           respondError(
             "notify send",
@@ -183,17 +184,26 @@ const notifySend = Command.make(
       }).pipe(Effect.either)
 
       if (result._tag === "Left") {
-        const error = result.left
+        const error = result.left;
+        process.exitCode = 1;
         yield* Console.log(
           respondError(
             "notify send",
             error.message,
             codeOrFallback(error),
             fixOrFallback(error, "Verify Redis/gateway health and retry."),
-            [
-              { command: "joelclaw gateway status", description: "Check gateway daemon and Redis bridge health" },
-              { command: "joelclaw notify send <message> --kind alert", description: "Retry with an explicit semantic kind" },
-            ]
+            error.code === "GATEWAY_RETIRED"
+              ? []
+              : [
+                  {
+                    command: "joelclaw gateway status",
+                    description: "Check gateway daemon and Redis bridge health",
+                  },
+                  {
+                    command: "joelclaw notify send <message> --kind alert",
+                    description: "Retry with an explicit semantic kind",
+                  },
+                ],
           )
         )
         return

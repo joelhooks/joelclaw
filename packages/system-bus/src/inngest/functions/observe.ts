@@ -3,10 +3,10 @@ import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { embed } from "@joelclaw/inference-router";
 import { NonRetriableError } from "inngest";
-import Redis from "ioredis";
+import type Redis from "ioredis";
 // Observability is centralized in packages/system-bus/src/lib/inference.ts (inference router).
 import { infer } from "../../lib/inference";
-import { getRedisPort } from "../../lib/redis";
+import { createRedisClient } from "../../lib/redis";
 import * as typesense from "../../lib/typesense";
 import { DEDUP_THRESHOLD } from "../../memory/retrieval";
 import { type CategorySource, classifyObservationCategory, type MemoryCategoryId, normalizeCategoryId, TAXONOMY_VERSION } from "../../memory/taxonomy-v1";
@@ -107,9 +107,7 @@ function isVectorSearchConfigError(message: string): boolean {
 function getRedisClient(): Redis {
   if (!redisClient) {
     const isTestEnv = process.env.NODE_ENV === "test" || process.env.BUN_TEST === "1";
-    redisClient = new Redis({
-      host: process.env.REDIS_HOST ?? "localhost",
-      port: getRedisPort(),
+    redisClient = createRedisClient({
       lazyConnect: true,
       retryStrategy: isTestEnv ? () => null : undefined,
     });

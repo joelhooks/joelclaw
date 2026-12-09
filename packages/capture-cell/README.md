@@ -39,7 +39,9 @@ checksums, not development dependencies. Nothing is deployed by this package.
   `run_id`) isn't in flight. It goes in arrival order and never waits for a gap.
   - Deterministic failures go `dead` with the reason and `capture-cell replay <run_id>`.
     These are a missing or unreadable blob, a byte or SHA mismatch, or an OTEL 4xx.
-  - Transient failures back off, capped at 5 min, and never go dead.
+  - Transient failures back off, capped at 5 min per retry. On the 100th failed
+    attempt, the step goes `dead`. The cell keeps the run and failed marker, and
+    the alert names the run, step, and replay command.
 - Shadow `append` (`src/shadow-append.ts`) uses the identity checks shared with
   `appendSessionCapture` (`@joelclaw/memory`).
   - It parses outside the read and opens one read-only transaction per verdict.

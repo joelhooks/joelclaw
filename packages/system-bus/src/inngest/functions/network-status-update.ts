@@ -38,7 +38,6 @@ const KNOWN_DAEMONS = [
 ] as const;
 
 const K8S_OPERATOR_SSH_FLAGS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"] as const;
-const K8S_KUBECTL_PATH = process.env.K8S_KUBECTL_PATH?.trim() || "/opt/homebrew/bin/kubectl";
 
 const DEFAULT_DAEMON_DESCRIPTIONS: Record<string, string> = {
   "agent-secrets": "Encrypted secrets daemon (leases API keys/tokens)",
@@ -59,7 +58,7 @@ function runCommand(command: string): string {
 }
 
 type PlacedKubectlCommand = {
-  command: "kubectl" | "ssh";
+  command: string;
   args: string[];
   operatorHost: string;
   hostedHere: boolean;
@@ -82,9 +81,10 @@ export function buildPlacedKubectlCommand(
     options.placement
   );
 
+  const kubectl = options.kubectlPath?.trim() || process.env.K8S_KUBECTL_PATH?.trim() || "kubectl";
   if (placement.hostedHere) {
     return {
-      command: "kubectl",
+      command: kubectl,
       args: [...kubectlArgs],
       operatorHost: placement.hostname,
       hostedHere: true,
@@ -101,7 +101,8 @@ export function buildPlacedKubectlCommand(
     args: [
       ...K8S_OPERATOR_SSH_FLAGS,
       operatorHost,
-      options.kubectlPath ?? K8S_KUBECTL_PATH,
+      // SSH joins argv for the remote shell; keep the override a single executable name.
+      `'${kubectl.replaceAll("'", "'\\''")}'`,
       ...kubectlArgs,
     ],
     operatorHost,
@@ -111,11 +112,23 @@ export function buildPlacedKubectlCommand(
 
 function runPlacedKubectl(kubectlArgs: readonly string[]): string {
   const target = buildPlacedKubectlCommand(kubectlArgs);
-  return execFileSync(target.command, target.args, {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-    timeout: 10_000,
-  }).trim();
+  const command = target.hostedHere ? Bun.which(target.command) : "ssh";
+  const fix = "Fix: set K8S_KUBECTL_PATH to an executable on the Kubernetes operator host or put kubectl on that host’s PATH.";
+  if (!command) {
+    throw new Error(`kubectl was not found on the Kubernetes operator host. ${fix}`);
+  }
+  try {
+    return execFileSync(command, target.args, {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 10_000,
+    }).trim();
+  } catch (error) {
+    if (!target.hostedHere && error instanceof Error && "status" in error && (error.status === 126 || error.status === 127)) {
+      throw new Error(`Could not execute kubectl on the Kubernetes operator host. ${fix}`, { cause: error });
+    }
+    throw error;
+  }
 }
 
 async function listByType(type: string): Promise<ResourceDoc[]> {

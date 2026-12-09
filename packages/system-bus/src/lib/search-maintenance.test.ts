@@ -7,6 +7,8 @@ import {
   classifySearchProjection,
   detectCaptureGrowth,
   parseStartupBudgetMs,
+  checkHardAlert,
+  deliverHardAlert,
   sendHardAlert,
   stableAlertId,
 } from "./search-maintenance";
@@ -167,6 +169,45 @@ describe("search health projection", () => {
 });
 
 describe("hard alert delivery", () => {
+  test("Rat King emits the hard-alert telemetry and reports acceptance, not delivery", async () => {
+    const events: unknown[] = [];
+    const options = {
+      eventId: "fixture-alert",
+      source: "fixture",
+      latchKey: "fixture",
+      quietWindowMs: 60_000,
+      attemptCap: 3,
+      latch: alwaysOpenLatch,
+      emitEvent: async (event: unknown) => {
+        events.push(event);
+      },
+    };
+    await expect(checkHardAlert(options)).resolves.toMatchObject({ speak: true });
+    await expect(deliverHardAlert({ ...options, deliver: async () => undefined })).resolves.toEqual(
+      { accepted: true },
+    );
+    expect(events).toEqual([
+      expect.objectContaining({
+        action: "alert.latch.checked",
+        metadata: expect.objectContaining({ eventId: "fixture-alert", alertSource: "fixture" }),
+      }),
+      expect.objectContaining({
+        action: "alert.receipt.unconfirmed",
+        metadata: expect.objectContaining({ eventId: "fixture-alert", accepted: true }),
+      }),
+    ]);
+    const failure = new Error("Rat King refused the send");
+    await expect(
+      deliverHardAlert({
+        ...options,
+        deliver: async () => {
+          throw failure;
+        },
+      }),
+    ).rejects.toBe(failure);
+    expect(events).toHaveLength(2);
+  });
+
   test("uses notify alert and waits for terminal delivery", async () => {
     const commands: readonly string[][] = [];
     await sendHardAlert({

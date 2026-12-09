@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test"
+import { userInfo } from "node:os"
+import { join } from "node:path"
 import {
   collectGatewayDoctor,
   detectCrashRelaunch,
@@ -59,6 +61,25 @@ function healthyDependencies(overrides: Partial<GatewayDoctorDependencies> = {})
 }
 
 describe("gateway doctor", () => {
+  test.skipIf(process.platform === "win32")("uses the OS account home when HOME is unset", async () => {
+    const home = process.env.HOME
+    const override = process.env.JOELCLAW_GATEWAY_REPO_ROOT
+    delete process.env.HOME
+    delete process.env.JOELCLAW_GATEWAY_REPO_ROOT
+    try {
+      const report = await collectGatewayDoctor({ live: false }, healthyDependencies({
+        pid: () => "",
+        repoRoot: undefined,
+        lifecycleMarker: () => null,
+      }))
+      expect(report.stages.find((stage) => stage.name === "source")?.evidence).toMatchObject({
+        repoRoot: join(userInfo().homedir, "Code", "joelhooks", "joelclaw"),
+      })
+    } finally {
+      if (home !== undefined) process.env.HOME = home
+      if (override !== undefined) process.env.JOELCLAW_GATEWAY_REPO_ROOT = override
+    }
+  })
   test("detects a crash relaunch only when a newer process differs from the operator restart", () => {
     expect(detectCrashRelaunch({
       currentPid: "87618",
