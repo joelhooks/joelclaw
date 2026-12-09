@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { access, mkdir, readFile, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, extname, join } from "node:path";
+import { basename, delimiter, extname, join } from "node:path";
 import { NAS_HDD_ROOT, NAS_INGEST_STAGING_ROOT } from "@joelclaw/endpoint-resolver";
 import { NonRetriableError } from "inngest";
 import {
@@ -710,15 +710,27 @@ export async function extractPdfText(
 ): Promise<{ text: string; pageCount: number | null }> {
   // Primary: opendataloader-pdf — structured markdown with tables, headings, reading order
   const tmpDir = `/tmp/odl-${Date.now()}`;
-  // Set JAVA_HOME for opendataloader-pdf (requires Java 11+)
-  const javaHome =
-    process.env.JAVA_HOME || "/opt/homebrew/opt/openjdk/libexec/openjdk.jdk/Contents/Home";
-  const odlProc = Bun.spawn(["opendataloader-pdf", path, "-o", tmpDir, "-f", "markdown", "-q"], {
-    env: {
-      ...process.env,
-      JAVA_HOME: javaHome,
-      PATH: `/opt/homebrew/opt/openjdk/bin:${process.env.PATH}`,
-    },
+  const env = { ...process.env };
+  const javaHome = env.JAVA_HOME?.trim();
+  if (javaHome) {
+    const javaBin = join(javaHome, "bin");
+    if (!Bun.which(join(javaBin, "java"))) {
+      throw new Error("JAVA_HOME does not contain an executable bin/java. Fix: set JAVA_HOME to a JDK or unset it and put Java on PATH.");
+    }
+    env.JAVA_HOME = javaHome;
+    env.PATH = env.PATH ? `${javaBin}${delimiter}${env.PATH}` : javaBin;
+  } else {
+    delete env.JAVA_HOME;
+    if (!Bun.which("java", { PATH: env.PATH })) {
+      throw new Error("PDF extraction requires Java. Fix: set JAVA_HOME to a JDK or put Java on the worker PATH.");
+    }
+  }
+  const loader = Bun.which("opendataloader-pdf", { PATH: env.PATH });
+  if (!loader) {
+    throw new Error("opendataloader-pdf was not found. Fix: install it on the worker PATH.");
+  }
+  const odlProc = Bun.spawn([loader, path, "-o", tmpDir, "-f", "markdown", "-q"], {
+    env,
     stdout: "pipe",
     stderr: "pipe",
   });

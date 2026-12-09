@@ -1,10 +1,8 @@
-import { describe, expect, test } from "bun:test";
-import {
-  type IncidentLatchStore,
-  makeIncidentLatch,
-} from "@joelclaw/incident-latch";
+import { describe, expect, mock, test } from "bun:test";
+import { type IncidentLatchStore, makeIncidentLatch } from "@joelclaw/incident-latch";
 import { Effect } from "effect";
 import {
+  __functionHealthTestUtils,
   cronCadenceMs,
   cronScheduleCadenceMs,
   type FunctionHealthDependencies,
@@ -56,8 +54,10 @@ function dependencies(
       id: "healthy-run",
       startedAt: "2026-07-24T17:17:00.000Z",
     }),
-    notifyDeadCron: async () => undefined,
-    resolveDeadCron: async () => undefined,
+    checkDeadCron: async () => ({ speak: true, kind: "first" }),
+    resolveDeadCron: async () => false,
+    sendDigest: async () => ({ accepted: true }),
+    report: async () => undefined,
     sleep: async () => undefined,
     now: () => NOW,
     monitorStartedAt: NOW - 24 * 60 * 60_000,
@@ -101,6 +101,89 @@ function memoryLatchStore(): IncidentLatchStore {
 }
 
 describe("function registration and cron run health", () => {
+  test("skips the retired stale sweep without relaxing registration repair", async () => {
+    const retired = "system-bus-host-conversation-thread-stale-sweep";
+    const expected = expectedMap();
+    expected.set(retired, { name: "Retired stale sweep", triggers: ["CRON:0 * * * *"] });
+    const registered = registeredMap();
+    for (const slug of [
+      "system-bus-host-gateway/behavior.daily-review",
+      "system-bus-host-telegram-noise-rate-guard",
+    ]) {
+      expected.set(slug, { name: slug, triggers: ["CRON:0 * * * *"] });
+      registered.set(slug, { ...registeredMap().get(SLUG)!, slug });
+    }
+    let registrationAttempts = 0;
+    const checked: string[] = [];
+    const result = await runFunctionHealthCheck(
+      dependencies({
+        expected: async () => expected,
+        registered: async () => registered,
+        register: async () => {
+          registrationAttempts += 1;
+          registered.set(retired, { ...registeredMap().get(SLUG)!, slug: retired });
+        },
+        readLastSuccessfulRun: async ({ slug }) => {
+          checked.push(slug);
+          return null;
+        },
+      }),
+    );
+    expect(registrationAttempts).toBe(1);
+    expect(result.registration.missingBefore).toEqual([retired]);
+    expect(result.registration.missingAfter).toEqual([]);
+    expect(checked).toEqual([SLUG]);
+    expect(result.cron.checked).toBe(1);
+  });
+
+  test("checks every cron and sends a single digest with dead and recovered rows", async () => {
+    const expected = expectedMap();
+    const registered = registeredMap();
+    const staleTwo = "system-bus-host-system/agent-usage.scan";
+    const recovered = "system-bus-host-recovered";
+    const unreadable = "system-bus-host-unreadable";
+    for (const slug of [unreadable, staleTwo, recovered]) {
+      expected.set(slug, expectedMap().get(SLUG)!);
+      registered.set(slug, { ...registeredMap().get(SLUG)!, slug });
+    }
+    const checked: string[] = [];
+    const bodies: string[] = [];
+    const reports: string[] = [];
+    const readLastSuccessfulRun = async ({ slug }: RegisteredFunctionSpec) => {
+      checked.push(slug);
+      if (slug === unreadable) throw new Error("GraphQL unavailable for fixture");
+      return slug === recovered ? { id: "healthy", startedAt: new Date(NOW).toISOString() } : null;
+    };
+    await expect(
+      runFunctionHealthCheck(
+        dependencies({
+          expected: async () => expected,
+          registered: async () => registered,
+          readLastSuccessfulRun,
+          resolveDeadCron: async (slug) => slug === recovered,
+          sendDigest: async (digest) => {
+            bodies.push(__functionHealthTestUtils.cronDigestMessage(digest));
+            throw new Error("Rat King refused the send");
+          },
+          report: async (outcome) => {
+            reports.push(outcome.digest, ...outcome.failures);
+          },
+        }),
+      ),
+    ).rejects.toThrow("2 failure(s)");
+
+    expect(checked).toEqual([SLUG, unreadable, staleTwo, recovered]);
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]).toContain(SLUG);
+    expect(bodies[0]).toContain(staleTwo);
+    expect(bodies[0]).toContain(`Recovered crons (1):\n- ${recovered}`);
+    expect(reports).toEqual([
+      "failed",
+      `${unreadable}: Error: GraphQL unavailable for fixture`,
+      "cron digest: Error: Rat King refused the send",
+    ]);
+  });
+
   test("re-registers a missing function and proves it appeared", async () => {
     let registered = new Map<string, RegisteredFunctionSpec>();
     let registrationPuts = 0;
@@ -173,23 +256,23 @@ describe("function registration and cron run health", () => {
       id: "stale-run",
       startedAt: "2026-07-24T15:17:00.000Z",
     });
-    const notifyDeadCron = async () => {
-      const decision = await Effect.runPromise(latch.check(SLUG, {
-        quietWindowMs: 24 * 60 * 60_000,
-        attemptCap: 3,
-      }));
-      if (decision.speak) notifications += 1;
-      return decision.speak;
-    };
+    const deps = dependencies({
+      readLastSuccessfulRun,
+      checkDeadCron: () =>
+        Effect.runPromise(
+          latch.check(SLUG, {
+            quietWindowMs: 24 * 60 * 60_000,
+            attemptCap: 3,
+          }),
+        ),
+      sendDigest: async () => {
+        notifications += 1;
+        return { accepted: true };
+      },
+    });
 
-    const first = await runFunctionHealthCheck(dependencies({
-      readLastSuccessfulRun,
-      notifyDeadCron,
-    }));
-    const second = await runFunctionHealthCheck(dependencies({
-      readLastSuccessfulRun,
-      notifyDeadCron,
-    }));
+    const first = await runFunctionHealthCheck(deps);
+    const second = await runFunctionHealthCheck(deps);
 
     expect(first.cron.stale).toHaveLength(1);
     expect(first.cron.stale[0]).toMatchObject({
@@ -202,15 +285,44 @@ describe("function registration and cron run health", () => {
     expect(notifications).toBe(1);
   });
 
+  test("refused digests leave the incident open and stop at the cap", async () => {
+    const latch = makeIncidentLatch(memoryLatchStore(), { now: () => NOW });
+    const sendDigest = mock(async () => {
+      throw new Error("refused");
+    });
+    const resolveDeadCron = mock(async () => true);
+    const deps = dependencies({
+      readLastSuccessfulRun: async () => null,
+      checkDeadCron: () =>
+        Effect.runPromise(
+          latch.check(SLUG, {
+            quietWindowMs: 24 * 60 * 60_000,
+            attemptCap: 3,
+          }),
+        ),
+      sendDigest,
+      resolveDeadCron,
+    });
+    await expect(runFunctionHealthCheck(deps)).rejects.toThrow("refused");
+    await expect(runFunctionHealthCheck(deps)).resolves.toBeDefined();
+    await expect(runFunctionHealthCheck(deps)).rejects.toThrow("refused");
+    await expect(runFunctionHealthCheck(deps)).resolves.toBeDefined();
+    expect(sendDigest).toHaveBeenCalledTimes(2);
+    expect(resolveDeadCron).not.toHaveBeenCalled();
+  });
+
   test("does not alert a never-run cron before two cadences elapse", async () => {
     let notifications = 0;
-    const result = await runFunctionHealthCheck(dependencies({
-      readLastSuccessfulRun: async () => null,
-      monitorStartedAt: NOW - 90 * 60_000,
-      notifyDeadCron: async () => {
-        notifications += 1;
-      },
-    }));
+    const result = await runFunctionHealthCheck(
+      dependencies({
+        readLastSuccessfulRun: async () => null,
+        monitorStartedAt: NOW - 90 * 60_000,
+        sendDigest: async () => {
+          notifications += 1;
+          return { accepted: true };
+        },
+      }),
+    );
 
     expect(result.cron.stale).toEqual([]);
     expect(notifications).toBe(0);
@@ -218,11 +330,14 @@ describe("function registration and cron run health", () => {
 
   test("resolves the incident latch after a successful run", async () => {
     const resolved: string[] = [];
-    const result = await runFunctionHealthCheck(dependencies({
-      resolveDeadCron: async (slug) => {
-        resolved.push(slug);
-      },
-    }));
+    const result = await runFunctionHealthCheck(
+      dependencies({
+        resolveDeadCron: async (slug) => {
+          resolved.push(slug);
+          return true;
+        },
+      }),
+    );
 
     expect(result.cron.stale).toEqual([]);
     expect(resolved).toEqual([SLUG]);

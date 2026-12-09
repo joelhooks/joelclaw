@@ -8,17 +8,23 @@ import {
 import { inngest } from "../client";
 import type { GatewayContext } from "../middleware/gateway";
 
-const LK = "/opt/homebrew/bin/lk";
-
 export const voiceSyntheticCall = inngest.createFunction(
   { id: "voice-synthetic-call", concurrency: { limit: 1 }, retries: 0 },
   { cron: "TZ=America/Los_Angeles 5 12 * * *" },
   async ({ step, ...rest }) => {
     const gateway = (rest as { gateway?: GatewayContext }).gateway;
     const result = await step.run("place-synthetic-call", () => {
+      const room = `canary-synthetic-${Date.now()}`;
+      const lk = Bun.which(process.env.LIVEKIT_CLI_PATH?.trim() || "lk");
+      if (!lk) {
+        return {
+          ok: false as const,
+          detail: "LiveKit CLI was not found. Fix: set LIVEKIT_CLI_PATH to an executable or put lk on the worker PATH.",
+          room,
+        };
+      }
       const env = livekitEnv();
       const did = leaseSecretStrict("telnyx_phone_number");
-      const room = `canary-synthetic-${Date.now()}`;
       const request = JSON.stringify({
         sip_trunk_id: OUTBOUND_TRUNK_ID,
         sip_call_to: did,
@@ -29,7 +35,7 @@ export const voiceSyntheticCall = inngest.createFunction(
       });
       const started = Date.now();
       try {
-        execFileSync(LK, ["sip", "participant", "create", "-"], {
+        execFileSync(lk, ["sip", "participant", "create", "-"], {
           env,
           input: request,
           timeout: 60_000,
@@ -40,7 +46,7 @@ export const voiceSyntheticCall = inngest.createFunction(
         return { ok: false as const, detail: String(error), room };
       } finally {
         try {
-          execFileSync(LK, ["room", "delete", room], { env, timeout: 10_000, stdio: "ignore" });
+          execFileSync(lk, ["room", "delete", room], { env, timeout: 10_000, stdio: "ignore" });
         } catch {
           // Best-effort cleanup.
         }

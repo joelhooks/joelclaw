@@ -9,11 +9,31 @@ import {
   buildBackfillClassification,
   buildChunkRecords,
   buildExtractedTextPath,
+  extractPdfText,
   mergeDocumentPathAliases,
   resetManifestInferenceCache,
   resolveBackfillConcepts,
   resolveManifestInference,
 } from "./docs-ingest";
+
+test("PDF extraction reports missing Java or an invalid explicit JAVA_HOME before spawning", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "docs-java-"));
+  const previousPath = process.env.PATH;
+  const previousJavaHome = process.env.JAVA_HOME;
+  process.env.PATH = dir;
+  delete process.env.JAVA_HOME;
+  try {
+    await expect(extractPdfText(join(dir, "sample.pdf"))).rejects.toThrow("PDF extraction requires Java");
+    process.env.JAVA_HOME = dir;
+    await expect(extractPdfText(join(dir, "sample.pdf"))).rejects.toThrow("JAVA_HOME does not contain an executable bin/java");
+  } finally {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    if (previousJavaHome === undefined) delete process.env.JAVA_HOME;
+    else process.env.JAVA_HOME = previousJavaHome;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 function buildSampleChunkRecords() {
   const docId = "doc-test-1";
@@ -175,18 +195,18 @@ test("docs-ingest temp text artifacts use run-unique paths", () => {
 
 test("docs-ingest path alias merge preserves canonical path and dedupes variants", () => {
   const merged = mergeDocumentPathAliases({
-    currentNasPath: "/Volumes/services/joelclaw/books/business/The-Learning-Game.pdf",
-    existingNasPath: "/Volumes/services/joelclaw/books/programming/The-Learning-Game.pdf",
+    currentNasPath: "/Volumes/nas-services/joelclaw/books/business/The-Learning-Game.pdf",
+    existingNasPath: "/Volumes/nas-services/joelclaw/books/programming/The-Learning-Game.pdf",
     existingNasPaths: [
-      "/Volumes/services/joelclaw/books/programming/The-Learning-Game.pdf",
-      "/Volumes/services/joelclaw/books/business/The-Learning-Game.pdf",
+      "/Volumes/nas-services/joelclaw/books/programming/The-Learning-Game.pdf",
+      "/Volumes/nas-services/joelclaw/books/business/The-Learning-Game.pdf",
     ],
   });
 
-  expect(merged.canonicalNasPath).toBe("/Volumes/services/joelclaw/books/programming/The-Learning-Game.pdf");
+  expect(merged.canonicalNasPath).toBe("/Volumes/nas-services/joelclaw/books/programming/The-Learning-Game.pdf");
   expect(merged.nasPaths).toEqual([
-    "/Volumes/services/joelclaw/books/programming/The-Learning-Game.pdf",
-    "/Volumes/services/joelclaw/books/business/The-Learning-Game.pdf",
+    "/Volumes/nas-services/joelclaw/books/programming/The-Learning-Game.pdf",
+    "/Volumes/nas-services/joelclaw/books/business/The-Learning-Game.pdf",
   ]);
 });
 
@@ -241,7 +261,7 @@ test("docs-ingest manifest-backed classification yields backfill strategy", asyn
     process.env.MANIFEST_ARCHIVE_MANIFEST_PATH = manifestPath;
     resetManifestInferenceCache();
 
-    const nasPath = "/Volumes/services/joelclaw/books/programming/1706.03762.pdf";
+    const nasPath = "/Volumes/nas-services/joelclaw/books/programming/1706.03762.pdf";
     const manifestInference = await resolveManifestInference(nasPath);
     expect(manifestInference).toBeTruthy();
     expect(manifestInference?.id).toBe("fixture-1706");

@@ -1,6 +1,7 @@
 import { Args, Command, Options } from "@effect/cli"
 import { FileSystem } from "@effect/platform"
 import { BunContext } from "@effect/platform-bun"
+import { redisConnectionOptions, resolveRedisEndpoint } from "@joelclaw/queue/src/redis-endpoint"
 import { Console, Context, Effect, Option } from "effect"
 import { Inngest } from "../inngest"
 import { respond } from "../response"
@@ -396,9 +397,12 @@ export const loopStatusCmd = Command.make(
       const loopData = yield* Effect.tryPromise({
         try: async () => {
           const Redis = (await import("ioredis")).default
+          const endpoint = resolveRedisEndpoint(process.env, (env) => ({
+            host: env.REDIS_HOST ?? "localhost",
+            port: parseInt(env.REDIS_PORT ?? "6379", 10),
+          }))
           const redis = new Redis({
-            host: process.env.REDIS_HOST ?? "localhost",
-            port: parseInt(process.env.REDIS_PORT ?? "6379", 10),
+            ...redisConnectionOptions(endpoint),
             lazyConnect: true,
             connectTimeout: 3000,
             commandTimeout: 5000,

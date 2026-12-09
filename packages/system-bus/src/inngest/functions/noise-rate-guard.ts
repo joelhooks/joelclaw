@@ -7,8 +7,7 @@ import {
 } from "@joelclaw/message-journal";
 // @joelclaw/message-journal owns the Effect runtime used by its services.
 import { Effect, Layer } from "@joelclaw/message-journal/node_modules/effect";
-import Redis from "ioredis";
-import { getRedisPort } from "../../lib/redis";
+import { createRedisClient } from "../../lib/redis";
 import { emitOtelEvent } from "../../observability/emit";
 import { inngest } from "../client";
 
@@ -302,9 +301,7 @@ export async function enqueueNoiseRateDigestItemWithRedis(
 async function enqueueDigestItem(
   item: NoiseRateDigestItem,
 ): Promise<{ queued: boolean }> {
-  const redis = new Redis({
-    host: process.env.REDIS_HOST ?? "localhost",
-    port: getRedisPort(),
+  const redis = createRedisClient({
   });
   try {
     return await enqueueNoiseRateDigestItemWithRedis(redis, item);

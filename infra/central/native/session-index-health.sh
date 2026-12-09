@@ -14,6 +14,8 @@ RECOVER_AFTER_FAILURES="${RECOVER_AFTER_FAILURES:-3}"
 RECOVERY_COOLDOWN_SECONDS="${RECOVERY_COOLDOWN_SECONDS:-900}"
 INDEX_PROGRESS_WINDOW_SECONDS="${INDEX_PROGRESS_WINDOW_SECONDS:-900}"
 STATE_DIR="${STATE_DIR:-${CENTRAL_ROOT}/state/session-index-health}"
+# Root-only header file carrying the worker's emit token (written by the installer).
+EMIT_TOKEN_HEADER_FILE="${EMIT_TOKEN_HEADER_FILE:-${CENTRAL_ROOT}/etc/session-index-health/emit-token.header}"
 LOG_PREFIX="session-index-health"
 
 mkdir -p "${STATE_DIR}"
@@ -47,6 +49,16 @@ log() {
 
 http_ok() {
   curl --noproxy '*' --connect-timeout 2 --max-time 5 -fsS "$1" >/dev/null 2>&1
+}
+
+# The SDK registration route may require a signature during drain. Probe the
+# worker's read-only health route instead, and require registered functions.
+worker_ok() {
+  body="$(curl --noproxy '*' --connect-timeout 2 --max-time 5 -fsS "${WORKER_URL}/" 2>/dev/null)" || return 1
+  # Keep the worker decision independent of optional language runtimes: a
+  # missing interpreter must not turn a healthy worker into a restart target.
+  printf '%s\n' "${body}" | grep -q '"status"[[:space:]]*:[[:space:]]*"running"' || return 1
+  printf '%s\n' "${body}" | grep -Eq '"count"[[:space:]]*:[[:space:]]*[1-9][0-9]*[[:space:]]*[,}]'
 }
 
 # /health stays 200 while the search threadpool is dead (2026-08-07 wedge:
@@ -91,6 +103,15 @@ index_stats() {
 }
 
 post_otel() {
+  # The worker refuses emits without its token. curl reads the header from the
+  # file, so the token never appears in argv.
+  if [ -r "${EMIT_TOKEN_HEADER_FILE}" ]; then
+    curl --noproxy '*' --connect-timeout 2 --max-time 5 -fsS \
+      -H 'content-type: application/json' \
+      -H "@${EMIT_TOKEN_HEADER_FILE}" \
+      --data-binary "@$1" "${WORKER_URL}/observability/emit" >/dev/null 2>&1
+    return
+  fi
   curl --noproxy '*' --connect-timeout 2 --max-time 5 -fsS \
     -H 'content-type: application/json' \
     --data-binary "@$1" "${WORKER_URL}/observability/emit" >/dev/null 2>&1
@@ -267,7 +288,7 @@ if ! http_ok "${INNGEST_URL}/health"; then
   status="degraded"
   reason="inngest_unavailable"
   actionable=1
-elif ! http_ok "${WORKER_URL}/api/inngest"; then
+elif ! worker_ok; then
   status="degraded"
   reason="worker_unavailable"
   actionable=1

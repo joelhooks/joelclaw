@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process"
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { homedir } from "node:os"
 import { dirname } from "node:path"
 
 export const GATEWAY_RESTART_MARKER_PATH = "/tmp/joelclaw/gateway.operator-restart.json"
@@ -188,7 +189,7 @@ function defaultRepoRoot(pid: number | null): string {
       // Fall through to the canonical operator checkout.
     }
   }
-  return `${process.env.HOME ?? "/Users/joel"}/Code/joelhooks/joelclaw`
+  return `${homedir()}/Code/joelhooks/joelclaw`
 }
 
 function defaultSourceChanges(repoRoot: string): readonly string[] {

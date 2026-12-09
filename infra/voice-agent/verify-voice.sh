@@ -46,7 +46,14 @@ gui_session() { launchctl print "gui/$(id -u)" >/dev/null; }
 # `secrets health` performs slow checks that can outlive the CLI's 5s timeout and
 # block the daemon's following lease requests. Status is the fast liveness probe.
 secrets_healthy() { secrets status >/dev/null; }
-lease_named() { lease "$1" >/dev/null; }
+# Presence check by name: one `secrets list` per run, no value leased. Leasing 11 values every
+# 30 minutes only to discard them was ~500 leases/day of exposure for a health check. Probes that
+# actually call a provider (LiveKit, Typesense, Telnyx) still lease their own value.
+SECRET_NAMES=""
+secret_named() {
+  [[ -n "$SECRET_NAMES" ]] || SECRET_NAMES="$(secrets list 2>/dev/null)" || return 1
+  grep -Fq "\"name\": \"$1\"" <<<"$SECRET_NAMES"
+}
 
 cleanup_room() {
   if [[ -n "$ROOM" && ${#LK_ENV[@]} -gt 0 ]]; then
@@ -63,13 +70,15 @@ live_dispatch() {
   LK_ENV=("LIVEKIT_URL=$url" "LIVEKIT_API_KEY=$key" "LIVEKIT_API_SECRET=$secret")
   ROOM="canary-verify-$(date +%s)"
   env "${LK_ENV[@]}" /opt/homebrew/bin/lk room create "$ROOM" >/dev/null || return 1
-  local i
-  for i in {1..10}; do
+  # A cold LiveKit agent subprocess took 28.8s to initialize; leave a margin
+  # so this probe doesn't delete the room before the queued job can join.
+  local started=$SECONDS
+  while (( SECONDS - started < 45 )); do
     output="$(env "${LK_ENV[@]}" /opt/homebrew/bin/lk room participants list "$ROOM" 2>/dev/null || true)"
     if grep -Eq 'agent-[[:alnum:]_-]+' <<<"$output"; then return 0; fi
     sleep 2
   done
-  printf 'no agent-* participant joined %s within 20s\n' "$ROOM"
+  printf 'no agent-* participant joined %s within 45s\n' "$ROOM"
   return 1
 }
 
@@ -159,12 +168,18 @@ probe 'voice LaunchAgent installed and running' plist_running
 probe 'GUI launchd session available' gui_session
 probe 'agent-secrets healthy' secrets_healthy
 for secret in livekit_url livekit_api_key livekit_api_secret openrouter_api_key deepgram_api_key elevenlabs_api_key gog_keyring_password slack_user_token telnyx_api_key telnyx_phone_number joel_phone_number; do
-  probe "secret leases: $secret" lease_named "$secret"
+  probe "secret stored: $secret" secret_named "$secret"
 done
 probe 'LiveKit worker dispatch registered' live_dispatch
 probe 'no recent voice-agent FATAL crash loop' no_recent_fatal
 probe 'Typesense healthy' typesense_healthy
-probe 'voice recall tool registered with non-empty observation index' recall_tool_healthy
+# Flowing memory is halted on purpose (10-11), so no new distilled hits can
+# land in the 7-day window. Grade halted instead of failing until it resumes.
+if [[ -e "$HOME/.joelclaw/flowing-memory/HALTED" ]]; then
+  printf 'ok   %s (halted: flowing memory frozen)\n' 'voice recall tool registered with non-empty observation index'
+else
+  probe 'voice recall tool registered with non-empty observation index' recall_tool_healthy
+fi
 warn_probe 'wiki edition endpoint healthy' wiki_healthy
 probe 'Telnyx available credit at least $10' balance_check
 warn_probe 'Telnyx available credit at least $25' balance_warn
@@ -179,7 +194,8 @@ last_failures=""
 [[ -f "$STATE_FILE" ]] && last_failures="$(cat "$STATE_FILE")"
 
 VOICE_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
-alert() { "$VOICE_DIR/.venv/bin/python" "$VOICE_DIR/fleet_alert.py" "$@"; }
+# The fleet desk owns voice health (Switchboard 3n3jnobgbkmao).
+alert() { "$VOICE_DIR/.venv/bin/python" "$VOICE_DIR/fleet_alert.py" --to fleet-compute/fleet-desk "$@"; }
 
 # The latch moves only after the alert is delivered, so a failed send retries next tick.
 if [[ "$status" -ne 0 ]]; then

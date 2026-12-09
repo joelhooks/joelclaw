@@ -3,10 +3,10 @@ import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { embed } from "@joelclaw/inference-router";
 import { NonRetriableError } from "inngest";
-import Redis from "ioredis";
+import type Redis from "ioredis";
 // Observability is centralized in packages/system-bus/src/lib/inference.ts (inference router).
 import { infer } from "../../lib/inference";
-import { getRedisPort } from "../../lib/redis";
+import { createRedisClient } from "../../lib/redis";
 import * as typesense from "../../lib/typesense";
 import { DEDUP_THRESHOLD } from "../../memory/retrieval";
 import { type CategorySource, classifyObservationCategory, type MemoryCategoryId, normalizeCategoryId, TAXONOMY_VERSION } from "../../memory/taxonomy-v1";
@@ -19,6 +19,7 @@ import { inngest } from "../client.ts";
 import { sanitizeObservationText, sanitizeObservationTranscript } from "./observation-sanitize";
 import { parseObserverOutput } from "./observe-parser";
 import { OBSERVER_SYSTEM_PROMPT, OBSERVER_USER_PROMPT } from "./observe-prompt";
+import { redactSecrets } from "./observation-secrets";
 
 type ObserveCompactionInput = {
   sessionId: string;
@@ -106,9 +107,7 @@ function isVectorSearchConfigError(message: string): boolean {
 function getRedisClient(): Redis {
   if (!redisClient) {
     const isTestEnv = process.env.NODE_ENV === "test" || process.env.BUN_TEST === "1";
-    redisClient = new Redis({
-      host: process.env.REDIS_HOST ?? "localhost",
-      port: getRedisPort(),
+    redisClient = createRedisClient({
       lazyConnect: true,
       retryStrategy: isTestEnv ? () => null : undefined,
     });
@@ -485,7 +484,7 @@ export const observeSessionFunction = inngest.createFunction(
       };
     }
 
-    const llmOutput = await step.run("call-observer-llm", async () => {
+    const rawLlmOutput = await step.run("call-observer-llm", async () => {
       const sessionName =
         "sessionName" in validatedInput ? validatedInput.sessionName : undefined;
       const transcriptForPrompt = sanitizedMessages;
@@ -521,6 +520,7 @@ Session context:
       }
 
     });
+    const llmOutput = redactSecrets(rawLlmOutput);
 
     const parsedObservations = await step.run(
       "parse-observations",

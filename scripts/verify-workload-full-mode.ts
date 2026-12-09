@@ -1,14 +1,14 @@
 #!/usr/bin/env bun
 
 import { existsSync, mkdtempSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { homedir, tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
 const scriptDir = dirname(fileURLToPath(import.meta.url))
 const repoRoot = dirname(scriptDir)
 const fixtureDir = join(repoRoot, "packages/agent-execution/__fixtures__/full-mode-runtime")
-const inboxDir = join(process.env.HOME || "/Users/joel", ".joelclaw", "workspace", "inbox")
+const inboxDir = join(homedir(), ".joelclaw", "workspace", "inbox")
 const artifactDir = mkdtempSync(join(tmpdir(), "workload-full-mode-"))
 const pollTimeoutMs = 600_000
 const pollIntervalMs = 2_000

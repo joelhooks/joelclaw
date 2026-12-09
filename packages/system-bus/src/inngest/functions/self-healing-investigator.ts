@@ -1,5 +1,4 @@
-import Redis from "ioredis";
-import { getRedisPort } from "../../lib/redis";
+import { createRedisClient } from "../../lib/redis";
 import { restartWorker } from "../../observability/auto-fixes/restart-worker";
 import { emitOtelEvent } from "../../observability/emit";
 import { inngest } from "../client";
@@ -346,9 +345,7 @@ export const selfHealingInvestigator = inngest.createFunction(
     );
     const dryRun = data.dryRun === true;
 
-    const redis = new Redis({
-      host: process.env.REDIS_HOST ?? "localhost",
-      port: getRedisPort(),
+    const redis = createRedisClient({
       lazyConnect: true,
       connectTimeout: 3000,
       commandTimeout: 4000,

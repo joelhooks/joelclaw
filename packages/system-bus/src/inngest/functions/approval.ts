@@ -1,10 +1,10 @@
-import { getRedisPort } from "../../lib/redis";
+import { createRedisClient } from "../../lib/redis";
 /**
  * Agent approval workflow functions.
  * Credits local-approvals by shaiss (ADR-0067).
  */
 
-import Redis from "ioredis";
+import type Redis from "ioredis";
 import { approveRequest, denyRequest, submitRequest } from "../../approvals/core";
 import { inngest } from "../client";
 import { pushGatewayEvent } from "./agent-loop/utils";
@@ -14,9 +14,7 @@ let redisClient: Redis | null = null;
 function getRedis(): Redis {
   if (redisClient) return redisClient;
   const isTest = process.env.NODE_ENV === "test" || process.env.BUN_TEST === "1";
-  redisClient = new Redis({
-    host: process.env.REDIS_HOST ?? "localhost",
-    port: getRedisPort(),
+  redisClient = createRedisClient({
     lazyConnect: true,
     retryStrategy: isTest ? () => null : undefined,
   });

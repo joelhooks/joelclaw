@@ -1,4 +1,7 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   __workStatePassTestUtils,
   classifyChannelRoots,
@@ -132,20 +135,11 @@ describe("work-state thresholds", () => {
 });
 
 describe("notification hygiene", () => {
-  test("builds a stable UUID v4 idempotency key from the transition set", () => {
-    const first = finding();
-    const second = finding("C09LKT871PE:2:stale_started:started");
-    const eventId = __workStatePassTestUtils.deliveryEventId([first, second]);
-    expect(eventId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
-    expect(__workStatePassTestUtils.deliveryEventId([second, first])).toBe(eventId);
-    expect(__workStatePassTestUtils.deliveryEventId([first])).not.toBe(eventId);
-  });
-
   test("only selects state/threshold keys not already notified", () => {
     const first = finding();
     const changed = { ...finding("C0211NSK3TP:1:stale_started:started"), kind: "stale_started" as const, workState: "started" as const };
     const state = {
-      version: 1 as const,
+      version: 2 as const,
       updatedAt: "2026-07-17T15:00:00.000Z",
       runId: "prior",
       notified: {
@@ -165,7 +159,7 @@ describe("notification hygiene", () => {
     const first = finding();
     const reserved = __workStatePassTestUtils.nextNotifiedState({
       previous: {
-        version: 1,
+        version: 2,
         updatedAt: new Date(0).toISOString(),
         runId: "none",
         notified: {},
@@ -189,39 +183,73 @@ describe("notification hygiene", () => {
     ).toEqual([first]);
   });
 
-  test("reconciles a queued reservation before a changed batch is rebuilt", async () => {
+  test("gateway-only state does not suppress a Rat King wake", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "work-state-pass-"));
+    try {
+      const path = join(dir, "notified.json");
+      const first = finding();
+      await writeFile(
+        path,
+        JSON.stringify({
+          version: 1,
+          notified: { [first.key]: { status: "notified" } },
+        }),
+      );
+      const state = __workStatePassTestUtils.readNotifiedState(path);
+      expect(state.baselinePending).toBe(true);
+      expect(selectNewFindings([first], state)).toEqual([first]);
+    } finally {
+      await rm(dir, { recursive: true });
+    }
+  });
+
+  test("v1 cutover sends a single encrypted count and no individual finding pointers", async () => {
     const first = finding();
-    const disappeared = finding("C09LKT871PE:2:stale_started:started");
-    const arrived = finding("C0211NSK3TP:3:untagged:untagged");
-    const deliveryEventId = __workStatePassTestUtils.deliveryEventId([first, disappeared]);
-    const reserved = __workStatePassTestUtils.nextNotifiedState({
-      previous: {
-        version: 1,
-        updatedAt: new Date(0).toISOString(),
-        runId: "none",
-        notified: {},
+    const notify = mock(async () => undefined);
+    await __workStatePassTestUtils.sendWake(
+      {
+        pagePath: "/test/observation.svx",
+        newFindings: [first, finding("another")],
+        totalFindings: 157,
+        seededScenario: false,
+        baseline: true,
       },
-      currentFindings: [first, disappeared],
-      newEntries: [first, disappeared],
-      newStatus: "reserved",
-      newDeliveryEventId: deliveryEventId,
-      runId: "run-1",
-      nowIso: "2026-07-17T15:00:00.000Z",
-    });
-    const reconciled = await __workStatePassTestUtils.reconcileDeliveredReservations(
-      reserved,
-      Date.parse("2026-07-17T15:15:00.000Z"),
-      async (eventId) => eventId === deliveryEventId,
+      notify,
     );
-    expect(reconciled.reconciled).toBe(2);
-    expect(reconciled.state.notified[first.key]?.status).toBe("notified");
-    expect(
-      selectNewFindings(
-        [first, arrived],
-        reconciled.state,
-        Date.parse("2026-07-17T15:15:00.000Z"),
-      ),
-    ).toEqual([arrived]);
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledWith({
+      summary: "Slack work-state baseline: 157 active findings",
+      source: "work-state-pass",
+      message:
+        "Rat King cutover: 157 active findings. See the observation page for details.\nObservation: /test/observation.svx",
+      encrypt: true,
+    });
+  });
+
+  test("sends only the finding pointers and propagates failed delivery", async () => {
+    const first = finding();
+    const params = {
+      pagePath: "/test/observation.svx",
+      newFindings: [first],
+      totalFindings: 2,
+      seededScenario: false,
+    };
+    const failure = new Error("Rat King refused the send");
+    const notify = mock(async () => {
+      throw failure;
+    });
+    await expect(__workStatePassTestUtils.sendWake(params, notify)).rejects.toBe(failure);
+    expect(notify).toHaveBeenCalledWith({
+      summary: "Slack work-state pass: 1 new finding",
+      source: "work-state-pass",
+      message: expect.stringContaining(first.permalink),
+      encrypt: true,
+    });
+    expect(notify).toHaveBeenCalledWith(
+      expect.objectContaining({
+        message: expect.stringContaining(params.pagePath),
+      }),
+    );
   });
 });
 

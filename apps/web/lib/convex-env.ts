@@ -12,8 +12,20 @@ export function readConvexUrl(): string {
   return normalizeEnv(process.env.CONVEX_URL) || normalizeEnv(process.env.NEXT_PUBLIC_CONVEX_URL);
 }
 
+/**
+ * Admin key for server-side Convex reads, or "" to read anonymously.
+ *
+ * A Convex preview deploy key (`preview:<team>:<project>|...`) only
+ * authenticates against a preview deployment that `convex deploy` created.
+ * This app never runs `convex deploy`, so such a key always hits the
+ * production URL and is rejected, which failed every Vercel preview build at
+ * `/[slug]` page data. The reads here are public queries, so drop the key and
+ * read anonymously instead. Never "fix" this by giving Preview the production
+ * key: every PR preview would get admin over production Convex.
+ */
 export function readConvexDeployKey(): string {
-  return normalizeEnv(process.env.CONVEX_DEPLOY_KEY);
+  const key = normalizeEnv(process.env.CONVEX_DEPLOY_KEY);
+  return key.startsWith("preview:") ? "" : key;
 }
 
 export function shouldDegradeStaticGenerationWithoutConvex(): boolean {

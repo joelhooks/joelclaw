@@ -1,4 +1,4 @@
-import { getRedisPort } from "../../lib/redis";
+import { createRedisClient } from "../../lib/redis";
 
 /**
  * Task triage — Sonnet reviews the human-facing Todoist surface via TaskPort.
@@ -10,7 +10,7 @@ import { getRedisPort } from "../../lib/redis";
  * Only notifies gateway when actionable items found. 2h cooldown.
  */
 
-import Redis from "ioredis";
+import type Redis from "ioredis";
 import { infer } from "../../lib/inference";
 import { checkCircuit, recordFailure, recordSuccess } from "../../lib/inference-circuit";
 import { emitOtelEvent } from "../../observability/emit";
@@ -26,9 +26,9 @@ const TRIAGE_HASH_TTL_SECONDS = 4 * 60 * 60; // 4 hours
 
 const TRIAGE_SYSTEM_PROMPT = `You review Todoist tasks for Joel Hooks' personal AI system (joelclaw).
 
-The agent runs on Flagg with access to: file system, git, CLI tools (todoist-cli, granola, slog, gog, etc), Inngest event bus, Redis, Typesense, Vault (Obsidian notes), web search, code execution (TypeScript/Python/Bash), GitHub API, email (Front + Gmail via EmailPort), and SSH to NAS.
+The agent may have access to: file system, git, CLI tools (todoist-cli, granola, slog, gog, etc), Inngest event bus, Redis, Typesense, Vault (Obsidian notes), web search, code execution (TypeScript/Python/Bash), GitHub API, email (Front + Gmail via EmailPort), and SSH to NAS.
 
-Kubernetes is hosted on Panda, not Flagg. Do not classify cluster work as agent-can-do-now unless the task names a supported remote operator path.
+Do not infer Kubernetes placement. Do not classify cluster work as agent-can-do-now unless the task names a supported operator path.
 
 Review only the human-facing task surface provided to you. Machine backlog and system bookkeeping have already been filtered out upstream.
 
@@ -137,9 +137,7 @@ let redisClient: Redis | null = null;
 function getRedis(): Redis {
   if (redisClient) return redisClient;
   const isTest = process.env.NODE_ENV === "test" || process.env.BUN_TEST === "1";
-  redisClient = new Redis({
-    host: process.env.REDIS_HOST ?? "localhost",
-    port: getRedisPort(),
+  redisClient = createRedisClient({
     lazyConnect: true,
     retryStrategy: isTest ? () => null : undefined,
   });
