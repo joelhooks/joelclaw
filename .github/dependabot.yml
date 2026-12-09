@@ -1,7 +1,13 @@
 version: 2
 updates:
+  # One PR a week for all Actions bumps instead of one per action.
+  # From the routine GitHub sweep (gh-sweep), 2026-12-09.
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns:
+          - "*"
