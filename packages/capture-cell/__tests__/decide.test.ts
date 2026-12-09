@@ -3,6 +3,7 @@ import {
   backoffMs,
   decide,
   EMPTY_RUN_STATE,
+  MAX_ATTEMPTS,
   MAX_BACKOFF_MS,
   otelEventId,
   replayCommand,
@@ -269,9 +270,9 @@ describe("decide", () => {
     expect(replayCommand("r1")).toBe("capture-cell replay r1");
   });
 
-  test("a transient failure backs off, capped at five minutes, and never goes dead", () => {
+  test("a transient failure backs off, capped at five minutes, before exhausting attempts", () => {
     let state = capturedState;
-    for (let attempt = 1; attempt <= 40; attempt += 1) {
+    for (let attempt = 1; attempt < MAX_ATTEMPTS; attempt += 1) {
       const decision = decide(state, {
         type: "step_failed",
         run_id: "r1",
@@ -290,7 +291,15 @@ describe("decide", () => {
       });
     }
     expect(backoffMs(1)).toBe(1_000);
-    expect(backoffMs(40)).toBe(MAX_BACKOFF_MS);
+    expect(backoffMs(MAX_ATTEMPTS - 1)).toBe(MAX_BACKOFF_MS);
+  });
+
+  test("backoff totals 7h 38m 31s before the final attempt", () => {
+    let totalMs = 0;
+    for (let attempt = 1; attempt < MAX_ATTEMPTS; attempt += 1) {
+      totalMs += backoffMs(attempt);
+    }
+    expect(totalMs).toBe((7 * 3_600 + 38 * 60 + 31) * 1_000);
   });
 
   test("replay revives a dead marker and re-owes a settled one", () => {

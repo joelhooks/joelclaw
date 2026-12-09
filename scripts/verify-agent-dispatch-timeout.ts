@@ -1,13 +1,14 @@
 #!/usr/bin/env bun
 
 import { existsSync } from "node:fs"
+import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
 const scriptDir = dirname(fileURLToPath(import.meta.url))
 const repoRoot = dirname(scriptDir)
-const inboxDir = join(process.env.HOME || "/Users/joel", ".joelclaw", "workspace", "inbox")
-const registryPath = join(process.env.HOME || "/Users/joel", ".joelclaw", "sandboxes", "registry.json")
+const inboxDir = join(homedir(), ".joelclaw", "workspace", "inbox")
+const registryPath = join(homedir(), ".joelclaw", "sandboxes", "registry.json")
 const pollTimeoutMs = 180_000
 const pollIntervalMs = 2_000
 

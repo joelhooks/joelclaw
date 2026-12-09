@@ -9,6 +9,7 @@
  */
 
 import { existsSync, readdirSync, readFileSync } from "node:fs"
+import { homedir } from "node:os"
 import { join, resolve } from "node:path"
 import { Args, Command, Options } from "@effect/cli"
 import { Console, Effect } from "effect"
@@ -120,7 +121,7 @@ function resolveRepoRoot(cwd: string, homeDir: string): string | null {
 
 function discoverAgents(cwd: string): AgentSummary[] {
   const agents = new Map<string, AgentSummary>()
-  const homeDir = process.env.HOME ?? process.env.USERPROFILE ?? "/Users/joel"
+  const homeDir = process.env.HOME ?? process.env.USERPROFILE ?? homedir()
   const ancestors = collectAncestors(resolve(cwd))
   const repoRoot = resolveRepoRoot(cwd, homeDir)
 

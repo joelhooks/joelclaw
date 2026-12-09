@@ -1,0 +1,36 @@
+---
+title: "Web Preview Builds: Convex Unauthorized"
+type: "project"
+status: "active"
+created_at: "2026-11-30"
+tags:
+  - joelclaw
+  - web
+  - vercel
+  - convex
+---
+
+# Web preview builds fail Unauthorized on `/[slug]` page data
+
+Found by Lockjaw (secret-cell desk) on 2026-11-30 for Switchboard, from joelclaw PR #105's preview build. Production is unaffected.
+
+## Cause
+
+- `apps/web/lib/posts.ts:70-72`, `lib/discoveries.ts:50`, `lib/adrs.ts:93` and `app/network/page.tsx:80` pass `CONVEX_DEPLOY_KEY` to `setAdminAuth` on a `ConvexHttpClient` pointed at `CONVEX_URL` or `NEXT_PUBLIC_CONVEX_URL`.
+- On the Vercel project `joelhooks-projects/joelclaw`:
+  - **Production:** the key is for deployment `prod:tough-panda-917`, and the URL is `tough-panda-917.convex.cloud`. They match.
+  - **Preview:** the key is a Convex **preview-deployment** key (`preview:joelhooks-projects:convex-joelclaw`), but the URL still points at `tough-panda-917`.
+- The build never runs `convex deploy`, so no preview deployment exists for that key. The prod deployment rejects it, which is the Unauthorized error.
+- **Also:** Preview's `NEXT_PUBLIC_CONVEX_URL` and `NEXT_PUBLIC_CONVEX_SITE_URL` carry a trailing newline. `normalizeEnv` strips it, so it's harmless but untidy.
+
+## Ruling (Switchboard, 2026-11-30)
+
+- **Do:** delete Preview's `CONVEX_DEPLOY_KEY`, and re-save the two Preview Convex URLs clean. This rides the next Vercel sitting that brings a write-capable token for `joelhooks-projects`. It is not a separate ask to Joel.
+- **Never:** copy the production deploy key into Preview. Every PR preview build would get admin write over the production Convex database.
+
+## Code fix for the next web change
+
+Stop using the deploy key for public content reads.
+- **Public functions:** read posts, ADRs, discoveries and network data as an anonymous client.
+- **Internal functions:** expose public read wrappers.
+- Keep admin auth only where a build step truly needs it, and never in a request path a preview can reach.

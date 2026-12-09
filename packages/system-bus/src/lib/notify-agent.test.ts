@@ -6,6 +6,7 @@ import {
   NotifyAgentError,
   NotifyAgentUncertainError,
   notifyAgent,
+  notifyFleetDesk,
 } from "./notify-agent";
 
 const input = {
@@ -40,6 +41,42 @@ function setup(exit = 0) {
 }
 
 describe("notifyAgent", () => {
+  test("fleet alerts use the fixed sender and desk and fail on a refused send", async () => {
+    const { deps, spawn } = setup(2);
+    await expect(
+      notifyFleetDesk(
+        {
+          summary: input.summary,
+          source: input.source,
+          message: input.message,
+        },
+        deps,
+      ),
+    ).rejects.toMatchObject({ code: "refused" });
+    expect(spawn.mock.calls[0]?.[0]).toEqual([
+      "ratking",
+      "send",
+      "--as",
+      "joelclaw/system-bus",
+      "--to",
+      "fleet-compute/fleet-desk",
+      "--summary",
+      "Test receipt",
+      "--body",
+      "-",
+      "--json",
+    ]);
+  });
+
+  test("keeps the full fleet digest and supports encrypted pointers", async () => {
+    const { deps, spawn } = setup();
+    const message =
+      "https://team.slack.com/archives/example\n" + "check/function.scan\n".repeat(100);
+    await notifyFleetDesk({ summary: "Digest", message, source: "fixture", encrypt: true }, deps);
+    expect(spawn.mock.calls[0]?.[0]).toContain("--encrypt");
+    expect(new TextDecoder().decode(spawn.mock.calls[0]?.[1].stdin)).toBe(message);
+  });
+
   test("uses exact argv, stdin, a 15s deadline and body-free quiet telemetry", async () => {
     const { deps, spawn, emit, setTimer, clearTimer } = setup();
     await notifyAgent(input, deps);

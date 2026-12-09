@@ -1,4 +1,4 @@
-import { getRedisPort } from "../../lib/redis";
+import { createRedisClient } from "../../lib/redis";
 
 /**
  * Email inbox triage — autonomous agent that favors escalation over silent archiving.
@@ -14,7 +14,7 @@ import { getRedisPort } from "../../lib/redis";
  * 2h cooldown between runs. Daytime only.
  */
 
-import Redis from "ioredis";
+import type Redis from "ioredis";
 import { infer } from "../../lib/inference";
 import { prefetchMemoryContext } from "../../memory/context-prefetch";
 import { getCurrentTasks, hasTaskMatching } from "../../tasks";
@@ -81,9 +81,7 @@ let redisClient: Redis | null = null;
 function getRedis(): Redis {
   if (redisClient) return redisClient;
   const isTest = process.env.NODE_ENV === "test" || process.env.BUN_TEST === "1";
-  redisClient = new Redis({
-    host: process.env.REDIS_HOST ?? "localhost",
-    port: getRedisPort(),
+  redisClient = createRedisClient({
     lazyConnect: true,
     retryStrategy: isTest ? () => null : undefined,
   });

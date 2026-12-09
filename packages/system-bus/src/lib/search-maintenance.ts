@@ -316,29 +316,52 @@ async function emitLatchDecision(
   }
 }
 
-/**
- * Checks the shared incident latch, sends an authorized alert, then waits for
- * the terminal delivery receipt. Redis failures fail open and remain visible in
- * both the returned receipt and OTEL. Only a failed send throws.
- */
-export async function sendHardAlert(input: {
+type HardAlertCheck = {
   eventId: string;
   source: string;
-  message: string;
   latchKey: string;
   quietWindowMs: number;
   attemptCap: number;
-  runCommand?: CommandRunner;
   latch?: IncidentLatch;
   emitEvent?: AlertTelemetryEmitter;
-}): Promise<HardAlertReceipt> {
+};
+
+export async function checkHardAlert(input: HardAlertCheck): Promise<IncidentLatchDecision> {
+  const latch = input.latch ?? defaultIncidentLatch;
+  const decision = await Effect.runPromise(
+    latch.check(input.latchKey, {
+      quietWindowMs: input.quietWindowMs,
+      attemptCap: input.attemptCap,
+    }),
+  );
+  await emitLatchDecision(input, decision, input.emitEvent ?? emitOtelEvent);
+  return decision;
+}
+
+/** Records mailbox acceptance without claiming downstream delivery or resetting any latch. */
+export async function deliverHardAlert(input: {
+  eventId: string;
+  source: string;
+  deliver: () => Promise<void>;
+  emitEvent?: AlertTelemetryEmitter;
+}): Promise<{ accepted: true }> {
+  await input.deliver();
+  await emitUnconfirmedReceipt(
+    input,
+    "Rat King accepted the message; no reader receipt was requested",
+    { accepted: true },
+    input.emitEvent ?? emitOtelEvent,
+  );
+  return { accepted: true };
+}
+
+/** Legacy gateway send followed by a terminal platform receipt. */
+export async function sendHardAlert(
+  input: HardAlertCheck & { message: string; runCommand?: CommandRunner },
+): Promise<HardAlertReceipt> {
   const latch = input.latch ?? defaultIncidentLatch;
   const emitEvent = input.emitEvent ?? emitOtelEvent;
-  const decision = await Effect.runPromise(latch.check(input.latchKey, {
-    quietWindowMs: input.quietWindowMs,
-    attemptCap: input.attemptCap,
-  }));
-  await emitLatchDecision(input, decision, emitEvent);
+  const decision = await checkHardAlert(input);
   if (!decision.speak) {
     return {
       sent: false,
@@ -348,14 +371,16 @@ export async function sendHardAlert(input: {
     };
   }
 
-  const runCommand = input.runCommand ?? defaultCommandRunner;
-  const eventId = decision.kind === "final-notice"
-    ? stableAlertId(`${input.eventId}:final-notice`)
-    : input.eventId;
-  const message = decision.kind === "final-notice"
-    ? `${input.message}\nStill broken. Alert cap reached; stopped trying until recovery.`
-    : input.message;
+  const message =
+    decision.kind === "final-notice"
+      ? `${input.message}\nStill broken. Alert cap reached; stopped trying until recovery.`
+      : input.message;
 
+  const runCommand = input.runCommand ?? defaultCommandRunner;
+  const eventId =
+    decision.kind === "final-notice"
+      ? stableAlertId(`${input.eventId}:final-notice`)
+      : input.eventId;
   try {
     const sent = await runCommand([
       "joelclaw",
@@ -448,6 +473,16 @@ async function unconfirmedReceipt(
   detail: string,
   emitEvent: AlertTelemetryEmitter,
 ): Promise<HardAlertReceipt> {
+  await emitUnconfirmedReceipt(input, detail, { latch }, emitEvent);
+  return { sent: true, receiptConfirmed: false, receiptDetail: detail, latch };
+}
+
+async function emitUnconfirmedReceipt(
+  input: { eventId: string; source: string },
+  detail: string,
+  metadata: Record<string, unknown>,
+  emitEvent: AlertTelemetryEmitter,
+): Promise<void> {
   try {
     await emitEvent({
       level: "warn",
@@ -455,10 +490,9 @@ async function unconfirmedReceipt(
       component: "search-maintenance",
       action: "alert.receipt.unconfirmed",
       success: false,
-      metadata: { eventId: input.eventId, alertSource: input.source, detail, latch },
+      metadata: { eventId: input.eventId, alertSource: input.source, detail, ...metadata },
     });
   } catch {
-    // Telemetry must never turn a delivered alert into a retry storm.
+    // Telemetry failure cannot undo mailbox acceptance.
   }
-  return { sent: true, receiptConfirmed: false, receiptDetail: detail, latch };
 }

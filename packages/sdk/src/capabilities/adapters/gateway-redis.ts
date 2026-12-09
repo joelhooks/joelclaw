@@ -3,6 +3,7 @@ import {
   type MessageEventDocument,
   type MessageEventTraceResult,
 } from "@joelclaw/message-event-log"
+import { redisConnectionOptions, resolveRedisEndpoint } from "@joelclaw/queue/src/redis-endpoint"
 import { createChannelDeliveryAudit, emitGatewayOtel } from "@joelclaw/telemetry"
 import { Effect, ParseResult, Schema } from "effect"
 import { type CapabilityPort, capabilityError } from "../contract"
@@ -129,11 +130,15 @@ function normalizeChannel(channel: string | undefined): string {
 
 async function connectRedis(): Promise<RedisClient> {
   const Redis = (await import("ioredis")).default
-  const configuredHost = (process.env.REDIS_HOST ?? "127.0.0.1").trim()
-  const host = configuredHost === "localhost" ? "127.0.0.1" : configuredHost
+  const endpoint = resolveRedisEndpoint(process.env, (env) => {
+    const configuredHost = (env.REDIS_HOST ?? "127.0.0.1").trim()
+    return {
+      host: configuredHost === "localhost" ? "127.0.0.1" : configuredHost,
+      port: Number.parseInt(env.REDIS_PORT ?? "6379", 10),
+    }
+  })
   const redis = new Redis({
-    host,
-    port: Number.parseInt(process.env.REDIS_PORT ?? "6379", 10),
+    ...redisConnectionOptions(endpoint),
     lazyConnect: true,
     enableOfflineQueue: false,
     maxRetriesPerRequest: 1,
@@ -310,7 +315,24 @@ export const gatewayRedisNotifyAdapter: CapabilityPort<typeof commands> = {
           const priority = args.priority ?? "normal"
           const normalizedChannel = normalizeChannel(args.channel)
           const type = args.type?.trim() || "notify.message"
-          const source = args.source?.trim() || "cli/notify"
+          const source = args.source?.trim() || "cli/notify";
+          if (process.env.JOELCLAW_GATEWAY_ENABLED !== "1") {
+            void emitGatewayOtel({
+              level: "warn",
+              source: "cli",
+              component: "notify",
+              action: "channel.delivery.gateway_retired",
+              success: false,
+              metadata: { source, producer: args.source ?? null },
+            });
+            return yield* Effect.fail(
+              capabilityError(
+                "GATEWAY_RETIRED",
+                "The gateway was removed on 10-02. No notification was queued.",
+                "Send alerts to the owning desk over Rat King. Only for messages addressed to Joel, use dark-wizard's `scripts/message-shitrat.mjs`.",
+              ),
+            );
+          }
           const message = args.message.trim()
 
           if (message.length === 0) {
@@ -375,7 +397,7 @@ export const gatewayRedisNotifyAdapter: CapabilityPort<typeof commands> = {
                 `Failed to resolve notify targets: ${String(error)}`,
                 "Check Redis gateway session state with `joelclaw gateway status`."
               ),
-          })
+          }).pipe(Effect.onError(() => Effect.promise(() => redis.quit().catch(() => {}))));
 
           const targetLists = targets.map(queueKey)
           const targetNotifyChannels = targets.map(notifyKey)
