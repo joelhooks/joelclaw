@@ -39,6 +39,7 @@ Without explicit send approval, draft the reply and stop. Do not turn a direct s
 - Do not open Slack in a browser.
 - Do not call Slack with `curl`.
 - Do not lease or print a Slack token. `jc-slack` owns authentication.
+- Joel's DMs have no permalink verb yet. Read them with the private overlay's read-only DM tool (see the `egghead-slack` skill), not by asking Joel.
 - `jc-slack context` is read-only. Do not react or post unless Joel's request or fleet rules require it.
 - `jc-slack reply` previews by default. Send only with the exact confirmation command from that preview; it uses the single gateway transport.
 - Never claim Slack posting is impossible before checking `jc-slack reply --help`.

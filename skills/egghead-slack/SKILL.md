@@ -30,7 +30,9 @@ Runtime credentials come from `agent-secrets`:
 
 - `slack_bot_token` for Socket Mode, reactions, and bot-authored replies.
 - `slack_app_token` for the Socket Mode connection.
-- `slack_user_token` for approved read-only search and context retrieval.
+- `slack_user_token` for approved read-only search and context retrieval. It is Joel's own token, so it also reads his DMs, group DMs and DM files.
+
+Joel's DMs are readable; never report them as a blind spot. `jc-slack` has no DM verbs yet, so the private runtime overlay carries a read-only DM tool and the key map. It never opens, posts or edits.
 
 Lease credentials only for the command that needs them. Do not copy them into files, logs, prompts, or shell history.
 
