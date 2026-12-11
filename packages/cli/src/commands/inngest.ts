@@ -5,6 +5,7 @@ import { createComposedRecallRequest, runComposedRecallCli } from "@joelclaw/rec
 import { Console, Effect } from "effect"
 import { loadConfig } from "../config"
 import { Inngest } from "../inngest"
+import { assertInngestProxyAuthorized, inngestReadHeaders } from "../inngest-proxy-token"
 import { respond, respondError } from "../response"
 import { isTypesenseApiKeyError, resolveTypesenseApiKey } from "../typesense-auth"
 
@@ -1844,7 +1845,7 @@ async function invokeFunctionBySlug(functionSlug: string, data: Record<string, u
   const query = `mutation InvokeFunction($slug: String!, $data: Map) { invokeFunction(functionSlug: $slug, data: $data) }`
   const resp = await fetch(`${cfg.inngestUrl}/v0/gql`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...inngestReadHeaders() },
     body: JSON.stringify({
       query,
       variables: {
@@ -1854,6 +1855,7 @@ async function invokeFunctionBySlug(functionSlug: string, data: Record<string, u
     }),
   })
 
+  assertInngestProxyAuthorized(resp)
   if (!resp.ok) {
     throw new Error(`Inngest GQL invoke failed (${resp.status})`)
   }
@@ -1884,7 +1886,7 @@ async function appUrlForFunctionSlug(functionSlug: string): Promise<string | nul
 
   const resp = await fetch(`${cfg.inngestUrl}/v0/gql`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...inngestReadHeaders() },
     body: JSON.stringify({ query }),
   })
 
@@ -2162,11 +2164,14 @@ const inngestConnectAuthCmd = Command.make(
       const safeTimeoutMs = Math.max(1_000, Math.min(CONNECT_AUTH_TIMEOUT_MAX_MS, Math.floor(timeoutMs)))
       const probeInstanceId = instanceId.trim().length > 0 ? instanceId.trim() : "joelclaw-cli-probe"
       const startUrl = `${resolvedBaseUrl}${CONNECT_START_PATH}`
+      // Only the configured Inngest base gets the proxy token; a --url override elsewhere never sees it.
+      const proxyHeaders = resolvedBaseUrl === normalizeInngestBaseUrl(cfg.inngestUrl) ? inngestReadHeaders() : {}
 
       const startHttp = yield* Effect.tryPromise({
         try: () => fetch(startUrl, {
           method: "POST",
           headers: {
+            ...proxyHeaders,
             Authorization: `Bearer ${signingKey}`,
           },
         }),
