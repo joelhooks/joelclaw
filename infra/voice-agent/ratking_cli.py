@@ -1,9 +1,9 @@
 """Rat King for the voice worker, through the ratking CLI.
 
-The voice worker speaks as its own name, switchboard/voice, and never as a
-desk. send signs with the name's key and never takes a lease; inbox --all is a
-peek that never acks. Each call has a hard timeout so a tool answers within the
-voice budget.
+The voice worker speaks as its own name from RATKING_VOICE_NAME, defaulting to
+switchboard/voice. send signs with the name's key and never takes a lease;
+inbox --all is a peek that never acks. Each call has a hard timeout so a tool
+answers within the voice budget.
 
 A send is not idempotent. Exit 3 (or a timeout) means it may have landed, so it
 is reported as uncertain and never resent.
@@ -12,13 +12,20 @@ is reported as uncertain and never resent.
 from __future__ import annotations
 
 import json
+import logging
 import os
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
-VOICE_NAME = "switchboard/voice"
+DEFAULT_VOICE_NAME = "switchboard/voice"
+VOICE_NAME = (os.environ.get("RATKING_VOICE_NAME") or "").strip() or DEFAULT_VOICE_NAME
+if not re.fullmatch(r"[a-z][a-z0-9-]*/[a-z][a-z0-9-]*", VOICE_NAME):
+    logging.getLogger(__name__).warning("Invalid RATKING_VOICE_NAME; using %s", DEFAULT_VOICE_NAME)
+    VOICE_NAME = DEFAULT_VOICE_NAME
+
 CLI = Path.home() / "Code" / "joelhooks" / "rat-king" / "apps" / "ratking-cli" / "bin" / "ratking.ts"
 NODE_FALLBACK = Path.home() / ".local" / "share" / "fnm" / "aliases" / "default" / "bin" / "node"
 

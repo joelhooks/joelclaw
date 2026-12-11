@@ -1,3 +1,5 @@
+import importlib
+import os
 import subprocess
 import time
 import unittest
@@ -98,6 +100,40 @@ class RatKingCliTest(unittest.TestCase):
             ratking_cli.send("switchboard", "s", "b", cc=["switchboard"])
         self.assertNotIn("--cc", run.call_args.args[0])
         self.assertIn("switchboard/voice", run.call_args.args[0])
+
+    def test_voice_name_override_reaches_send_and_text(self) -> None:
+        import main
+
+        self.addCleanup(importlib.reload, ratking_cli)
+        with patch.dict(os.environ, {"RATKING_VOICE_NAME": "  switchboard/voice-guest  "}):
+            importlib.reload(ratking_cli)
+
+        with patch.object(subprocess, "run", return_value=_proc(0, '{"delivered":{"id":"x"}}')) as run:
+            ratking_cli.send("switchboard", "s", "b")
+        args = run.call_args.args[0]
+        self.assertEqual(args[args.index("--as") + 1], "switchboard/voice-guest")
+
+        body = voice_desk.body("Check the worker", "ask")
+        self.assertIn("Reply to switchboard/voice-guest to reach the call", body)
+        self.assertIn("Sent by switchboard/voice-guest on Joel's spoken instruction", body)
+        with patch.object(main, "load_soul", return_value=""):
+            self.assertIn("as switchboard/voice-guest, with the Switchboard copied", main.build_system_instructions())
+
+    def test_invalid_voice_name_warns_once_and_uses_default(self) -> None:
+        self.addCleanup(importlib.reload, ratking_cli)
+        with patch.dict(os.environ, {"RATKING_VOICE_NAME": "switchboard/voice/guest"}):
+            with self.assertLogs("ratking_cli", level="WARNING") as logs:
+                importlib.reload(ratking_cli)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("Invalid RATKING_VOICE_NAME", logs.output[0])
+        self.assertEqual(ratking_cli.VOICE_NAME, "switchboard/voice")
+
+    def test_blank_voice_name_uses_default_without_warning(self) -> None:
+        self.addCleanup(importlib.reload, ratking_cli)
+        with patch.dict(os.environ, {"RATKING_VOICE_NAME": " \t "}):
+            with self.assertNoLogs("ratking_cli", level="WARNING"):
+                importlib.reload(ratking_cli)
+        self.assertEqual(ratking_cli.VOICE_NAME, "switchboard/voice")
 
 
 class MainHelpersTest(unittest.TestCase):

@@ -1,7 +1,7 @@
 """Alert the Switchboard over Rat King from a launchd check, with a receipt.
 
-Replaces the retired `joelclaw notify`. Sends as switchboard/voice (the voice
-line's own name). --latch KEY sends only when this KEY's text changed since the
+Replaces the retired `joelclaw notify`. Sends as the voice worker's configured
+Rat King name. --latch KEY sends only when this KEY's text changed since the
 last delivered alert, so a daily check doesn't repeat itself.
 
     fleet_alert.py --summary "one line" --body "detail" [--latch sms-vetting]
