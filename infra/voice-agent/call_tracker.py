@@ -2,49 +2,91 @@
 
 Environment:
   CONVEX_URL: self-hosted Convex deployment URL (module disables itself if absent).
-  CONVEX_ADMIN_KEY: optional self-hosted deploy/admin key used as bearer auth when
-  supported by the installed client. Never required on the call-answering path.
+  CONVEX_ADMIN_KEY: optional self-hosted deploy/admin key sent as admin auth.
+  Never required on the call-answering path.
 
-Every public write only submits background work. Remote calls have a one-second
-caller-side deadline; failures are silently dropped. Three consecutive failures
-open a 30-second circuit before one recovery probe is allowed.
+Every public write only submits background work to a small thread pool; the event
+loop never waits on Convex. Each write is one stdlib HTTP POST to /api/mutation
+with a hard socket timeout. Failures are dropped and logged once per room. Three
+consecutive failures open a 30-second circuit before one recovery probe is allowed.
+
+Never use the native `convex.ConvexClient` here. Its mutation() blocks while holding
+the GIL, so an unreachable backend froze the whole agent process: no audio, no
+LiveKit events, no IPC pong, and LiveKit killed every answered call as unresponsive
+(2026-12-11, tests/test_call_tracker_freeze.py). urllib releases the GIL on I/O.
 """
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
+import logging
 import os
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, TimeoutError
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from convex import ConvexClient
+logger = logging.getLogger("joelclaw-voice.call-tracker")
 
 _TIMEOUT_S = 1.0
 _HEARTBEAT_S = 5.0
 _FAILURE_LIMIT = 3
 _RECOVERY_PROBE_S = 30.0
+_WARNED_ROOMS_MAX = 256
 _dispatch_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="call-tracker-dispatch")
-_remote_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="call-tracker-remote")
 _lock = threading.Lock()
 _failures = 0
 _disabled_until = 0.0
-_client: ConvexClient | None = None
+_warned_rooms: set[str] = set()
 
 
-def _get_client() -> ConvexClient | None:
-    global _client
+class _HttpMutationClient:
+    """Convex's public HTTP function API, stdlib only, with a hard timeout."""
+
+    def __init__(self, url: str, admin_key: str = "") -> None:
+        self.endpoint = url.rstrip("/") + "/api/mutation"
+        self.headers = {"Content-Type": "application/json"}
+        if admin_key:
+            self.headers["Authorization"] = f"Convex {admin_key}"
+
+    def mutation(self, name: str, args: dict[str, Any]) -> Any:
+        body = json.dumps({"path": name, "args": args, "format": "json"}).encode()
+        request = urllib.request.Request(self.endpoint, data=body, headers=self.headers, method="POST")
+        with urllib.request.urlopen(request, timeout=_TIMEOUT_S) as response:
+            payload = json.loads(response.read() or b"{}")
+        if payload.get("status") != "success":
+            raise RuntimeError(f"convex mutation {name} returned status {payload.get('status')!r}")
+        return payload.get("value")
+
+
+_client: _HttpMutationClient | None = None
+_client_url = ""
+
+
+def _get_client() -> _HttpMutationClient | None:
+    global _client, _client_url
     url = os.environ.get("CONVEX_URL", "").strip()
     if not url:
         return None
-    if _client is None:
-        _client = ConvexClient(url)
-        admin_key = os.environ.get("CONVEX_ADMIN_KEY", "").strip()
-        if admin_key and hasattr(_client, "set_admin_auth"):
-            _client.set_admin_auth(admin_key)  # type: ignore[attr-defined]
+    if _client is None or _client_url != url:
+        _client = _HttpMutationClient(url, os.environ.get("CONVEX_ADMIN_KEY", "").strip())
+        _client_url = url
     return _client
+
+
+def _warn_once(room: str, name: str, error: BaseException) -> None:
+    with _lock:
+        if room in _warned_rooms:
+            return
+        if len(_warned_rooms) >= _WARNED_ROOMS_MAX:
+            _warned_rooms.clear()
+        _warned_rooms.add(room)
+    # The error type only: messages can carry URLs or server text.
+    logger.warning("call tracking unavailable for room %s (%s on %s); the call continues",
+                   room or "-", type(error).__name__, name)
 
 
 def _call_mutation(name: str, args: dict[str, Any]) -> None:
@@ -52,18 +94,17 @@ def _call_mutation(name: str, args: dict[str, Any]) -> None:
     with _lock:
         if time.monotonic() < _disabled_until:
             return
-    client = _get_client()
-    if client is None:
-        return
-    remote = _remote_executor.submit(client.mutation, name, args)
     try:
-        remote.result(timeout=_TIMEOUT_S)
-    except (Exception, TimeoutError):
-        remote.cancel()
+        client = _get_client()
+        if client is None:
+            return
+        client.mutation(name, args)
+    except Exception as error:
         with _lock:
             _failures += 1
             if _failures >= _FAILURE_LIMIT:
                 _disabled_until = time.monotonic() + _RECOVERY_PROBE_S
+        _warn_once(str(args.get("room", "")), name, error)
         return
     with _lock:
         _failures = 0
@@ -71,7 +112,10 @@ def _call_mutation(name: str, args: dict[str, Any]) -> None:
 
 
 def _fire(name: str, args: dict[str, Any]) -> None:
-    _dispatch_executor.submit(_call_mutation, name, args)
+    try:
+        _dispatch_executor.submit(_call_mutation, name, args)
+    except RuntimeError:
+        pass  # executor shut down at interpreter exit: telemetry is optional
 
 
 def _caller_hash(caller: str) -> str:
