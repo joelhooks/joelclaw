@@ -17,6 +17,7 @@ import math
 import time
 import os
 import random
+import socket
 import re
 import subprocess
 from datetime import datetime
@@ -2301,6 +2302,28 @@ async def _run_guest_outbound_session(ctx, cfg: dict, spec: dict) -> None:
     ctx.shutdown(reason="guest outbound cap")
 
 
+WORKER_HOST_ATTRIBUTE = "joelclaw.worker_host"
+_background_tasks: set[asyncio.Task] = set()
+
+
+def worker_host() -> str:
+    """Short host name of this worker, so a canary can say which worker took a room."""
+    return socket.gethostname().split(".")[0] or "unknown"
+
+
+def _announce_worker(ctx) -> None:
+    """Tag the agent participant with this worker's host, in the background: the call
+    never waits on it and a failure is dropped. Room participants see it; callers don't."""
+    try:
+        task = asyncio.ensure_future(
+            ctx.room.local_participant.set_attributes({WORKER_HOST_ATTRIBUTE: worker_host()})
+        )
+    except Exception:
+        return
+    _background_tasks.add(task)
+    task.add_done_callback(lambda t: (_background_tasks.discard(t), t.cancelled() or t.exception()))
+
+
 async def entrypoint(ctx) -> None:
     cfg = load_config()
     agent_cfg = cfg.get("agent", {})
@@ -2316,6 +2339,7 @@ async def entrypoint(ctx) -> None:
     # and judge their number attribute; judging the room name early rejects
     # every call whose name doesn't embed a caller (all outbound rooms).
     await ctx.connect()
+    _announce_worker(ctx)
     # A guest call never runs the private probes, not even to discard them.
     guest_room = ctx.room.name.startswith(GUEST_OUTBOUND_ROOM_PREFIX)
     # Slow probes (recall, calendar, status) start now and finish in the background;

@@ -47,3 +47,24 @@ Leased via `agent-secrets` in `run.sh`:
 - `deepgram_api_key`
 - `elevenlabs_api_key`
 - `gog_keyring_password`
+
+## Call tracking must never block
+
+`call_tracker.py` posts live-call telemetry to Convex over plain HTTP with a 1 s
+timeout, from a background thread. Never use the native `convex.ConvexClient` in the
+worker: its mutation blocks while holding the GIL, so an unreachable backend froze the
+whole agent process and every answered call went silent (2026-12-11).
+`tests/test_call_tracker_freeze.py` guards this.
+
+## Answered guest-call canary
+
+```bash
+./canary-guest-call.sh               # prints the plan, places no call
+./canary-guest-call.sh --place-call  # dials our own number as a guest call
+```
+
+It dials only our own Telnyx number into a `call-outbound-guest-canary-*` room, listens
+as a hidden participant, and passes only when the agent's audio track carries speech.
+The JSON line names the worker host that took the room and the agent identity
+(`agent-<job id>`, greppable in that worker's log). One short call, capped at 120 s.
+It never runs on a timer.
