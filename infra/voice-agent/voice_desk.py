@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import re
 
+import ratking_cli
+
 FILLER = {"the", "desk", "agent", "owner", "boss", "please", "to", "a"}
 # Common words that say nothing about which item is meant.
 STOPWORDS = FILLER | {"and", "or", "of", "for", "on", "in", "it", "is", "our", "we", "that", "this", "with", "from", "fix", "name", "one"}
@@ -56,11 +58,11 @@ def spoken_name(entry: dict) -> str:
 def body(message: str, kind: str) -> str:
     lead = "Joel asks, on his verified voice call" if kind == "ask" else "Joel, on his verified voice call"
     reply = (
-        "\n\nReply to switchboard/voice to reach the call, or to switchboard; Joel hears back through the Switchboard."
+        f"\n\nReply to {ratking_cli.VOICE_NAME} to reach the call, or to switchboard; Joel hears back through the Switchboard."
         if kind == "ask"
         else ""
     )
-    return f"{lead}: {message}{reply}\n\nSent by switchboard/voice on Joel's spoken instruction. Switchboard copied."
+    return f"{lead}: {message}{reply}\n\nSent by {ratking_cli.VOICE_NAME} on Joel's spoken instruction. Switchboard copied."
 
 
 def find_item(ref: str, items: list[dict]) -> dict | None:

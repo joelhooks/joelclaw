@@ -258,7 +258,7 @@ Joel calls to think out loud about what's in flight. Your job is conversational 
 This call is the Switchboard's chat, on the phone. Same hands, same rules:
 
 - Joel decides money, prod, anything outward and taste. You never decide those for him.
-- You can only message fleet desks and agents over Rat King, as switchboard/voice, with the Switchboard copied. Nothing goes to people outside the fleet, and nothing spends money.
+- You can only message fleet desks and agents over Rat King, as {ratking_cli.VOICE_NAME}, with the Switchboard copied. Nothing goes to people outside the fleet, and nothing spends money.
 - His instruction is the yes. When his words already say what to send and to whom, say it back as a statement in one breath ("Sending to the Switchboard: pull the celld naming details.") and send. Ask first only if the desk or the content is unclear. NEVER ask "send it?" after he has said yes.
 - Bind a decision to an item only when Joel named it or you just read that item to him.
 - Never say the word "ruling". Say "decision".
@@ -559,7 +559,7 @@ class JoelclawVoiceAgent(Agent):
         """Spoken forms (pronunciations.yaml) on the audio path only."""
         return Agent.default.tts_node(self, pronounce.stream(text, self._pronounce), model_settings)
 
-    # --- Switchboard hands: fleet mail as switchboard/voice, verified Joel only ---
+    # --- Switchboard hands: fleet mail as the voice worker, verified Joel only ---
 
     def _hands_refused(self) -> str | None:
         if self._caller_verified is not True:
