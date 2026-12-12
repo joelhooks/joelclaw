@@ -15,7 +15,7 @@ Scan Joel's email inboxes (Front), triage conversations by importance, flag nois
 ## Canonical Email Interface
 
 - **Front is canonical** for all email triage in joelclaw.
-- **Never use `gog gmail` for triage** — `bricks@aihero.dev`, VIP threads, and all inboxes are in Front.
+- **Never use `gog gmail` for triage** — group lists, VIP threads, and all inboxes are in Front.
 - Use `gog` for Google Workspace operations (Calendar, Drive, Docs, etc.), not email triage.
 
 ## Front Search API Reference
@@ -45,8 +45,8 @@ The CLI `--before` and `--after` flags accept `YYYY-MM-DD` and convert automatic
 - `to:<handle>` — recipient (includes to/cc/bcc)
 - `cc:<handle>`, `bcc:<handle>` — specific fields
 - `recipient:<handle>` — any role (from, to, cc, bcc)
-- Multiple same-type filters use **OR** logic: `from:a@x.com from:b@x.com` → either
-- Different filter types use **AND** logic: `from:a@x.com to:b@x.com` → both
+- Multiple same-type filters use **OR** logic: `from:a@example.com from:b@example.com` → either
+- Different filter types use **AND** logic: `from:a@example.com to:b@example.com` → both
 
 ### Entity filters (use IDs, not names)
 - `inbox:<inbox_id>` — e.g. `inbox:inb_xxxxx`
@@ -71,7 +71,7 @@ Front search has **no negation** — no `-from:`, no `NOT`, no exclusion operato
 joelclaw email inbox                          # default: is:open, 50 results
 joelclaw email inbox -n 100                   # more results
 joelclaw email inbox -q "is:open is:unreplied"  # awaiting reply
-joelclaw email inbox --from notifications@github.com  # by sender
+joelclaw email inbox --from someone@example.com    # by sender
 joelclaw email inbox --before 2026-02-01      # auto-converts to unix ts
 joelclaw email inbox --after 2026-01-15       # auto-converts to unix ts
 joelclaw email inbox --page-token "TOKEN"     # pagination (from previous response)
@@ -79,7 +79,7 @@ joelclaw email inbox --page-token "TOKEN"     # pagination (from previous respon
 
 Flags can be combined:
 ```bash
-joelclaw email inbox --from matt@totaltypescript.com --after 2026-02-01 -n 20
+joelclaw email inbox --from someone@example.com --after 2026-02-01 -n 20
 ```
 
 ### Archiving is retired
@@ -92,7 +92,7 @@ joelclaw email read --id cnv_xxx
 joelclaw email read --id cnv_xxx --refresh   # bypass local cache
 ```
 
-`joelclaw email read` uses a local thread + attachment cache (default TTL: 60 minutes). Cache path: `~/.cache/joelclaw/email/`. Use `--refresh` to bypass cache and force a fresh fetch from Front.
+`joelclaw email read` uses a local thread + attachment cache (default TTL: 60 minutes). The cache lives in the joelclaw email cache directory (override with `JOELCLAW_EMAIL_CACHE_DIR`). Use `--refresh` to bypass cache and force a fresh fetch from Front.
 
 ### Read output shape + jq patterns
 
@@ -136,7 +136,7 @@ Useful follow-up queries:
 ```bash
 joelclaw email inbox -q "is:open is:unreplied" -n 50   # awaiting reply
 joelclaw email inbox --before 2026-01-01 -n 50          # old stuff to clean
-joelclaw email inbox --from notifications@github.com    # CI noise check
+joelclaw email inbox --from ci-bot@example.com          # CI noise check
 ```
 
 ### 2. Categorize using inference
@@ -183,14 +183,14 @@ joelclaw email read --id cnv_xxx
 - Draft-then-approve for replies — never send directly
 - Front search results are eventually consistent — recently archived items may still appear in search for a few minutes
 - Pagination: responses include `next_page_token` when more results exist; pass via `--page-token`
-- `[aih]` subject prefix indicates AI Hero project threads via `bricks@aihero.dev` Google Group. Key participants: Alex Hillman, Matt Pocock, Amy Hoy. Treat as VIP: always surface, never archive.
+- `[aih]` subject prefix indicates AI Hero project threads from the project's group list. Treat as VIP: always surface, never archive.
 
 ## Signals for "Reply Needed"
 
 These are heuristics, not rules. Use judgment for each:
 
 - `Re:` prefix + real person sender (not a bot/noreply)
-- `[aih]` prefix — AI Hero collaboration via `bricks@aihero.dev` (Alex Hillman, Matt Pocock, Amy Hoy). VIP: always surface, never archive.
+- `[aih]` prefix — AI Hero project collaboration. VIP: always surface, never archive.
 - Direct questions in subject line
 - Meeting invitations from known contacts
 - Threads where Joel was the last sender and someone replied
@@ -198,7 +198,7 @@ These are heuristics, not rules. Use judgment for each:
 
 ## Signals for "Noise"
 
-- `noreply@`, `no-reply@`, `notifications@` senders with no actionable content
+- no-reply and notification-only senders with no actionable content
 - Marketing subject patterns: "LAST chance", "% off", "deal", "unlock", "limited time"
 - Duplicate conversations (same subject from same sender — flag all but the most recent)
 - Resolved monitoring alerts (`RESOLVED` in subject)
@@ -208,8 +208,6 @@ These are heuristics, not rules. Use judgment for each:
 ## Common Noise Senders
 
 These are historically high-volume, low-signal senders. Find them with a `from:` filter and report them as noise:
-```
-notifications@github.com        — CI failures, dependabot, PR notifications
-alerts@alerts.betterstack.com   — resolved uptime alerts
-no-reply@is.email.nextdoor.com  — neighborhood spam
-```
+- CI and code-host notification senders: failures, dependency bots, PR notifications
+- Uptime monitoring alert senders: resolved alerts
+- Neighborhood and social network digests

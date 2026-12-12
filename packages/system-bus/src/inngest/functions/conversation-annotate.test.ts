@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 
-const { readFrontConversation, mapFrontConversationPayload } = await import("./conversation-annotate");
+const { readFrontConversation, mapFrontConversationPayload, searchFrontConversations } = await import("./conversation-annotate");
 
 const TOKEN = "front-test-token-abcdef0123456789";
 
@@ -57,7 +57,53 @@ function stubFront(calls: Call[], overrides: { conversationStatus?: number } = {
 }
 
 describe("readFrontConversation", () => {
-  test("annotate source no longer shells out to the retired joelclaw email CLI", () => {
+  test("long thread: same messages request and window as `joelclaw email read`", async () => {
+    // The CLI called GET /conversations/{id}/messages with no query and never
+    // followed pagination, so it saw Front's default first page only.
+    const firstPage = Array.from({ length: 50 }, (_, i) => ({
+      id: `msg_${String(i).padStart(3, "0")}`,
+      created_at: 1_765_000_000 + i * 60,
+      is_inbound: i % 2 === 0,
+      text: i === 0 ? "x".repeat(800) : `message ${i}`,
+      recipients: [{ role: "from", name: "Sender", handle: "sender@example.com" }],
+    }));
+    const secondPage = [{ id: "msg_page2", created_at: 1_700_000_000, is_inbound: true, text: "older" }];
+    const calls: string[] = [];
+    const fetchImpl = (async (input: string | URL | Request) => {
+      const url = String(input);
+      calls.push(url);
+      const parsed = new URL(url);
+      if (parsed.pathname === "/conversations/cnv_long") return Response.json({ id: "cnv_long" });
+      if (parsed.pathname === "/conversations/cnv_long/messages") {
+        if (parsed.searchParams.get("page_token")) return Response.json({ _results: secondPage, _pagination: {} });
+        return Response.json({
+          _results: firstPage,
+          _pagination: { next: "https://api2.frontapp.com/conversations/cnv_long/messages?page_token=p2" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const payload = await readFrontConversation({ conversationId: "cnv_long", token: TOKEN, fetchImpl });
+
+    expect(calls).toEqual([
+      "https://api2.frontapp.com/conversations/cnv_long",
+      "https://api2.frontapp.com/conversations/cnv_long/messages",
+    ]);
+    expect(payload.messages.map((m) => m.id)).toEqual(firstPage.map((m) => m.id));
+    expect(payload.messages.some((m) => m.id === "msg_page2")).toBe(false);
+    expect(payload.messages[0]?.body).toHaveLength(500);
+    expect(payload.messages[1]).toEqual({
+      id: "msg_001",
+      from: { name: "Sender", email: "sender@example.com" },
+      date: new Date((1_765_000_000 + 60) * 1000).toISOString(),
+      is_inbound: false,
+      body: "message 1",
+      attachments: [],
+    });
+  });
+
+  test("annotate source does not shell out to the joelclaw email CLI", () => {
     const source = readFileSync(new URL("./conversation-annotate.ts", import.meta.url), "utf8");
     expect(source).not.toMatch(/node:child_process/);
     expect(source).not.toMatch(/execSync\(|spawnSync\(|spawn\(/);
@@ -162,6 +208,31 @@ describe("readFrontConversation", () => {
       }) as unknown as typeof fetch,
     }).then(() => null, (e: unknown) => e as Error);
     expect(network?.message).toBe("front conversations/cnv_123 request failed");
+  });
+
+  test("search errors carry only endpoint and status, never the upstream body", async () => {
+    const ECHO = "fake-echoed-secret-ftok_9f8e7d6c5b4a";
+    for (const status of [401, 403, 429, 500]) {
+      const error = await searchFrontConversations({
+        query: "is:open is:unreplied",
+        limit: 50,
+        token: TOKEN,
+        fetchImpl: (async () =>
+          new Response(`{"error":"denied","token":"${ECHO}"}`, { status })) as unknown as typeof fetch,
+      }).then(() => null, (e: unknown) => e as Error);
+
+      expect(error?.message).toBe(`front conversations/search HTTP ${status}`);
+      expect(error?.message).not.toContain(ECHO);
+      expect(error?.message).not.toContain(TOKEN);
+    }
+
+    const invalid = await searchFrontConversations({
+      query: "is:open",
+      limit: 10,
+      token: TOKEN,
+      fetchImpl: (async () => new Response(`not json ${ECHO}`, { status: 200 })) as unknown as typeof fetch,
+    }).then(() => null, (e: unknown) => e as Error);
+    expect(invalid?.message).toBe("front conversations/search returned invalid JSON");
   });
 
   test("mapper fills CLI defaults for sparse Front records", () => {

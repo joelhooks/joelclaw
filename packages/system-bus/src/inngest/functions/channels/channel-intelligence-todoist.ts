@@ -160,7 +160,8 @@ function parseFrontCandidates(payload: unknown): EmailCandidate[] {
 
 /**
  * Unreplied open Front conversations as email candidates. Read-only Front
- * search GET with FRONT_API_TOKEN; replaces the retired `joelclaw email inbox`.
+ * search GET with FRONT_API_TOKEN, the same search `joelclaw email inbox`
+ * runs, without shelling out to the CLI.
  */
 export async function scanFrontUnreplied(input: {
   token: string | undefined;

@@ -1,6 +1,6 @@
 # Inngest Functions
 
-For private topology, see `.brain/resources/operator-network-context.svx` in the private dark-wizard repo and the `tailnet-topology` skill. Replace angle-bracket placeholders before running commands.
+Private topology lives in the operator's private notes, not in this repo. Replace angle-bracket placeholders before running commands.
 
 Canonical notes for `packages/system-bus/src/inngest/functions/`.
 
@@ -28,7 +28,7 @@ Canonical notes for `packages/system-bus/src/inngest/functions/`.
 - `vip/email-received` analysis/brief inference must stay inside bounded prompt and timeout budgets: compact the prompt to head+tail thread context plus clipped link/memory/repo/access-gap excerpts, include prompt-size metadata on the `infer()` calls, and use `maxAttempts: 1` when a caller-specific fallback plan is better than spending an overall request budget on a toothless router fallback chain.
 - `vip/email-threads.backfill` is the one-shot Front history hydrator for Typesense `email_threads`: ensure the collection first, resolve VIP sender emails from `getVipSenders()`, walk `/contacts/alt:email:{email}/conversations` with `_pagination.next`, fetch each conversation's messages, and upsert canonical thread docs so narrative VIP briefs can refer to prior email arcs.
 - For inference calls that must return machine-readable output, set `json: true` plus `requireJson: true` (and `requireTextOutput: true` where needed) so null/empty outputs are treated as failures, not successes.
-- ADR pitch automation now has a closed funnel: `system-heartbeat` emits `adr/pitch.requested` once per local morning window (8:00–10:00 America/Los_Angeles) behind Redis key `adr:pitch:last-fired` with a 20h TTL; `adr-daily-pitch` emits OTEL `pitch.sent`; `telegram-callback` emits OTEL `pitch.responded`; `adr-pitch-execute` handles `adr/pitch.approved` by reading the ADR file from `~/Vault/docs/decisions`, running `codex exec --full-auto -C <repo> "<prompt>"` (prompt is positional; `-p` is Codex profile, not prompt), verifying `bunx tsc --noEmit`, storing rollback metadata at `adr:pitch:rollback:<adr_number>`, and sending Telegram success/failure notifications via `pushGatewayEvent`.
+- ADR pitch automation now has a closed funnel: `system-heartbeat` emits `adr/pitch.requested` once per local morning window (8:00–10:00 America/Los_Angeles) behind Redis key `adr:pitch:last-fired` with a 20h TTL; `adr-daily-pitch` emits OTEL `pitch.sent`; `telegram-callback` emits OTEL `pitch.responded`; `adr-pitch-execute` handles `adr/pitch.approved` by reading the ADR file from the decisions directory in the notes vault, running `codex exec --full-auto -C <repo> "<prompt>"` (prompt is positional; `-p` is Codex profile, not prompt), verifying `bunx tsc --noEmit`, storing rollback metadata at `adr:pitch:rollback:<adr_number>`, and sending Telegram success/failure notifications via `pushGatewayEvent`.
 - Worker code must not import `packages/cli/src/*` via relative paths. Keep recovery-runbook helpers local to `packages/system-bus` (or move them to a leaf package) and avoid introducing `@joelclaw/system-bus` ↔ `@joelclaw/sdk` dependency cycles that break Turbo/Vercel builds.
 - `memory/friction-fix` automation is disabled by default (`FRICTION_FIX_AUTOMATION_ENABLED` must be exactly `true`). It previously checked out branches in the canonical host repo and left the worker on `friction-fix/*`; do not re-enable until the implementation uses an isolated worktree/sandbox and cannot mutate the serving checkout.
 - Host worker `serve.ts` must set a high Bun `idleTimeout` for `/api/inngest`. Self-hosted Inngest registration PUTs can exceed Bun's 10s default under cron/backlog pressure; when that happens the CLI sees `curl: (52) Empty reply from server`, the worker logs a Bun request timeout, and the runtime keeps stale triggers.
@@ -98,8 +98,8 @@ Operational boundary for Phase 1:
   - `github/package.published` remains on the legacy direct-to-Inngest path for now.
 - `content/updated` is the remaining launchd-backed pilot family behind `QUEUE_PILOTS=content`:
   - canonical watcher source now lives in `infra/launchd/com.joel.content-sync-watcher.plist` and `scripts/content-sync-watcher.sh`.
-  - the watcher reads `~/.config/system-bus.env` on each trigger and chooses `joelclaw queue emit content/updated` when the `content` pilot is enabled, otherwise it falls back to legacy `joelclaw send content/updated`.
-  - this keeps the queue cutover reversible without leaving an untracked plist in `~/Library/LaunchAgents` as the only source of truth.
+  - the watcher reads the system-bus env file (`system-bus.env` in the user config directory) on each trigger and chooses `joelclaw queue emit content/updated` when the `content` pilot is enabled, otherwise it falls back to legacy `joelclaw send content/updated`.
+  - this keeps the queue cutover reversible without leaving an untracked LaunchAgents plist as the only source of truth.
 - Story 5 operator surface now starts from `joelclaw queue stats` instead of ad-hoc Redis/OTEL spelunking:
   - the command queries `queue.dispatch.started|completed|failed` OTEL from the Restate drainer and summarizes sample coverage, success/failure counts, queue wait-time percentiles, dispatch durations, promotion count, top event families, and recent failures.
   - `metadata.waitTimeMs` from `queue.dispatch.started` is the canonical Phase-1 queue-to-dispatch latency signal.
@@ -140,11 +140,11 @@ Operational boundary for Phase 1:
   - `@joelclaw/queue` now owns Redis-backed family pause state plus deterministic `pauseQueueFamily`, `resumeQueueFamily`, `expireQueueFamilyPauses`, and `listActiveQueueFamilyPauses` helpers.
   - `packages/restate/src/queue-drainer.ts` reaps expired pauses, emits `queue.control.expired`, and filters paused families out of dispatch candidates without dropping queued work.
   - the installed CLI now exposes `joelclaw queue pause`, `joelclaw queue resume`, and `joelclaw queue control status`.
-  - queue operator commands resolve Redis from the canonical CLI config (`~/.config/system-bus.env` → `REDIS_URL`) before ambient shell env so manual controls target the same localhost queue as the worker and drainer.
+  - queue operator commands resolve Redis from the canonical CLI config (the `system-bus.env` file → `REDIS_URL`) before ambient shell env so manual controls target the same localhost queue as the worker and drainer.
 - Phase 3 Story 4 now has a live cluster-worker runtime path in `packages/system-bus/src/inngest/functions/queue-observer.ts`:
   - the durable cron controller stays on `queue/observer` (`TZ=America/Los_Angeles */1 * * * *`), while manual `queue/observer.requested` probes now run through a separate `queue/observer-requested` function so operator requests do not queue behind the cron pass.
   - `memory/observe-session`, `queue/observer`, `queue/observer-requested`, and `check/memory-review` are owned by the cluster worker so callbacks stay inside Kubernetes via `http://system-bus-worker:3111`; they must not depend on host-only filesystem, GUI, or local CLI state. `memory/observe-session` must tolerate missing host-only model tooling by using deterministic extraction/embedding fallbacks while still writing canonical Typesense records. The cluster deployment must override `TYPESENSE_URL=http://typesense:8108`; inherited host `localhost:8108` config is wrong inside the pod.
-  - Host-owned functions must advertise an SDK callback URL that the Inngest pod can actually reach. On Panda the host worker uses `INNGEST_SERVE_HOST=http://<tailnet-ip>:<service-port>`; `host.lima.internal`/`host.docker.internal` are not valid unless a live pod-to-host probe proves the alias reaches macOS.
+  - Host-owned functions must advertise an SDK callback URL that the Inngest pod can actually reach. On the worker host, the host worker uses `INNGEST_SERVE_HOST=http://<host-ip>:<service-port>`; `host.lima.internal`/`host.docker.internal` are not valid unless a live pod-to-host probe proves the alias reaches macOS.
   - runtime flags are `QUEUE_OBSERVER_MODE=off|dry-run|enforce`, `QUEUE_OBSERVER_FAMILIES=discovery,content,subscriptions,github`, `QUEUE_OBSERVER_AUTO_FAMILIES=content`, and `QUEUE_OBSERVER_INTERVAL_SECONDS` (currently clamped to 60s minimum on the durable cron path).
   - both paths build the same bounded snapshot and call Sonnet through `infer()`, but only the cron controller may auto-apply `pause_family`, `resume_family`, and `escalate`; manual probes are read-only even if the configured mode is `enforce`.
   - the shared observer short-circuits deterministic noops for both truly empty queues and empty queues that only still have active pauses hanging around, so the cron path does not waste a full model call on obvious nothing-to-do snapshots.
@@ -162,9 +162,9 @@ Operational boundary for Phase 1:
 - file: `packages/system-bus/src/inngest/functions/work-state-pass.ts`
 - triggers: hourly cron (`17 * * * *`) plus `slack/work-state.pass.requested` for supervised runs.
 - truth: one bounded live `conversations.history` read per allowlisted channel; `channel_messages` is never the candidate boundary. Joel-owned root reactions classify `untagged`, `started`, and `shipped`.
-- runtime config lives in `~/.config/system-bus.env`:
+- runtime config lives in the `system-bus.env` file:
   - `WORK_STATE_PASS_ENABLED=0|1`
-  - `WORK_STATE_PASS_CHANNELS=C0211NSK3TP:cc-matt-p,C09LKT871PE:brain-joel`
+  - `WORK_STATE_PASS_CHANNELS=<channel-id>:<channel-name>,<channel-id>:<channel-name>`
   - `WORK_STATE_PASS_UNTAGGED_AFTER_HOURS=4`
   - `WORK_STATE_PASS_STARTED_STALE_AFTER_DAYS=7`
   - `WORK_STATE_PASS_HISTORY_LIMIT=200`
@@ -218,8 +218,8 @@ Operational boundary for Phase 1:
 
 The running host worker is launched by `com.joel.system-bus-worker` through `worker-supervisor`, and the current launchd/plist + supervisor config points at the main monorepo checkout:
 
-- supervisor working dir: `~/Code/joelhooks/joelclaw/infra/worker-supervisor`
-- worker dir: `~/Code/joelhooks/joelclaw/packages/system-bus`
+- supervisor working dir: `infra/worker-supervisor` in the joelclaw checkout
+- worker dir: `packages/system-bus` in the joelclaw checkout
 - worker entry: `bun run src/serve.ts`
 
 After changing host-role functions in the monorepo:
@@ -231,7 +231,7 @@ After changing host-role functions in the monorepo:
 Reboot recovery gotchas that bit for real:
 
 - `localhost:3111` belongs to the **host worker**, not the Talos container. If `docker inspect joelclaw-controlplane-1` still shows a stale `3111/tcp` port binding while `k8s/system-bus-worker.yaml` is `ClusterIP`, remove that Docker binding or the host worker cannot bind and Inngest runs fail with `Unable to reach SDK URL`.
-- `com.joel.system-bus-worker` is a system LaunchDaemon on Panda. Talon must detect it through `launchctl print system/com.joel.system-bus-worker`; checking only `launchctl list <label>` in the user bootstrap domain creates a false negative and starts a second supervisor that fights over port 3111.
+- `com.joel.system-bus-worker` is a system LaunchDaemon on the worker host. Talon must detect it through `launchctl print system/com.joel.system-bus-worker`; checking only `launchctl list <label>` in the user bootstrap domain creates a false negative and starts a second supervisor that fights over port 3111.
 - If the reboot lands in a headless/non-Aqua session and the system worker is truly unavailable, start `worker-supervisor` manually with the launchd env (`HOME`, `PATH`, `VAULT_PATH`, `WORKER_ROLE=host`, `INNGEST_DEV=1` for local/self-hosted Inngest) until launchd is back. The SDK must run in dev mode against local self-hosted Inngest callbacks, otherwise it expects signed cloud callbacks and functions fail with `No x-inngest-signature provided`.
 
 Do not rely on stale instructions about a separate legacy worker clone. The host worker runs from a deployed export of `packages/system-bus`; confirm its location from the live port-3111 process cwd.
@@ -404,7 +404,7 @@ Do **not** mutate `main.db` without a point-in-time backup.
 - trigger: `vip/email-threads.backfill`
 - behavior:
   1. ensures Typesense `email_threads` exists before any Front fetches
-  2. resolves configured VIP senders to concrete sender emails (defaults now include Alex Hillman's `alex@indyhall.org` alias so the backfill can find the canonical Front contact)
+  2. resolves configured VIP senders to concrete sender emails (defaults include a known alias for one VIP so the backfill can find the canonical Front contact)
   3. paginates Front contact conversations via `GET /contacts/alt:email:{email}/conversations`
   4. fetches each conversation's messages via `GET /conversations/{id}/messages`, normalizes sender/text/timestamps, and derives Joel reply state
   5. upserts each thread into `email_threads` with the shared cache-document builder so live VIP email ingestion and historical backfill use the same schema
@@ -468,16 +468,16 @@ Do **not** mutate `main.db` without a point-in-time backup.
 - derived indexes:
   - `runs_dev`
   - SQLite `sessions.db` for full transcript search (`run_chunks_dev` retired 2026-07-20)
-- source of truth: `~/.joelclaw/runs-dev/<user>/<yyyy-mm>/<run-id>.jsonl` plus `.metadata.json`
-- live ingest endpoint while Panda is Central: `POST https://<tailnet-host>/api/runs`, served by the host system-bus worker on `localhost:3111` through Tailscale Funnel root proxy. This mirrors the web app ADR-0243 route because no durable `localhost:3000` Central web listener currently exists on Panda.
-- auth: satellite hooks send `Authorization: Bearer <~/.joelclaw/auth.json token>`; the worker hashes the token and resolves identity from persistent local SQLite `~/.joelclaw/capture-auth.db`. A five-minute background sync mirrors the four Machine records from Typesense `machines_dev`; known-token requests do not call Typesense.
+- source of truth: `runs-dev/<user>/<yyyy-mm>/<run-id>.jsonl` plus `.metadata.json` under the joelclaw state directory
+- live ingest endpoint on the central host: `POST https://<central-host>/api/runs`, served by the host system-bus worker on `localhost:3111` through a root proxy. This mirrors the web app ADR-0243 route because no durable `localhost:3000` Central web listener currently exists on the central host.
+- auth: satellite hooks send `Authorization: Bearer <token from the joelclaw auth file>`; the worker hashes the token and resolves identity from persistent local SQLite `capture-auth.db` in the joelclaw state directory. A five-minute background sync mirrors the four Machine records from Typesense `machines_dev`; known-token requests do not call Typesense.
 - recovery rule: if raw run blobs exist but Typesense is stale, restart Inngest only after logging the restart, force worker registration with `PUT /api/inngest`, then backfill missing blobs with:
 
 ```bash
 TYPESENSE_API_KEY=$(secrets lease typesense_api_key) \
   bun scripts/backfill-run-typesense.ts \
   --since <iso-or-ms> \
-  --machine dark-wizard \
+  --machine <machine> \
   --runtime pi \
   --limit 0 \
   --sleep-ms 250
@@ -515,7 +515,7 @@ Watchdog extension:
 - function: `system/backup.typesense`
 - file: `packages/system-bus/src/inngest/functions/nas-backup.ts`
 - snapshot creation supports primary→fallback root selection.
-- the source adapter supports native Flagg Typesense (`local`, default) and the retired pod path (`k8s`).
+- the source adapter supports native host Typesense (`local`, default) and the retired pod path (`k8s`).
 - native snapshots stay on local scratch storage until the backup transport copies them to NAS.
 - backup transport now uses a three-tier write policy:
   1. local NAS mount (`<nas-mount>`)
@@ -595,6 +595,6 @@ joelclaw inngest status
 ## Related ADRs
 
 - `docs/decisions/0010-system-loop-gateway.md`
-- `~/Vault/docs/decisions/0088-nas-backed-storage-tiering.md`
-- `~/Vault/docs/decisions/0187-nas-degradation-local-temp-queue-fallback-contract.md`
-- `~/Vault/docs/decisions/0194-inngest-runtime-sqlite-forensics-and-stale-run-sweep.md`
+- ADR-0088: NAS-backed storage tiering (notes vault)
+- ADR-0187: NAS degradation local temp queue fallback contract (notes vault)
+- ADR-0194: Inngest runtime SQLite forensics and stale run sweep (notes vault)

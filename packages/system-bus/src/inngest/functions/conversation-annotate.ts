@@ -397,13 +397,13 @@ function unixSecondsToIso(value: unknown): string {
 }
 
 /**
- * Map Front's conversation + messages resources to the payload shape the
- * retired `joelclaw email read` command produced. Attachments are metadata
- * only: this path never downloads them.
+ * Map Front's conversation + messages resources to the payload shape
+ * `joelclaw email read` produces. Attachments are metadata only: this path
+ * never downloads them.
  */
 export type FrontConversationSummary = ReadConversationPayload["conversation"];
 
-/** Map one Front conversation resource the way the retired CLI's inbox/read did. */
+/** Map one Front conversation resource the way `joelclaw email inbox` and `read` do. */
 export function mapFrontConversationSummary(conversation: Record<string, unknown>): FrontConversationSummary {
   const recipient = isRecord(conversation.recipient) ? conversation.recipient : {};
   const lastMessageAt = conversation.last_message_at ?? conversation.created_at ?? 0;
@@ -547,9 +547,11 @@ export async function readFrontConversation(input: {
     fetchImpl,
   });
 
+  // Same request `joelclaw email read` makes: no limit, no paging, so Front's
+  // default first page (newest messages) is the window, exactly as before.
   const messagesBody = await frontReadJson({
     endpoint: `conversations/${input.conversationId}/messages`,
-    url: `${FRONT_API}/conversations/${encodeURIComponent(input.conversationId)}/messages?limit=100`,
+    url: `${FRONT_API}/conversations/${encodeURIComponent(input.conversationId)}/messages`,
     token,
     fetchImpl,
   });
@@ -560,7 +562,7 @@ export async function readFrontConversation(input: {
 
 /**
  * Search Front conversations with Front's query syntax (e.g. `is:open is:unreplied`).
- * Uses GET /conversations/search/{query}, the endpoint the retired CLI inbox used;
+ * Uses GET /conversations/search/{query}, the endpoint `joelclaw email inbox` uses;
  * the plain GET /conversations list cannot filter on `is:unreplied`. Read-only.
  */
 export async function searchFrontConversations(input: {

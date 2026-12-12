@@ -407,8 +407,8 @@ const inboxesCmd = Command.make("inboxes", {}, () =>
  *     cc:<handle>          — CC recipient
  *     bcc:<handle>         — BCC recipient
  *     recipient:<handle>   — any role (from, to, cc, bcc)
- *     inbox:<inbox_id>     — e.g. inbox:inb_41w25
- *     tag:<tag_id>         — e.g. tag:tag_13o8r1
+ *     inbox:<inbox_id>     — e.g. inbox:inb_xxxxx
+ *     tag:<tag_id>         — e.g. tag:tag_xxxxxx
  *     link:<link_id>       — linked record
  *     contact:<contact_id> — contact in any recipient role
  *     assignee:<tea_id>    — assigned teammate
@@ -786,7 +786,7 @@ export const emailCmd = Command.make("email", {}, () =>
             description: "Show conversations awaiting reply",
           },
           {
-            command: 'joelclaw email inbox --from notifications@github.com',
+            command: 'joelclaw email inbox --from someone@example.com',
             description: "Filter by sender",
           },
           {

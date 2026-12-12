@@ -124,9 +124,10 @@ function runJsonCli<T>(command: string, args: string[], timeout = 60_000): T {
 }
 
 /**
- * Read a Front conversation in the envelope shape the retired
- * `joelclaw email read` printed. Read-only Front GETs with FRONT_API_TOKEN;
- * failures come back as ok=false so the stale check skips the task.
+ * Read a Front conversation in the envelope shape `joelclaw email read`
+ * prints, without shelling out to the CLI. Read-only Front GETs with
+ * FRONT_API_TOKEN; failures come back as ok=false so the stale check skips
+ * the task.
  */
 export async function readFrontConversationEnvelope(input: {
   conversationId: string;
