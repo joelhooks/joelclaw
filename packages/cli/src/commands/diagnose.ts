@@ -2,6 +2,7 @@ import { Args, Command, Options } from "@effect/cli"
 import { Console, Effect } from "effect"
 import { loadConfig, requireInngestEventKey } from "../config"
 import { Inngest } from "../inngest"
+import { assertInngestProxyAuthorized, inngestReadHeaders } from "../inngest-proxy-token"
 import { respond } from "../response"
 
 /**
@@ -114,12 +115,13 @@ async function collectDiagnosis(loopId: string): Promise<DiagnosisResult> {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), 5000)
     try {
-      const resp = await fetch("http://localhost:8288/v0/gql", {
+      const resp = await fetch(`${loadConfig().inngestUrl.replace(/\/+$/u, "")}/v0/gql`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...inngestReadHeaders() },
         body: JSON.stringify({ query }),
         signal: controller.signal,
       })
+      assertInngestProxyAuthorized(resp)
       return await resp.json()
     } finally {
       clearTimeout(timer)
@@ -300,7 +302,7 @@ async function applyFix(result: DiagnosisResult, eventKey: string): Promise<stri
       if (!project) return "Cannot re-fire: no project in PRD"
 
       // Send agent/loop.story.passed to trigger plan to pick next story
-      const resp = await fetch(`http://localhost:8288/e/${eventKey}`, {
+      const resp = await fetch(`${loadConfig().inngestUrl.replace(/\/+$/u, "")}/e/${eventKey}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

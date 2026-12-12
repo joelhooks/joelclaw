@@ -7,6 +7,11 @@ import {
 import { Effect, Schema } from "effect"
 import { loadConfig, requireInngestEventKey } from "./config"
 import {
+  assertInngestProxyAuthorized,
+  InngestProxyAuthError,
+  inngestReadHeaders,
+} from "./inngest-proxy-token"
+import {
   EventsV2Response,
   InngestFunction,
   LoopEventData,
@@ -109,13 +114,14 @@ const gql = (
         try {
           const res = await fetch(GQL, {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: { "Content-Type": "application/json", ...inngestReadHeaders() },
             body: JSON.stringify({
               query,
               ...(variables ? { variables } : {}),
             }),
             signal: controller.signal,
           })
+          assertInngestProxyAuthorized(res)
           const json = await res.json() as { errors?: Array<{ message: string }>; data: any }
           if (json.errors?.length) throw new Error(json.errors[0].message)
           return json.data
@@ -140,7 +146,10 @@ const gql = (
         throw error
       }
     },
-    catch: (e) => new InngestError("GQL request failed", e),
+    catch: (e) => new InngestError(
+      e instanceof InngestProxyAuthError ? e.message : "GQL request failed",
+      e,
+    ),
   })
 
 // ── Service ──────────────────────────────────────────────────────────

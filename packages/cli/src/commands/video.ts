@@ -1,7 +1,9 @@
 import { Args, Command, Options } from "@effect/cli"
 import { resolveUsageQueryConfig } from "@joelclaw/system-bus/src/lib/clickhouse-usage-query.ts"
 import { Console, Effect } from "effect"
+import { loadConfig } from "../config"
 import { Inngest } from "../inngest"
+import { describeInngestProxyAuthFailure, inngestReadHeaders } from "../inngest-proxy-token"
 import { respond, respondError } from "../response"
 
 type VideoTraceEvent = {
@@ -240,12 +242,15 @@ FORMAT JSONEachRow`
 }
 
 async function queryCoarseRestStatus(runId: string): Promise<{ status?: string; note?: string }> {
-  const baseUrl = (process.env.INNGEST_URL ?? "http://127.0.0.1:8288").replace(/\/+$/u, "")
+  const baseUrl = loadConfig().inngestUrl.replace(/\/+$/u, "")
   try {
     const response = await fetch(`${baseUrl}/v1/runs/${encodeURIComponent(runId)}`, {
+      headers: inngestReadHeaders(),
       signal: AbortSignal.timeout(INNGEST_TIMEOUT_MS),
     })
-    if (!response.ok) return { note: `REST status unavailable (${response.status})` }
+    if (!response.ok) {
+      return { note: describeInngestProxyAuthFailure(response.status) ?? `REST status unavailable (${response.status})` }
+    }
     const body = asRecord(await response.json())
     return {
       status: normalizeStatus(body.status)

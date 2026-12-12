@@ -1,6 +1,7 @@
 import { Command } from "@effect/cli"
 import { Console, Effect } from "effect"
 import { loadConfig } from "../config"
+import { assertInngestProxyAuthorized, inngestReadHeaders } from "../inngest-proxy-token"
 import { respond } from "../response"
 
 const cfg = loadConfig()
@@ -10,9 +11,10 @@ const WORKER = cfg.workerUrl
 const gql = async (query: string) => {
   const res = await fetch(GQL, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...inngestReadHeaders() },
     body: JSON.stringify({ query }),
   })
+  assertInngestProxyAuthorized(res)
   const json = await res.json() as { errors?: Array<{ message: string }>; data: any }
   if (json.errors?.length) throw new Error(json.errors[0].message)
   return json.data
