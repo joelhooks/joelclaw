@@ -1,4 +1,5 @@
 import { CronExpressionParser } from "cron-parser";
+import { inngestGqlHeaders } from "../../lib/inngest-gql-headers";
 import { notifyFleetDesk } from "../../lib/notify-agent";
 import {
   checkHardAlert,
@@ -107,7 +108,7 @@ function inngestGraphqlUrl(): string {
 async function gql(query: string): Promise<Record<string, unknown>> {
   const response = await fetch(inngestGraphqlUrl(), {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: inngestGqlHeaders(),
     body: JSON.stringify({ query }),
     signal: AbortSignal.timeout(15_000),
   });

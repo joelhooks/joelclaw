@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { inngestGqlHeaders } from "../../lib/inngest-gql-headers";
 import type { AutoFixHandler } from "./index";
 
 const RESTART_STAMP_PATH = "/tmp/joelclaw/o11y-restart-worker.last";
@@ -102,7 +103,7 @@ async function loadRecentActiveRuns(): Promise<RecentRunNode[]> {
 
   const res = await fetch(`${INNGEST_BASE_URL}/v0/gql`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: inngestGqlHeaders(),
     body: JSON.stringify({ query }),
   });
 
