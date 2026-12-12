@@ -210,7 +210,9 @@ fn apply_toml_overrides(config: &mut Config, raw: &str) -> Result<(), DynError> 
             }
             "secret_mappings" => {
                 // Liveness first: a bad entry must not crash-loop the worker's
-                // supervisor. Warn, drop all extras, keep the built-in leases.
+                // supervisor. All-or-nothing, so a partially valid list never
+                // half-applies: one invalid entry drops every extra, with a
+                // warning, and only the built-in leases run.
                 let parsed = parse_toml_string_array(value)
                     .and_then(|entries| parse_secret_mappings(&entries, line_number + 1));
                 match parsed {
@@ -1025,7 +1027,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_secret_mappings_are_ignored_not_fatal() {
+    fn any_invalid_secret_mapping_drops_all_extras_not_fatal() {
         for bad in [
             "secret_mappings = [\"no_equals\"]",
             "secret_mappings = [\"=EMPTY\"]",
