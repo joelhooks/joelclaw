@@ -4,6 +4,7 @@ import { extname } from "node:path";
 import { NAS_HDD_ROOT, NAS_INGEST_STAGING_ROOT } from "@joelclaw/endpoint-resolver";
 import { NonRetriableError } from "inngest";
 import * as typesense from "../../lib/typesense";
+import { inngestGqlHeaders } from "../../lib/inngest-gql-headers";
 import { emitMeasuredOtelEvent, emitOtelEvent } from "../../observability/emit";
 import { inngest } from "../client";
 
@@ -294,7 +295,7 @@ function formatHourlyIdempotencyPrefix(base: string): string {
 async function inngestGql<T>(query: string, variables?: Record<string, unknown>): Promise<T> {
   const response = await fetch(INNGEST_GQL_URL, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: inngestGqlHeaders(),
     body: JSON.stringify({
       query,
       ...(variables ? { variables } : {}),

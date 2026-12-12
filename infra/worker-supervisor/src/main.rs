@@ -20,7 +20,7 @@ const SIGKILL: CInt = 9;
 
 const DEFAULT_CONFIG_PATH: &str = "~/.config/worker-supervisor.toml";
 const DEFAULT_PATH: &str = "~/.bun/bin:~/.local/bin:~/.local/share/fnm/aliases/default/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
-const SECRET_MAPPINGS: [(&str, &str); 7] = [
+const SECRET_MAPPINGS: [(&str, &str); 8] = [
     ("claude_oauth_token", "CLAUDE_CODE_OAUTH_TOKEN"),
     ("todoist_client_secret", "TODOIST_CLIENT_SECRET"),
     ("todoist_api_token", "TODOIST_API_TOKEN"),
@@ -28,6 +28,7 @@ const SECRET_MAPPINGS: [(&str, &str); 7] = [
     ("joelclaw-front-app-secret", "FRONT_APPLICATION_SECRET"),
     ("front_api_token", "FRONT_API_TOKEN"),
     ("vercel_webhook_secret", "VERCEL_WEBHOOK_SECRET"),
+    ("inngest_proxy_sysbus_worker", "INNGEST_PROXY_TOKEN"),
 ];
 
 static RECEIVED_SIGNAL: AtomicI32 = AtomicI32::new(0);
@@ -59,6 +60,9 @@ struct Config {
     restart_backoff_max_secs: u64,
     startup_sync_delay_secs: u64,
     http_timeout_secs: u64,
+    /// Extra `secret_name=ENV_VAR` leases from the config file, merged over
+    /// SECRET_MAPPINGS so a token change needs a config edit, not a rebuild.
+    extra_secret_mappings: Vec<(String, String)>,
 }
 
 impl Default for Config {
@@ -82,6 +86,7 @@ impl Default for Config {
             restart_backoff_max_secs: 30,
             startup_sync_delay_secs: 5,
             http_timeout_secs: 5,
+            extra_secret_mappings: Vec::new(),
         }
     }
 }
@@ -202,6 +207,21 @@ fn apply_toml_overrides(config: &mut Config, raw: &str) -> Result<(), DynError> 
             }
             "http_timeout_secs" => {
                 config.http_timeout_secs = parse_toml_int(value, line_number + 1)?
+            }
+            "secret_mappings" => {
+                // Liveness first: a bad entry must not crash-loop the worker's
+                // supervisor. Warn, drop all extras, keep the built-in leases.
+                let parsed = parse_toml_string_array(value)
+                    .and_then(|entries| parse_secret_mappings(&entries, line_number + 1));
+                match parsed {
+                    Ok(mappings) => config.extra_secret_mappings = mappings,
+                    Err(error) => {
+                        eprintln!(
+                            "[worker-supervisor] WARNING: ignoring secret_mappings ({error}); using built-in leases only"
+                        );
+                        config.extra_secret_mappings = Vec::new();
+                    }
+                }
             }
             _ => {}
         }
@@ -645,8 +665,8 @@ fn load_child_env(config: &Config) -> Result<HashMap<String, String>, DynError> 
     let file_env = parse_env_file(&env_file)?;
     env_overrides.extend(file_env);
 
-    for (secret_name, env_var) in SECRET_MAPPINGS {
-        match lease_secret(secret_name)? {
+    for (secret_name, env_var) in effective_secret_mappings(config) {
+        match lease_secret(&secret_name)? {
             Some(value) => {
                 env_overrides.insert(env_var.to_string(), value);
             }
@@ -660,6 +680,63 @@ fn load_child_env(config: &Config) -> Result<HashMap<String, String>, DynError> 
     }
 
     Ok(env_overrides)
+}
+
+fn is_env_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_uppercase() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+fn is_secret_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+}
+
+fn parse_secret_mappings(
+    entries: &[String],
+    line_number: usize,
+) -> Result<Vec<(String, String)>, DynError> {
+    let mut out = Vec::new();
+    for entry in entries {
+        let Some((secret, env_var)) = entry.split_once('=') else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("line {line_number}: secret_mappings entry must be secret_name=ENV_VAR"),
+            )
+            .into());
+        };
+        let (secret, env_var) = (secret.trim(), env_var.trim());
+        if !is_secret_name(secret) || !is_env_var_name(env_var) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("line {line_number}: invalid secret_mappings entry for {env_var:?}"),
+            )
+            .into());
+        }
+        out.push((secret.to_string(), env_var.to_string()));
+    }
+    Ok(out)
+}
+
+/// Built-in mappings first, then config extras. An extra that targets an env var
+/// already mapped replaces that mapping, so one env var never has two sources.
+fn effective_secret_mappings(config: &Config) -> Vec<(String, String)> {
+    let mut mappings: Vec<(String, String)> = SECRET_MAPPINGS
+        .iter()
+        .map(|(secret, env_var)| (secret.to_string(), env_var.to_string()))
+        .collect();
+    for (secret, env_var) in &config.extra_secret_mappings {
+        mappings.retain(|(_, existing)| existing != env_var);
+        mappings.push((secret.clone(), env_var.clone()));
+    }
+    mappings
 }
 
 fn parse_env_file(path: &Path) -> Result<HashMap<String, String>, DynError> {
@@ -880,6 +957,92 @@ mod tests {
         assert!(!is_worker_command("pi --port 3111", &worker));
         assert!(!is_worker_command("bun run src/other.ts", &worker));
         assert!(!is_worker_command("bun run src/serve.ts --client", &worker));
+    }
+    #[test]
+    fn default_mappings_include_inngest_proxy_token() {
+        let mappings = effective_secret_mappings(&Config::default());
+        assert_eq!(mappings.len(), SECRET_MAPPINGS.len());
+        assert!(mappings
+            .iter()
+            .any(|(s, e)| s == "inngest_proxy_sysbus_worker" && e == "INNGEST_PROXY_TOKEN"));
+        assert!(mappings
+            .iter()
+            .any(|(s, e)| s == "front_api_token" && e == "FRONT_API_TOKEN"));
+    }
+
+    fn builtins() -> Vec<(String, String)> {
+        SECRET_MAPPINGS
+            .iter()
+            .map(|(s, e)| (s.to_string(), e.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn config_without_secret_mappings_keeps_builtins_exactly() {
+        let mut config = Config::default();
+        apply_toml_overrides(&mut config, "port = 3111\n[section]\n# secret_mappings = [\"x=Y\"]\n").unwrap();
+        assert!(config.extra_secret_mappings.is_empty());
+        assert_eq!(effective_secret_mappings(&config), builtins());
+    }
+
+    #[test]
+    fn empty_list_and_whitespace() {
+        let mut config = Config::default();
+        apply_toml_overrides(&mut config, "secret_mappings = []").unwrap();
+        assert_eq!(effective_secret_mappings(&config), builtins());
+        apply_toml_overrides(&mut config, "secret_mappings = [ \" spaced_name = SPACED \" ]").unwrap();
+        assert_eq!(
+            config.extra_secret_mappings,
+            vec![("spaced_name".to_string(), "SPACED".to_string())]
+        );
+    }
+
+    #[test]
+    fn repeated_destination_last_wins() {
+        let mut config = Config::default();
+        apply_toml_overrides(&mut config, "secret_mappings = [\"a=DEST\", \"b=DEST\"]").unwrap();
+        let dest: Vec<_> = effective_secret_mappings(&config)
+            .into_iter()
+            .filter(|(_, e)| e == "DEST")
+            .collect();
+        assert_eq!(dest, vec![("b".to_string(), "DEST".to_string())]);
+    }
+
+    #[test]
+    fn config_mapping_adds_and_replaces_by_env_var() {
+        let mut config = Config::default();
+        apply_toml_overrides(
+            &mut config,
+            "secret_mappings = [\"front_private_read_token=FRONT_API_TOKEN\", \"new_one=NEW_ONE\"] # c\n",
+        )
+        .unwrap();
+        let mappings = effective_secret_mappings(&config);
+        let front: Vec<_> = mappings.iter().filter(|(_, e)| e == "FRONT_API_TOKEN").collect();
+        assert_eq!(front.len(), 1);
+        assert_eq!(front[0].0, "front_private_read_token");
+        assert!(mappings.iter().any(|(s, e)| s == "new_one" && e == "NEW_ONE"));
+        assert_eq!(mappings.len(), SECRET_MAPPINGS.len() + 1);
+    }
+
+    #[test]
+    fn invalid_secret_mappings_are_ignored_not_fatal() {
+        for bad in [
+            "secret_mappings = [\"no_equals\"]",
+            "secret_mappings = [\"=EMPTY\"]",
+            "secret_mappings = [\"ok=lower_case\"]",
+            "secret_mappings = [\"bad name=GOOD\"]",
+            "secret_mappings = [\"ok=1LEADING\"]",
+            "secret_mappings = [\"--help=OPTION_LIKE\"]",
+            "secret_mappings = [\"-x=OPTION_LIKE\"]",
+            "secret_mappings = [\"good=GOOD\", \"bad\"]",
+            "secret_mappings = \"not_an_array=X\"",
+            "secret_mappings = [\"unterminated=X",
+        ] {
+            let mut config = Config::default();
+            apply_toml_overrides(&mut config, bad).expect(bad);
+            assert!(config.extra_secret_mappings.is_empty(), "{bad}");
+            assert_eq!(effective_secret_mappings(&config), builtins(), "{bad}");
+        }
     }
 }
 

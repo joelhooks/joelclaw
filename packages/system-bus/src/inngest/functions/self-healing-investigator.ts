@@ -1,4 +1,5 @@
 import { createRedisClient } from "../../lib/redis";
+import { inngestGqlHeaders } from "../../lib/inngest-gql-headers";
 import { restartWorker } from "../../observability/auto-fixes/restart-worker";
 import { emitOtelEvent } from "../../observability/emit";
 import { inngest } from "../client";
@@ -135,7 +136,7 @@ function resolveFailedRunsQueryTimeoutMs(maxRuns: number): number {
 async function fetchInngestGraphql(query: string, timeoutMs: number, retryTimeoutMs: number): Promise<Response> {
   const execute = (requestTimeoutMs: number) => fetch(`${INNGEST_BASE_URL}/v0/gql`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: inngestGqlHeaders(),
     body: JSON.stringify({ query }),
     signal: AbortSignal.timeout(requestTimeoutMs),
   });

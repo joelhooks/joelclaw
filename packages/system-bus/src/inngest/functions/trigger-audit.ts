@@ -16,6 +16,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { inngestGqlHeaders } from "../../lib/inngest-gql-headers";
 
 const INNGEST_URL = process.env.INNGEST_URL ?? "http://localhost:8288";
 const GQL = `${INNGEST_URL}/v0/gql`;
@@ -66,7 +67,7 @@ let lastAuditHash: string | null = null;
 async function gql(query: string) {
   const res = await fetch(GQL, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: inngestGqlHeaders(),
     body: JSON.stringify({ query }),
   });
   const json = (await res.json()) as { errors?: Array<{ message: string }>; data: any };
