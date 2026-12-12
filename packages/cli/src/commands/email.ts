@@ -543,8 +543,11 @@ export const RETIRED_ARCHIVE_SUBCOMMANDS = ["archive", "archive-ids", "archive-b
 const ARCHIVE_RETIRED_MESSAGE =
   "Private-inbox archiving is no longer available from the CLI; shared-inbox work goes through the front-desk MCP."
 
-export function emailArchiveRetiredResponse(subcommand: (typeof RETIRED_ARCHIVE_SUBCOMMANDS)[number]): string {
-  return respondError(
+type RetiredArchiveSubcommand = (typeof RETIRED_ARCHIVE_SUBCOMMANDS)[number]
+
+/** The respondError arguments for a retired archive subcommand. */
+function archiveRetiredErrorArgs(subcommand: RetiredArchiveSubcommand): Parameters<typeof respondError> {
+  return [
     `email ${subcommand}`,
     `joelclaw email ${subcommand} is retired. ${ARCHIVE_RETIRED_MESSAGE}`,
     EMAIL_ARCHIVE_RETIRED_CODE,
@@ -553,13 +556,18 @@ export function emailArchiveRetiredResponse(subcommand: (typeof RETIRED_ARCHIVE_
       { command: "joelclaw email inbox", description: "List open conversations (still available)" },
       { command: "joelclaw email read --id <conversation-id>", description: "Read a conversation (still available)" },
     ],
-  )
+  ]
 }
 
-const archiveRetired = (subcommand: (typeof RETIRED_ARCHIVE_SUBCOMMANDS)[number]) =>
+export function emailArchiveRetiredResponse(subcommand: RetiredArchiveSubcommand): string {
+  return respondError(...archiveRetiredErrorArgs(subcommand))
+}
+
+const archiveRetired = (subcommand: RetiredArchiveSubcommand) =>
   Effect.gen(function* () {
     process.exitCode = 1
-    yield* Console.log(emailArchiveRetiredResponse(subcommand))
+    // respondError is called directly here so the CLI contract check sees an envelope.
+    yield* Console.log(respondError(...archiveRetiredErrorArgs(subcommand)))
   })
 
 // Old flags stay declared (all optional) so existing callers reach the
