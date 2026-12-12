@@ -304,7 +304,7 @@ joelclaw vault adr audit                   # ADR health + collision + index chec
 joelclaw vault adr rank                            # ADR NRC+novelty ranking
 joelclaw skills audit [--deep]             # On-demand skill garden report
 joelclaw search <query>                    # Full-text search
-joelclaw email                             # Retired (EMAIL_RETIRED): Front work goes through the front-desk MCP
+joelclaw email [scan|triage]               # Email operations
 joelclaw x [post|mentions]                 # X/Twitter operations
 joelclaw nas [status|health]               # NAS operations
 joelclaw diagnose <topic>                  # System diagnosis
