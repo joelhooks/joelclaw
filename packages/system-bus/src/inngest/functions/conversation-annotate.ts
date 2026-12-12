@@ -7,7 +7,7 @@ import { createRedisClient } from "../../lib/redis";
 import { emitOtelEvent } from "../../observability/emit";
 import { inngest } from "../client";
 import { pushGatewayEvent } from "./agent-loop/utils";
-import { FRONT_API, fetchFrontConversationMessagesPage, formatFrontHttpError } from "./front-reader";
+import { FRONT_API } from "./front-reader";
 
 const COMPONENT = "conversation-annotate";
 const OTEL_SOURCE = "system-bus";
@@ -478,7 +478,18 @@ function requireFrontReadToken(token: string | undefined, caller: string): strin
   return normalized;
 }
 
-/** One read-only GET against the Front API. Errors carry status and body detail, never the token. */
+class FrontReadError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "FrontReadError";
+  }
+}
+
+/**
+ * One read-only GET against the Front API. Errors carry only the endpoint and
+ * HTTP status: never the token, and never the upstream response body, so
+ * nothing Front echoes back can reach logs, OTEL or task warnings.
+ */
 async function frontReadJson(input: {
   endpoint: string;
   url: string;
@@ -488,17 +499,28 @@ async function frontReadJson(input: {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), FRONT_READ_TIMEOUT_MS);
   try {
-    const response = await input.fetchImpl(input.url, {
-      method: "GET",
-      headers: { Authorization: `Bearer ${input.token}`, Accept: "application/json" },
-      signal: controller.signal,
-    });
-    if (!response.ok) {
-      const detail = (await response.text().catch(() => "")).slice(0, 300);
-      throw formatFrontHttpError({ endpoint: input.endpoint, status: response.status, detail });
+    let response: Response;
+    try {
+      response = await input.fetchImpl(input.url, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${input.token}`, Accept: "application/json" },
+        signal: controller.signal,
+      });
+    } catch (error) {
+      const kind = error instanceof Error && error.name === "AbortError" ? "timed out" : "request failed";
+      throw new FrontReadError(`front ${input.endpoint} ${kind}`);
     }
-    const body = await response.json() as unknown;
-    if (!isRecord(body)) throw new Error(`front ${input.endpoint} returned a non-object body`);
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new FrontReadError(`front ${input.endpoint} HTTP ${response.status}`);
+    }
+    let body: unknown;
+    try {
+      body = await response.json();
+    } catch {
+      throw new FrontReadError(`front ${input.endpoint} returned invalid JSON`);
+    }
+    if (!isRecord(body)) throw new FrontReadError(`front ${input.endpoint} returned a non-object body`);
     return body;
   } finally {
     clearTimeout(timer);
@@ -525,14 +547,15 @@ export async function readFrontConversation(input: {
     fetchImpl,
   });
 
-  const page = await fetchFrontConversationMessagesPage({
+  const messagesBody = await frontReadJson({
+    endpoint: `conversations/${input.conversationId}/messages`,
+    url: `${FRONT_API}/conversations/${encodeURIComponent(input.conversationId)}/messages?limit=100`,
     token,
-    conversationId: input.conversationId,
-    timeoutMs: FRONT_READ_TIMEOUT_MS,
     fetchImpl,
   });
+  const messages = Array.isArray(messagesBody._results) ? messagesBody._results.filter(isRecord) : [];
 
-  return mapFrontConversationPayload(conversation, page.messages);
+  return mapFrontConversationPayload(conversation, messages);
 }
 
 /**

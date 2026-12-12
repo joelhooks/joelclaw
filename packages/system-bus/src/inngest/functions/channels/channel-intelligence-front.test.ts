@@ -4,6 +4,7 @@ import { readFrontConversationEnvelope } from "./channel-intelligence-garden";
 import { scanFrontUnreplied } from "./channel-intelligence-todoist";
 
 const TOKEN = "front-test-token-abcdef0123456789";
+const ECHO = "fake-echoed-secret-ftok_9f8e7d6c5b4a";
 
 type Call = { url: string; method: string; authorization: string | null };
 
@@ -15,7 +16,7 @@ function stubFront(calls: Call[], status = 200): typeof fetch {
       method: init?.method ?? "GET",
       authorization: new Headers(init?.headers).get("authorization"),
     });
-    if (status !== 200) return new Response("unauthorized", { status });
+    if (status !== 200) return new Response(`{"error":"denied","echo":"${ECHO}"}`, { status });
 
     const path = new URL(url).pathname;
     if (path.startsWith("/conversations/search/")) {
@@ -139,7 +140,8 @@ describe("channel-intelligence Front reads", () => {
       fetchImpl: stubFront([], 401),
     });
     expect(denied.ok).toBe(false);
-    expect(denied.error).toContain("401");
+    expect(denied.error).toBe("front conversations/cnv_a HTTP 401");
+    expect(denied.error).not.toContain(ECHO);
     expect(denied.error).not.toContain(TOKEN);
 
     const calls: Call[] = [];

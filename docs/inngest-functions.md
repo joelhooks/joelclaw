@@ -323,7 +323,7 @@ Do **not** mutate `main.db` without a point-in-time backup.
 - function: `conversation/annotate`
 - file: `packages/system-bus/src/inngest/functions/conversation-annotate.ts`
 - trigger event: `conversation/annotate.requested`
-- host-only runtime reason: uses `infer()` for structured JSON summarization, pushes gateway notifications, and persists markdown notes under `~/Vault/Resources/conversations/`
+- host-only runtime reason: uses `infer()` for structured JSON summarization, pushes gateway notifications, and persists markdown notes to the host's local notes vault
 - contract:
   1. fetches the Front conversation and its messages with read-only Front API GETs (`FRONT_API_TOKEN`) and emits `conversation.annotate.triggered|fetched` OTEL
   2. skips unchanged threads via Redis key `conversation:annotate:{conversationId}:last_count` with 4h TTL and emits `conversation.annotate.dedup_skip` when unchanged

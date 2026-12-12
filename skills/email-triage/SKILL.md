@@ -49,9 +49,9 @@ Convert `YYYY-MM-DD` dates yourself before building a query.
 - Different filter types use **AND** logic: `from:a@x.com to:b@x.com` → both
 
 ### Entity filters (use IDs, not names)
-- `inbox:<inbox_id>` — e.g. `inbox:inb_41w25`
-- `tag:<tag_id>` — e.g. `tag:tag_13o8r1`
-- `assignee:<teammate_id>` — e.g. `assignee:tea_hjx3`
+- `inbox:<inbox_id>` — e.g. `inbox:inb_xxxxx`
+- `tag:<tag_id>` — e.g. `tag:tag_xxxxxx`
+- `assignee:<teammate_id>` — e.g. `assignee:tea_xxxx`
 - `participant:<teammate_id>`, `author:<teammate_id>`, `mention:<teammate_id>`, `commenter:<teammate_id>`
 - `contact:<contact_id>`, `link:<link_id>`
 - `custom_field:"<name>=<value>"`
@@ -122,13 +122,12 @@ Organize findings for Joel. Lead with what matters:
 
 ## Key Context
 
-- Joel has 8 Front inboxes across joel@egghead.io, joelhooks@gmail.com, joel@skillrecordings.com, joel@badass.dev, joel.hooks@vercel.com, LinkedIn, DMs, and Inngest
-- Joel's teammate ID: `tea_hjx3`
+- Joel has several Front inboxes; the front-desk MCP can list them with their IDs
 - The front-desk MCP owns Front auth; never lease or handle the Front token yourself
 - Draft-then-approve for replies — never send directly
 - Front search results are eventually consistent — recently archived items may still appear in search for a few minutes
 - Pagination: Front search results include a next-page token when more results exist
-- `[aih]` subject prefix indicates AI Hero project threads via `bricks@aihero.dev` Google Group. Key participants: Alex Hillman (`alex@indyhall.org`), Matt Pocock (`mattpocockvoice@gmail.com`), Amy Hoy (`team@stackingthebricks.com`). Treat as VIP: always surface, never archive.
+- `[aih]` subject prefix indicates AI Hero project threads via `bricks@aihero.dev` Google Group. Key participants: Alex Hillman, Matt Pocock, Amy Hoy. Treat as VIP: always surface, never archive.
 
 ## Signals for "Reply Needed"
 

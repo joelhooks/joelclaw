@@ -128,6 +128,42 @@ describe("readFrontConversation", () => {
     expect(error?.message).not.toContain(TOKEN);
   });
 
+  test("errors carry only endpoint and status, never the upstream body", async () => {
+    const ECHO = "fake-echoed-secret-ftok_9f8e7d6c5b4a";
+    const echoing = (status: number, failPath: string): typeof fetch =>
+      (async (input: string | URL | Request) => {
+        const path = new URL(String(input)).pathname;
+        if (path === failPath) {
+          return new Response(`{"error":"denied","token":"${ECHO}"}`, { status });
+        }
+        if (path === "/conversations/cnv_123") return Response.json({ id: "cnv_123" });
+        return Response.json({ _results: [] });
+      }) as typeof fetch;
+
+    for (const failPath of ["/conversations/cnv_123", "/conversations/cnv_123/messages"]) {
+      for (const status of [401, 403, 500]) {
+        const error = await readFrontConversation({
+          conversationId: "cnv_123",
+          token: TOKEN,
+          fetchImpl: echoing(status, failPath),
+        }).then(() => null, (e: unknown) => e as Error);
+
+        expect(error?.message).toBe(`front ${failPath.slice(1)} HTTP ${status}`);
+        expect(error?.message).not.toContain(ECHO);
+        expect(error?.message).not.toContain(TOKEN);
+      }
+    }
+
+    const network = await readFrontConversation({
+      conversationId: "cnv_123",
+      token: TOKEN,
+      fetchImpl: (async () => {
+        throw new Error(`socket closed ${ECHO}`);
+      }) as unknown as typeof fetch,
+    }).then(() => null, (e: unknown) => e as Error);
+    expect(network?.message).toBe("front conversations/cnv_123 request failed");
+  });
+
   test("mapper fills CLI defaults for sparse Front records", () => {
     const payload = mapFrontConversationPayload({ id: "cnv_x" }, [{ attachments: [{}] }], "2026-01-01T00:00:00.000Z");
     expect(payload.conversation.subject).toBe("(no subject)");
