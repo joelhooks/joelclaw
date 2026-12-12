@@ -39,7 +39,7 @@ type ReadMessage = {
   attachments: ReadAttachment[];
 };
 
-type ReadConversationPayload = {
+export type ReadConversationPayload = {
   conversation: {
     id: string;
     subject: string;
@@ -401,17 +401,33 @@ function unixSecondsToIso(value: unknown): string {
  * retired `joelclaw email read` command produced. Attachments are metadata
  * only: this path never downloads them.
  */
-export function mapFrontConversationPayload(
-  conversation: Record<string, unknown>,
-  rawMessages: Record<string, unknown>[],
-  fetchedAt: string = new Date().toISOString(),
-): ReadConversationPayload {
+export type FrontConversationSummary = ReadConversationPayload["conversation"];
+
+/** Map one Front conversation resource the way the retired CLI's inbox/read did. */
+export function mapFrontConversationSummary(conversation: Record<string, unknown>): FrontConversationSummary {
   const recipient = isRecord(conversation.recipient) ? conversation.recipient : {};
   const lastMessageAt = conversation.last_message_at ?? conversation.created_at ?? 0;
   const tags = Array.isArray(conversation.tags)
     ? conversation.tags.filter(isRecord).map((tag) => asString(tag.name)).filter(Boolean)
     : [];
+  return {
+    id: asString(conversation.id),
+    subject: asOptionalString(conversation.subject) ?? "(no subject)",
+    status: asOptionalString(conversation.status) ?? "unknown",
+    from: {
+      name: asString(recipient.name).slice(0, 40),
+      email: asOptionalString(recipient.handle) ?? "unknown",
+    },
+    date: unixSecondsToIso(lastMessageAt).slice(0, 10),
+    tags,
+  };
+}
 
+export function mapFrontConversationPayload(
+  conversation: Record<string, unknown>,
+  rawMessages: Record<string, unknown>[],
+  fetchedAt: string = new Date().toISOString(),
+): ReadConversationPayload {
   let totalAttachments = 0;
   const messages: ReadMessage[] = rawMessages.map((message) => {
     const messageId = asOptionalString(message.id) ?? "msg_unknown";
@@ -441,17 +457,7 @@ export function mapFrontConversationPayload(
   });
 
   return {
-    conversation: {
-      id: asString(conversation.id),
-      subject: asOptionalString(conversation.subject) ?? "(no subject)",
-      status: asOptionalString(conversation.status) ?? "unknown",
-      from: {
-        name: asString(recipient.name).slice(0, 40),
-        email: asOptionalString(recipient.handle) ?? "unknown",
-      },
-      date: unixSecondsToIso(lastMessageAt).slice(0, 10),
-      tags,
-    },
+    conversation: mapFrontConversationSummary(conversation),
     messages,
     attachment_summary: {
       total: totalAttachments,
@@ -464,6 +470,41 @@ export function mapFrontConversationPayload(
   };
 }
 
+function requireFrontReadToken(token: string | undefined, caller: string): string {
+  const normalized = token?.trim();
+  if (!normalized) {
+    throw new Error(`FRONT_API_TOKEN missing: ${caller} cannot read Front conversations`);
+  }
+  return normalized;
+}
+
+/** One read-only GET against the Front API. Errors carry status and body detail, never the token. */
+async function frontReadJson(input: {
+  endpoint: string;
+  url: string;
+  token: string;
+  fetchImpl: typeof fetch;
+}): Promise<Record<string, unknown>> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FRONT_READ_TIMEOUT_MS);
+  try {
+    const response = await input.fetchImpl(input.url, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${input.token}`, Accept: "application/json" },
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      const detail = (await response.text().catch(() => "")).slice(0, 300);
+      throw formatFrontHttpError({ endpoint: input.endpoint, status: response.status, detail });
+    }
+    const body = await response.json() as unknown;
+    if (!isRecord(body)) throw new Error(`front ${input.endpoint} returned a non-object body`);
+    return body;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Read one Front conversation and its messages. Read-only: GET requests only.
  * The token never appears in thrown errors.
@@ -472,33 +513,17 @@ export async function readFrontConversation(input: {
   conversationId: string;
   token: string | undefined;
   fetchImpl?: typeof fetch;
+  caller?: string;
 }): Promise<ReadConversationPayload> {
-  const token = input.token?.trim();
-  if (!token) {
-    throw new Error("FRONT_API_TOKEN missing: conversation-annotate cannot read Front conversations");
-  }
+  const token = requireFrontReadToken(input.token, input.caller ?? COMPONENT);
   const fetchImpl = input.fetchImpl ?? fetch;
-  const endpoint = `conversations/${input.conversationId}`;
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), FRONT_READ_TIMEOUT_MS);
-  let conversation: Record<string, unknown>;
-  try {
-    const response = await fetchImpl(`${FRONT_API}/conversations/${encodeURIComponent(input.conversationId)}`, {
-      method: "GET",
-      headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
-      signal: controller.signal,
-    });
-    if (!response.ok) {
-      const detail = (await response.text().catch(() => "")).slice(0, 300);
-      throw formatFrontHttpError({ endpoint, status: response.status, detail });
-    }
-    const body = await response.json() as unknown;
-    if (!isRecord(body)) throw new Error(`front ${endpoint} returned a non-object body`);
-    conversation = body;
-  } finally {
-    clearTimeout(timer);
-  }
+  const conversation = await frontReadJson({
+    endpoint: `conversations/${input.conversationId}`,
+    url: `${FRONT_API}/conversations/${encodeURIComponent(input.conversationId)}`,
+    token,
+    fetchImpl,
+  });
 
   const page = await fetchFrontConversationMessagesPage({
     token,
@@ -508,6 +533,30 @@ export async function readFrontConversation(input: {
   });
 
   return mapFrontConversationPayload(conversation, page.messages);
+}
+
+/**
+ * Search Front conversations with Front's query syntax (e.g. `is:open is:unreplied`).
+ * Uses GET /conversations/search/{query}, the endpoint the retired CLI inbox used;
+ * the plain GET /conversations list cannot filter on `is:unreplied`. Read-only.
+ */
+export async function searchFrontConversations(input: {
+  query: string;
+  limit: number;
+  token: string | undefined;
+  fetchImpl?: typeof fetch;
+  caller?: string;
+}): Promise<FrontConversationSummary[]> {
+  const token = requireFrontReadToken(input.token, input.caller ?? COMPONENT);
+  const limit = Math.max(1, Math.min(100, Math.floor(input.limit)));
+  const body = await frontReadJson({
+    endpoint: "conversations/search",
+    url: `${FRONT_API}/conversations/search/${encodeURIComponent(input.query)}?limit=${limit}`,
+    token,
+    fetchImpl: input.fetchImpl ?? fetch,
+  });
+  const results = Array.isArray(body._results) ? body._results.filter(isRecord) : [];
+  return results.map(mapFrontConversationSummary);
 }
 
 function buildSummarySystemPrompt(): string {

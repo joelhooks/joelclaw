@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { NonRetriableError } from "inngest";
 import { infer } from "../../../lib/inference";
 import { inngest } from "../../client";
+import { searchFrontConversations } from "../conversation-annotate";
 
 const FRONT_QUERY = "is:open is:unreplied";
 const FRONT_LIMIT = 50;
@@ -155,6 +156,24 @@ function parseFrontCandidates(payload: unknown): EmailCandidate[] {
       };
     })
     .filter((item): item is EmailCandidate => item !== null);
+}
+
+/**
+ * Unreplied open Front conversations as email candidates. Read-only Front
+ * search GET with FRONT_API_TOKEN; replaces the retired `joelclaw email inbox`.
+ */
+export async function scanFrontUnreplied(input: {
+  token: string | undefined;
+  fetchImpl?: typeof fetch;
+}): Promise<EmailCandidate[]> {
+  const conversations = await searchFrontConversations({
+    query: FRONT_QUERY,
+    limit: FRONT_LIMIT,
+    token: input.token,
+    fetchImpl: input.fetchImpl,
+    caller: "channel-intelligence-todoist",
+  });
+  return parseFrontCandidates({ result: { conversations } } satisfies FrontInboxPayload);
 }
 
 function leaseSlackUserToken(): string {
@@ -339,9 +358,7 @@ export const channelIntelligenceTodoist = inngest.createFunction(
     const emailCandidates = await step.run("scan-front-unreplied", async () => {
       if (scope === "slack") return [] as EmailCandidate[];
 
-      const raw = runCli("joelclaw", ["email", "inbox", "-q", FRONT_QUERY, "-n", String(FRONT_LIMIT)], 90_000);
-      const parsed = JSON.parse(raw) as FrontInboxPayload;
-      return parseFrontCandidates(parsed);
+      return scanFrontUnreplied({ token: process.env.FRONT_API_TOKEN });
     });
 
     const slackCandidates = await step.run("scan-slack-vip", async () => {

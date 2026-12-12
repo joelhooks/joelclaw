@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { infer } from "../../../lib/inference";
 import { inngest } from "../../client";
+import { readFrontConversation } from "../conversation-annotate";
 
 const GARDEN_MARKER = "Garden consolidation (channel intelligence)";
 
@@ -119,6 +120,42 @@ function runJsonCli<T>(command: string, args: string[], timeout = 60_000): T {
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(`${command} returned non-JSON output: ${message}`);
+  }
+}
+
+/**
+ * Read a Front conversation in the envelope shape the retired
+ * `joelclaw email read` printed. Read-only Front GETs with FRONT_API_TOKEN;
+ * failures come back as ok=false so the stale check skips the task.
+ */
+export async function readFrontConversationEnvelope(input: {
+  conversationId: string;
+  token: string | undefined;
+  fetchImpl?: typeof fetch;
+}): Promise<FrontReadEnvelope> {
+  try {
+    const payload = await readFrontConversation({
+      conversationId: input.conversationId,
+      token: input.token,
+      fetchImpl: input.fetchImpl,
+      caller: "channel-intelligence-garden",
+    });
+    return {
+      ok: true,
+      result: {
+        conversation: {
+          status: payload.conversation.status,
+          subject: payload.conversation.subject,
+          from: payload.conversation.from,
+        },
+        messages: payload.messages.map((message) => ({
+          is_inbound: message.is_inbound,
+          date: message.date,
+        })),
+      },
+    };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
 }
 
@@ -555,11 +592,10 @@ export const channelIntelligenceGarden = inngest.createFunction(
         if (duplicateDeleteIds.has(task.id)) continue;
 
         try {
-          const payload = runJsonCli<FrontReadEnvelope>(
-            "joelclaw",
-            ["email", "read", "--id", task.sourceId],
-            90_000,
-          );
+          const payload = await readFrontConversationEnvelope({
+            conversationId: task.sourceId,
+            token: process.env.FRONT_API_TOKEN,
+          });
 
           if (payload.ok === false) {
             console.warn(

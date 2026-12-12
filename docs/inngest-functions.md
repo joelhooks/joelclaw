@@ -323,9 +323,9 @@ Do **not** mutate `main.db` without a point-in-time backup.
 - function: `conversation/annotate`
 - file: `packages/system-bus/src/inngest/functions/conversation-annotate.ts`
 - trigger event: `conversation/annotate.requested`
-- host-only runtime reason: shells to `joelclaw email read`, uses `infer()` for structured JSON summarization, pushes gateway notifications, and persists markdown notes under `~/Vault/Resources/conversations/`
+- host-only runtime reason: uses `infer()` for structured JSON summarization, pushes gateway notifications, and persists markdown notes under `~/Vault/Resources/conversations/`
 - contract:
-  1. fetches the Front conversation via CLI and emits `conversation.annotate.triggered|fetched` OTEL
+  1. fetches the Front conversation and its messages with read-only Front API GETs (`FRONT_API_TOKEN`) and emits `conversation.annotate.triggered|fetched` OTEL
   2. skips unchanged threads via Redis key `conversation:annotate:{conversationId}:last_count` with 4h TTL and emits `conversation.annotate.dedup_skip` when unchanged
   3. summarizes into strict JSON (participants, decisions, action items, links, urgency, Joel input) and emits `conversation.annotate.summarized`
   4. pushes summary + Joel-action notifications through the gateway and persists a Vault markdown note, with OTEL at every step and `conversation.annotate.failed` on failure
@@ -415,7 +415,7 @@ Do **not** mutate `main.db` without a point-in-time backup.
 - file: `packages/system-bus/src/inngest/functions/channels/channel-intelligence-todoist.ts`
 - trigger: `channel/intelligence.triage.requested`
 - behavior:
-  1. scans Front unreplied inbox via `joelclaw email inbox -q "is:open is:unreplied" -n 50`
+  1. scans the Front unreplied inbox with a read-only Front search GET (`is:open is:unreplied`, 50 results, `FRONT_API_TOKEN`)
   2. leases `slack_user_token` and searches VIP channels + Joel mentions over configurable lookback window
   3. extracts concrete verb-first action items using `infer()` with strict JSON output
   4. creates Todoist tasks via `todoist-cli add` with priority map `p2→3`, `p3→2`, `p4→1`
@@ -431,7 +431,7 @@ Do **not** mutate `main.db` without a point-in-time backup.
 - behavior:
   1. pulls active Todoist tasks (`todoist-cli list --json`) plus inbox snapshot (`todoist-cli inbox --json`)
   2. scopes to channel-intelligence tasks (email/slack source markers) and computes duplicate/consolidation plans
-  3. checks email-linked tasks against Front (`joelclaw email read --id <conversationId>`) and auto-completes archived/replied threads
+  3. checks email-linked tasks against Front with read-only Front API GETs (`FRONT_API_TOKEN`) and auto-completes archived/replied threads
   4. evaluates stale low-priority tasks (>3 days, no progress) via `infer()` for keep/escalate/complete/delete decisions
   5. applies actions (complete/delete/priority update/description consolidation) and returns `{ reviewed, completed, deleted, escalated, duplicatesRemoved }`
 
