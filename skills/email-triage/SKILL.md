@@ -1,8 +1,8 @@
 ---
 name: email-triage
 displayName: Email Triage
-description: "Triage Joel's email inboxes via the joelclaw email CLI. Scan, categorize, archive noise, surface actionable items, and draft replies. Use when: 'check my email', 'scan inbox', 'triage email', 'what needs a reply', 'clean up inbox', 'archive junk', 'email summary', 'anything important in email', or any request involving email inbox review or cleanup."
-version: 2.1.0
+description: "Triage Joel's email inboxes via the joelclaw email CLI. Scan, categorize, flag noise, surface actionable items, and draft replies. Use when: 'check my email', 'scan inbox', 'triage email', 'what needs a reply', 'clean up inbox', 'archive junk', 'email summary', 'anything important in email', or any request involving email inbox review or cleanup."
+version: 2.2.0
 author: Joel Hooks
 tags: [joelclaw, email, triage, inbox, front]
 disable-model-invocation: true
@@ -10,12 +10,12 @@ disable-model-invocation: true
 
 # Email Triage
 
-Scan Joel's email inboxes (Front), triage conversations by importance, archive noise, and surface items needing attention. All operations use the `joelclaw email` CLI.
+Scan Joel's email inboxes (Front), triage conversations by importance, flag noise, and surface items needing attention. Reading uses the `joelclaw email` CLI (`inboxes`, `inbox`, `read`).
 
 ## Canonical Email Interface
 
 - **Front is canonical** for all email triage in joelclaw.
-- **Never use `gog gmail` for triage** — `bricks@aihero.dev`, VIP threads, and all inboxes are in Front.
+- **Never use `gog gmail` for triage** — group lists, VIP threads, and all inboxes are in Front.
 - Use `gog` for Google Workspace operations (Calendar, Drive, Docs, etc.), not email triage.
 
 ## Front Search API Reference
@@ -45,13 +45,13 @@ The CLI `--before` and `--after` flags accept `YYYY-MM-DD` and convert automatic
 - `to:<handle>` — recipient (includes to/cc/bcc)
 - `cc:<handle>`, `bcc:<handle>` — specific fields
 - `recipient:<handle>` — any role (from, to, cc, bcc)
-- Multiple same-type filters use **OR** logic: `from:a@x.com from:b@x.com` → either
-- Different filter types use **AND** logic: `from:a@x.com to:b@x.com` → both
+- Multiple same-type filters use **OR** logic: `from:a@example.com from:b@example.com` → either
+- Different filter types use **AND** logic: `from:a@example.com to:b@example.com` → both
 
 ### Entity filters (use IDs, not names)
-- `inbox:<inbox_id>` — e.g. `inbox:inb_41w25`
-- `tag:<tag_id>` — e.g. `tag:tag_13o8r1`
-- `assignee:<teammate_id>` — e.g. `assignee:tea_hjx3`
+- `inbox:<inbox_id>` — e.g. `inbox:inb_xxxxx`
+- `tag:<tag_id>` — e.g. `tag:tag_xxxxxx`
+- `assignee:<teammate_id>` — e.g. `assignee:tea_xxxx`
 - `participant:<teammate_id>`, `author:<teammate_id>`, `mention:<teammate_id>`, `commenter:<teammate_id>`
 - `contact:<contact_id>`, `link:<link_id>`
 - `custom_field:"<name>=<value>"`
@@ -71,7 +71,7 @@ Front search has **no negation** — no `-from:`, no `NOT`, no exclusion operato
 joelclaw email inbox                          # default: is:open, 50 results
 joelclaw email inbox -n 100                   # more results
 joelclaw email inbox -q "is:open is:unreplied"  # awaiting reply
-joelclaw email inbox --from notifications@github.com  # by sender
+joelclaw email inbox --from someone@example.com    # by sender
 joelclaw email inbox --before 2026-02-01      # auto-converts to unix ts
 joelclaw email inbox --after 2026-01-15       # auto-converts to unix ts
 joelclaw email inbox --page-token "TOKEN"     # pagination (from previous response)
@@ -79,26 +79,12 @@ joelclaw email inbox --page-token "TOKEN"     # pagination (from previous respon
 
 Flags can be combined:
 ```bash
-joelclaw email inbox --from matt@totaltypescript.com --after 2026-02-01 -n 20
+joelclaw email inbox --from someone@example.com --after 2026-02-01 -n 20
 ```
 
-### Archive single
-```bash
-joelclaw email archive --id cnv_xxx
-```
+### Archiving is retired
 
-### Archive multiple by ID (fast, parallel, batched)
-```bash
-joelclaw email archive-ids --ids cnv_abc,cnv_def,cnv_ghi
-```
-Runs 10 concurrent requests. Best for triaging a page of results — grab the IDs of noise and blast them.
-
-### Archive bulk by query (dry-run by default)
-```bash
-joelclaw email archive-bulk -q "is:open from:notifications@github.com"           # dry run — shows count + sample
-joelclaw email archive-bulk -q "is:open from:notifications@github.com" --confirm  # execute
-joelclaw email archive-bulk -q "is:open from:notifications@github.com" --limit 100 --confirm  # batch size
-```
+`joelclaw email archive`, `archive-ids` and `archive-bulk` are retired and exit 1 with `EMAIL_ARCHIVE_RETIRED`. Archiving private-inbox mail is no longer available from the CLI, and the front-desk MCP has no private-inbox access, so don't route private archiving there. Shared-inbox work goes through the front-desk MCP. For private mail, list the noise in the triage summary instead of archiving it.
 
 ### Read a conversation
 ```bash
@@ -106,7 +92,7 @@ joelclaw email read --id cnv_xxx
 joelclaw email read --id cnv_xxx --refresh   # bypass local cache
 ```
 
-`joelclaw email read` uses a local thread + attachment cache (default TTL: 60 minutes). Cache path: `~/.cache/joelclaw/email/`. Use `--refresh` to bypass cache and force a fresh fetch from Front.
+`joelclaw email read` uses a local thread + attachment cache (default TTL: 60 minutes). The cache lives in the joelclaw email cache directory (override with `JOELCLAW_EMAIL_CACHE_DIR`). Use `--refresh` to bypass cache and force a fresh fetch from Front.
 
 ### Read output shape + jq patterns
 
@@ -150,7 +136,7 @@ Useful follow-up queries:
 ```bash
 joelclaw email inbox -q "is:open is:unreplied" -n 50   # awaiting reply
 joelclaw email inbox --before 2026-01-01 -n 50          # old stuff to clean
-joelclaw email inbox --from notifications@github.com    # CI noise check
+joelclaw email inbox --from ci-bot@example.com          # CI noise check
 ```
 
 ### 2. Categorize using inference
@@ -176,23 +162,13 @@ Organize findings for Joel. Lead with what matters:
 ## 📖 Read later (N)
 - **Source** — Subject
 
-## 🗑️ Archive candidates (N)
+## 🗑️ Noise (N)
 - Count by type (e.g., "14 marketing, 8 CI failures, 5 duplicate notifications")
 ```
 
 ### 4. Execute decisions
 
-**Fastest path for noise:** scan a page, collect noise IDs, use `archive-ids`:
-```bash
-joelclaw email archive-ids --ids cnv_aaa,cnv_bbb,cnv_ccc,cnv_ddd
-```
-
-**For sender-based cleanup:** use `archive-bulk` with `from:` filter:
-```bash
-joelclaw email archive-bulk -q "is:open from:notifications@github.com" --limit 100 --confirm
-```
-
-**Rate limiting:** Front allows ~50 req/s. If archiving large batches (>200), add pauses between batches or expect 429s. The CLI handles batching for `archive-ids` (10 concurrent), but `archive-bulk` iterates page-by-page and may hit limits on very large sets.
+Archiving is no longer available from the CLI (see "Archiving is retired"). Present noise as a count by type in the summary. Shared-inbox actions go through the front-desk MCP; dry-run first.
 
 **Read before deciding:**
 ```bash
@@ -201,41 +177,37 @@ joelclaw email read --id cnv_xxx
 
 ## Key Context
 
-- Joel has 8 Front inboxes across joel@egghead.io, joelhooks@gmail.com, joel@skillrecordings.com, joel@badass.dev, joel.hooks@vercel.com, LinkedIn, DMs, and Inngest
+- Joel has several Front inboxes
 - `joelclaw email inboxes` lists them all with IDs
-- Joel's teammate ID: `tea_hjx3`
 - The CLI handles Front API auth automatically via `secrets lease front_api_token`
 - Draft-then-approve for replies — never send directly
 - Front search results are eventually consistent — recently archived items may still appear in search for a few minutes
 - Pagination: responses include `next_page_token` when more results exist; pass via `--page-token`
-- `[aih]` subject prefix indicates AI Hero project threads via `bricks@aihero.dev` Google Group. Key participants: Alex Hillman (`alex@indyhall.org`), Matt Pocock (`mattpocockvoice@gmail.com`), Amy Hoy (`team@stackingthebricks.com`). Treat as VIP: always surface, never archive.
+- `[aih]` subject prefix indicates AI Hero project threads from the project's group list. Treat as VIP: always surface, never archive.
 
 ## Signals for "Reply Needed"
 
 These are heuristics, not rules. Use judgment for each:
 
 - `Re:` prefix + real person sender (not a bot/noreply)
-- `[aih]` prefix — AI Hero collaboration via `bricks@aihero.dev` (Alex Hillman, Matt Pocock, Amy Hoy). VIP: always surface, never archive.
+- `[aih]` prefix — AI Hero project collaboration. VIP: always surface, never archive.
 - Direct questions in subject line
 - Meeting invitations from known contacts
 - Threads where Joel was the last sender and someone replied
 - Slack notification summaries (may indicate missed conversations worth checking)
 
-## Signals for "Archive"
+## Signals for "Noise"
 
-- `noreply@`, `no-reply@`, `notifications@` senders with no actionable content
+- no-reply and notification-only senders with no actionable content
 - Marketing subject patterns: "LAST chance", "% off", "deal", "unlock", "limited time"
-- Duplicate conversations (same subject from same sender — archive all but most recent)
+- Duplicate conversations (same subject from same sender — flag all but the most recent)
 - Resolved monitoring alerts (`RESOLVED` in subject)
 - CI failure notifications older than 24h (stale — either fixed or won't be)
 - Cold outreach from unknown senders with sales language
 
-## Common Noise Senders (bulk-archive candidates)
+## Common Noise Senders
 
-These are historically high-volume, low-signal senders. Use `archive-bulk` with `from:` filter:
-```
-notifications@github.com        — CI failures, dependabot, PR notifications
-alerts@alerts.betterstack.com   — resolved uptime alerts
-no-reply@is.email.nextdoor.com  — neighborhood spam
-```
-Always dry-run first to verify the query matches what you expect.
+These are historically high-volume, low-signal senders. Find them with a `from:` filter and report them as noise:
+- CI and code-host notification senders: failures, dependency bots, PR notifications
+- Uptime monitoring alert senders: resolved alerts
+- Neighborhood and social network digests

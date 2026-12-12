@@ -13,6 +13,10 @@ import { respond, respondError } from "../response"
  * use within Inngest functions and agent loops.
  *
  * Hexagonal Architecture: ADR-0052
+ *
+ * The archive commands (archive, archive-ids, archive-bulk) are retired: they
+ * stay registered so callers get EMAIL_ARCHIVE_RETIRED instead of "unknown
+ * command". inboxes, inbox and read are unchanged.
  */
 
 // ── Helpers ─────────────────────────────────────────────────────────
@@ -52,25 +56,6 @@ async function frontGet(path: string, token: string): Promise<any> {
     throw new Error(`Front API ${res.status}: ${body}`)
   }
   return res.json()
-}
-
-async function frontPatch(
-  path: string,
-  body: Record<string, unknown>,
-  token: string,
-): Promise<void> {
-  const res = await fetch(`https://api2.frontapp.com${path}`, {
-    method: "PATCH",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(body),
-  })
-  if (!res.ok && res.status !== 204) {
-    const text = await res.text()
-    throw new Error(`Front API ${res.status}: ${text}`)
-  }
 }
 
 type Conversation = {
@@ -422,8 +407,8 @@ const inboxesCmd = Command.make("inboxes", {}, () =>
  *     cc:<handle>          — CC recipient
  *     bcc:<handle>         — BCC recipient
  *     recipient:<handle>   — any role (from, to, cc, bcc)
- *     inbox:<inbox_id>     — e.g. inbox:inb_41w25
- *     tag:<tag_id>         — e.g. tag:tag_13o8r1
+ *     inbox:<inbox_id>     — e.g. inbox:inb_xxxxx
+ *     tag:<tag_id>         — e.g. tag:tag_xxxxxx
  *     link:<link_id>       — linked record
  *     contact:<contact_id> — contact in any recipient role
  *     assignee:<tea_id>    — assigned teammate
@@ -521,19 +506,11 @@ const inboxCmd = Command.make(
 
       const actions: any[] = [
         {
-          command: "joelclaw email archive --id <conversation-id>",
-          description: "Archive a conversation",
+          command: "joelclaw email read --id <conversation-id>",
+          description: "Read a conversation",
           params: {
             "conversation-id": { description: "Conversation ID", required: true },
           },
-        },
-        {
-          command: "joelclaw email archive-ids --ids <id1,id2,...>",
-          description: "Archive multiple conversations by ID (comma-separated)",
-        },
-        {
-          command: `joelclaw email archive-bulk -q "${q}" --confirm`,
-          description: "Bulk archive all matching conversations",
         },
       ]
       if (nextPageToken) {
@@ -559,209 +536,65 @@ const inboxCmd = Command.make(
     }),
 )
 
+export const EMAIL_ARCHIVE_RETIRED_CODE = "EMAIL_ARCHIVE_RETIRED"
+
+export const RETIRED_ARCHIVE_SUBCOMMANDS = ["archive", "archive-ids", "archive-bulk"] as const
+
+const ARCHIVE_RETIRED_MESSAGE =
+  "Private-inbox archiving is no longer available from the CLI; shared-inbox work goes through the front-desk MCP."
+
+type RetiredArchiveSubcommand = (typeof RETIRED_ARCHIVE_SUBCOMMANDS)[number]
+
+/** The respondError arguments for a retired archive subcommand. */
+function archiveRetiredErrorArgs(subcommand: RetiredArchiveSubcommand): Parameters<typeof respondError> {
+  return [
+    `email ${subcommand}`,
+    `joelclaw email ${subcommand} is retired. ${ARCHIVE_RETIRED_MESSAGE}`,
+    EMAIL_ARCHIVE_RETIRED_CODE,
+    "Do not retry. Private-inbox archiving has no CLI replacement; use the front-desk MCP only for shared inboxes.",
+    [
+      { command: "joelclaw email inbox", description: "List open conversations (still available)" },
+      { command: "joelclaw email read --id <conversation-id>", description: "Read a conversation (still available)" },
+    ],
+  ]
+}
+
+export function emailArchiveRetiredResponse(subcommand: RetiredArchiveSubcommand): string {
+  return respondError(...archiveRetiredErrorArgs(subcommand))
+}
+
+const archiveRetired = (subcommand: RetiredArchiveSubcommand) =>
+  Effect.gen(function* () {
+    process.exitCode = 1
+    // respondError is called directly here so the CLI contract check sees an envelope.
+    yield* Console.log(respondError(...archiveRetiredErrorArgs(subcommand)))
+  })
+
+// Old flags stay declared (all optional) so existing callers reach the
+// retirement answer instead of a flag-parse error.
 const archiveCmd = Command.make(
   "archive",
   {
     conversationIdArg: Args.text({ name: "conversation-id" }).pipe(Args.optional),
     conversationId: Options.text("id").pipe(Options.withAlias("i"), Options.optional),
   },
-  ({ conversationId, conversationIdArg }) =>
-    Effect.gen(function* () {
-      const resolvedConversationId =
-        conversationId._tag === "Some"
-          ? conversationId.value
-          : conversationIdArg._tag === "Some"
-            ? conversationIdArg.value
-            : null
-
-      if (!resolvedConversationId) {
-        yield* Console.log(
-          respondError(
-            "email archive",
-            "Missing conversation ID",
-            "MISSING_CONVERSATION_ID",
-            "Pass conversation ID as positional argument or with --id",
-            [
-              {
-                command: "joelclaw email archive <conversation-id>",
-                description: "Archive a conversation by positional ID",
-              },
-              {
-                command: "joelclaw email archive --id <conversation-id>",
-                description: "Archive a conversation by --id option",
-              },
-            ],
-          ),
-        )
-        return
-      }
-
-      const token = frontToken()
-      yield* Effect.tryPromise(() =>
-        frontPatch(`/conversations/${resolvedConversationId}`, { status: "archived" }, token),
-      )
-
-      yield* Console.log(
-        respond(
-          "email archive",
-          { archived: resolvedConversationId },
-          [
-            {
-              command: "joelclaw email inbox",
-              description: "Check remaining open conversations",
-            },
-          ],
-        ),
-      )
-    }),
+  () => archiveRetired("archive"),
 )
 
 const archiveIdsCmd = Command.make(
   "archive-ids",
-  {
-    ids: Options.text("ids").pipe(
-      Options.withDescription("Comma-separated conversation IDs to archive"),
-    ),
-  },
-  ({ ids }) =>
-    Effect.gen(function* () {
-      const token = frontToken()
-      const idList = ids.split(",").map((s) => s.trim()).filter(Boolean)
-
-      if (idList.length === 0) {
-        yield* Console.log(
-          respondError(
-            "email archive-ids",
-            "No conversation IDs provided",
-            "MISSING_IDS",
-            "Pass comma-separated IDs: --ids cnv_abc,cnv_def",
-          ),
-        )
-        return
-      }
-
-      // Archive in parallel batches of 10 (Front rate limit: 50 req/s)
-      const batchSize = 10
-      let archived = 0
-      let errors = 0
-      const failed: string[] = []
-
-      for (let i = 0; i < idList.length; i += batchSize) {
-        const batch = idList.slice(i, i + batchSize)
-        const results = yield* Effect.all(
-          batch.map((id) =>
-            Effect.tryPromise(() =>
-              frontPatch(`/conversations/${id}`, { status: "archived" }, token),
-            ).pipe(
-              Effect.map(() => ({ id, ok: true })),
-              Effect.catchAll(() => Effect.succeed({ id, ok: false })),
-            ),
-          ),
-          { concurrency: batchSize },
-        )
-        for (const r of results) {
-          if (r.ok) archived++
-          else { errors++; failed.push(r.id) }
-        }
-      }
-
-      yield* Console.log(
-        respond(
-          "email archive-ids",
-          {
-            archived,
-            errors,
-            total: idList.length,
-            ...(failed.length > 0 ? { failed } : {}),
-          },
-          [
-            {
-              command: "joelclaw email inbox",
-              description: "Check remaining open conversations",
-            },
-          ],
-        ),
-      )
-    }),
+  { ids: Options.text("ids").pipe(Options.optional) },
+  () => archiveRetired("archive-ids"),
 )
 
 const archiveBulkCmd = Command.make(
   "archive-bulk",
   {
-    query: Options.text("query").pipe(Options.withAlias("q")),
+    query: Options.text("query").pipe(Options.withAlias("q"), Options.optional),
     confirm: Options.boolean("confirm").pipe(Options.withDefault(false)),
-    limit: Options.integer("limit").pipe(Options.withDefault(100)),
+    limit: Options.integer("limit").pipe(Options.optional),
   },
-  ({ query, confirm, limit }) =>
-    Effect.gen(function* () {
-      const token = frontToken()
-      const searchQ = encodeURIComponent(query)
-      const data = yield* Effect.tryPromise(() =>
-        frontGet(`/conversations/search/${searchQ}?limit=${limit}`, token),
-      )
-
-      const total = data._total ?? 0
-      const ids = (data._results ?? []).map((c: any) => c.id)
-
-      if (!confirm) {
-        yield* Console.log(
-          respond(
-            "email archive-bulk",
-            {
-              dry_run: true,
-              query,
-              total_matching: total,
-              batch_size: ids.length,
-              sample: (data._results ?? []).slice(0, 5).map(mapConversation),
-            },
-            [
-              {
-                command: "joelclaw email archive-bulk --query <query> [--confirm]",
-                description: `Archive ${ids.length} conversations (pass --confirm to execute)`,
-                params: {
-                  query: { description: "Front search query", value: query, required: true },
-                },
-              },
-            ],
-          ),
-        )
-        return
-      }
-
-      // Execute archive
-      let archived = 0
-      let errors = 0
-      for (const id of ids) {
-        const archiveResult = yield* Effect.tryPromise(() =>
-          frontPatch(`/conversations/${id}`, { status: "archived" }, token),
-        ).pipe(Effect.either)
-        if (archiveResult._tag === "Right") {
-          archived++
-        } else {
-          errors++
-        }
-      }
-
-      yield* Console.log(
-        respond(
-          "email archive-bulk",
-          { query, archived, errors, total_matching: total },
-          [
-            {
-              command: "joelclaw email inbox",
-              description: "Check remaining open conversations",
-            },
-            {
-              command: "joelclaw email archive-bulk --query <query> [--confirm]",
-              description: "Archive next batch (if more remain)",
-              params: {
-                query: { description: "Front search query", value: query, required: true },
-              },
-            },
-          ],
-        ),
-      )
-    }),
+  () => archiveRetired("archive-bulk"),
 )
 
 const readCmd = Command.make(
@@ -801,13 +634,6 @@ const readCmd = Command.make(
               },
             },
             [
-              {
-                command: "joelclaw email archive --id <conversation-id>",
-                description: "Archive this conversation",
-                params: {
-                  "conversation-id": { description: "Conversation ID", value: conversationId, required: true },
-                },
-              },
               {
                 command: "joelclaw email read --id <conversation-id> --refresh",
                 description: "Refresh from Front and update cache",
@@ -905,13 +731,6 @@ const readCmd = Command.make(
           },
           [
             {
-              command: "joelclaw email archive --id <conversation-id>",
-              description: "Archive this conversation",
-              params: {
-                "conversation-id": { description: "Conversation ID", value: conversationId, required: true },
-              },
-            },
-            {
               command: "joelclaw email read --id <conversation-id>",
               description: "Read from cache (if still fresh)",
               params: {
@@ -955,21 +774,9 @@ export const emailCmd = Command.make("email", {}, () =>
               usage: "joelclaw email read --id cnv_xxx [--refresh] [--cache-ttl-minutes 60]",
             },
             {
-              name: "archive",
-              description: "Archive a single conversation",
-              usage: "joelclaw email archive --id cnv_xxx",
-            },
-            {
-              name: "archive-ids",
-              description: "Archive multiple conversations by ID (parallel, batched)",
-              usage: "joelclaw email archive-ids --ids cnv_abc,cnv_def,cnv_ghi",
-            },
-            {
-              name: "archive-bulk",
-              description:
-                "Bulk archive conversations matching a Front search query. Dry-run by default; pass --confirm to execute.",
-              usage:
-                'joelclaw email archive-bulk -q "is:open before:1705536000" --confirm',
+              name: "archive | archive-ids | archive-bulk",
+              description: `Retired. ${ARCHIVE_RETIRED_MESSAGE}`,
+              usage: "retired",
             },
           ],
         },
@@ -987,7 +794,7 @@ export const emailCmd = Command.make("email", {}, () =>
             description: "Show conversations awaiting reply",
           },
           {
-            command: 'joelclaw email inbox --from notifications@github.com',
+            command: 'joelclaw email inbox --from someone@example.com',
             description: "Filter by sender",
           },
           {

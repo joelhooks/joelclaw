@@ -1,4 +1,3 @@
-import { execSync } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +7,7 @@ import { createRedisClient } from "../../lib/redis";
 import { emitOtelEvent } from "../../observability/emit";
 import { inngest } from "../client";
 import { pushGatewayEvent } from "./agent-loop/utils";
+import { FRONT_API } from "./front-reader";
 
 const COMPONENT = "conversation-annotate";
 const OTEL_SOURCE = "system-bus";
@@ -39,7 +39,7 @@ type ReadMessage = {
   attachments: ReadAttachment[];
 };
 
-type ReadConversationPayload = {
+export type ReadConversationPayload = {
   conversation: {
     id: string;
     subject: string;
@@ -368,109 +368,220 @@ function commandErrorMessage(error: unknown): string {
   return clip(String(error), 500);
 }
 
-function parseJsonEnvelope(raw: string): unknown {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    throw new Error("email read returned empty output");
-  }
+const FRONT_READ_TIMEOUT_MS = 30_000;
 
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    const start = trimmed.indexOf("{");
-    const end = trimmed.lastIndexOf("}");
-    if (start !== -1 && end > start) {
-      return JSON.parse(trimmed.slice(start, end + 1));
-    }
-    throw new Error("email read returned invalid JSON");
+function attachmentSourceUrl(attachment: Record<string, unknown>): string | null {
+  const links = isRecord(attachment._links) ? attachment._links : {};
+  const related = links.related;
+  return asOptionalString(attachment.download_url)
+    ?? asOptionalString(attachment.url)
+    ?? (typeof related === "string" ? asOptionalString(related) : isRecord(related) ? asOptionalString(related.href) : undefined)
+    ?? null;
+}
+
+function frontMessageSender(message: Record<string, unknown>): { name: string; email: string } {
+  const author = isRecord(message.author) ? message.author : null;
+  const recipients = Array.isArray(message.recipients) ? message.recipients.filter(isRecord) : [];
+  const fromRecipient = recipients.find((recipient) => recipient.role === "from");
+  const firstName = author ? asString(author.first_name) : "";
+  const name = firstName
+    ? `${firstName} ${author ? asString(author.last_name) : ""}`.trim()
+    : asString(fromRecipient?.name) || "unknown";
+  const email = (author ? asString(author.email) : "") || asString(fromRecipient?.handle) || "unknown";
+  return { name, email };
+}
+
+function unixSecondsToIso(value: unknown): string {
+  const seconds = typeof value === "number" && Number.isFinite(value) ? value : 0;
+  return new Date(seconds * 1000).toISOString();
+}
+
+/**
+ * Map Front's conversation + messages resources to the payload shape
+ * `joelclaw email read` produces. Attachments are metadata only: this path
+ * never downloads them.
+ */
+export type FrontConversationSummary = ReadConversationPayload["conversation"];
+
+/** Map one Front conversation resource the way `joelclaw email inbox` and `read` do. */
+export function mapFrontConversationSummary(conversation: Record<string, unknown>): FrontConversationSummary {
+  const recipient = isRecord(conversation.recipient) ? conversation.recipient : {};
+  const lastMessageAt = conversation.last_message_at ?? conversation.created_at ?? 0;
+  const tags = Array.isArray(conversation.tags)
+    ? conversation.tags.filter(isRecord).map((tag) => asString(tag.name)).filter(Boolean)
+    : [];
+  return {
+    id: asString(conversation.id),
+    subject: asOptionalString(conversation.subject) ?? "(no subject)",
+    status: asOptionalString(conversation.status) ?? "unknown",
+    from: {
+      name: asString(recipient.name).slice(0, 40),
+      email: asOptionalString(recipient.handle) ?? "unknown",
+    },
+    date: unixSecondsToIso(lastMessageAt).slice(0, 10),
+    tags,
+  };
+}
+
+export function mapFrontConversationPayload(
+  conversation: Record<string, unknown>,
+  rawMessages: Record<string, unknown>[],
+  fetchedAt: string = new Date().toISOString(),
+): ReadConversationPayload {
+  let totalAttachments = 0;
+  const messages: ReadMessage[] = rawMessages.map((message) => {
+    const messageId = asOptionalString(message.id) ?? "msg_unknown";
+    const attachments: ReadAttachment[] = (Array.isArray(message.attachments) ? message.attachments : [])
+      .filter(isRecord)
+      .map((attachment, index) => {
+        totalAttachments += 1;
+        return {
+          id: asOptionalString(attachment.id) ?? `${messageId}-att-${index}`,
+          name: asOptionalString(attachment.filename) ?? asOptionalString(attachment.name) ?? `attachment-${index}.bin`,
+          content_type: asOptionalString(attachment.content_type) ?? asOptionalString(attachment.mimetype) ?? null,
+          size: typeof attachment.size === "number"
+            ? attachment.size
+            : typeof attachment.file_size === "number" ? attachment.file_size : null,
+          source_url: attachmentSourceUrl(attachment),
+        };
+      });
+
+    return {
+      id: messageId,
+      from: frontMessageSender(message),
+      date: unixSecondsToIso(message.created_at),
+      is_inbound: Boolean(message.is_inbound),
+      body: String(message.text ?? message.body ?? "").slice(0, 500),
+      attachments,
+    };
+  });
+
+  return {
+    conversation: mapFrontConversationSummary(conversation),
+    messages,
+    attachment_summary: {
+      total: totalAttachments,
+      cached: 0,
+      metadata_only: totalAttachments,
+      cache_errors: 0,
+    },
+    fetched_at: fetchedAt,
+    cache: { hit: false, source: "front" },
+  };
+}
+
+function requireFrontReadToken(token: string | undefined, caller: string): string {
+  const normalized = token?.trim();
+  if (!normalized) {
+    throw new Error(`FRONT_API_TOKEN missing: ${caller} cannot read Front conversations`);
+  }
+  return normalized;
+}
+
+class FrontReadError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "FrontReadError";
   }
 }
 
-function parseReadConversationPayload(raw: string): ReadConversationPayload {
-  const envelope = parseJsonEnvelope(raw);
-  if (!isRecord(envelope)) {
-    throw new Error("email read response was not an object");
+/**
+ * One read-only GET against the Front API. Errors carry only the endpoint and
+ * HTTP status: never the token, and never the upstream response body, so
+ * nothing Front echoes back can reach logs, OTEL or task warnings.
+ */
+async function frontReadJson(input: {
+  endpoint: string;
+  url: string;
+  token: string;
+  fetchImpl: typeof fetch;
+}): Promise<Record<string, unknown>> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FRONT_READ_TIMEOUT_MS);
+  try {
+    let response: Response;
+    try {
+      response = await input.fetchImpl(input.url, {
+        method: "GET",
+        headers: { Authorization: `Bearer ${input.token}`, Accept: "application/json" },
+        signal: controller.signal,
+      });
+    } catch (error) {
+      const kind = error instanceof Error && error.name === "AbortError" ? "timed out" : "request failed";
+      throw new FrontReadError(`front ${input.endpoint} ${kind}`);
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new FrontReadError(`front ${input.endpoint} HTTP ${response.status}`);
+    }
+    let body: unknown;
+    try {
+      body = await response.json();
+    } catch {
+      throw new FrontReadError(`front ${input.endpoint} returned invalid JSON`);
+    }
+    if (!isRecord(body)) throw new FrontReadError(`front ${input.endpoint} returned a non-object body`);
+    return body;
+  } finally {
+    clearTimeout(timer);
   }
+}
 
-  if (envelope.ok !== true) {
-    const errorMessage = isRecord(envelope.error) ? asString(envelope.error.message) : "";
-    throw new Error(errorMessage || "joelclaw email read returned ok=false");
-  }
+/**
+ * Read one Front conversation and its messages. Read-only: GET requests only.
+ * The token never appears in thrown errors.
+ */
+export async function readFrontConversation(input: {
+  conversationId: string;
+  token: string | undefined;
+  fetchImpl?: typeof fetch;
+  caller?: string;
+}): Promise<ReadConversationPayload> {
+  const token = requireFrontReadToken(input.token, input.caller ?? COMPONENT);
+  const fetchImpl = input.fetchImpl ?? fetch;
 
-  if (!isRecord(envelope.result)) {
-    throw new Error("email read result missing");
-  }
+  const conversation = await frontReadJson({
+    endpoint: `conversations/${input.conversationId}`,
+    url: `${FRONT_API}/conversations/${encodeURIComponent(input.conversationId)}`,
+    token,
+    fetchImpl,
+  });
 
-  const result = envelope.result;
-  const conversation = isRecord(result.conversation) ? result.conversation : null;
-  const messages = Array.isArray(result.messages) ? result.messages : [];
+  // Same request `joelclaw email read` makes: no limit, no paging, so Front's
+  // default first page (newest messages) is the window, exactly as before.
+  const messagesBody = await frontReadJson({
+    endpoint: `conversations/${input.conversationId}/messages`,
+    url: `${FRONT_API}/conversations/${encodeURIComponent(input.conversationId)}/messages`,
+    token,
+    fetchImpl,
+  });
+  const messages = Array.isArray(messagesBody._results) ? messagesBody._results.filter(isRecord) : [];
 
-  if (!conversation) {
-    throw new Error("email read response missing conversation payload");
-  }
+  return mapFrontConversationPayload(conversation, messages);
+}
 
-  return {
-    conversation: {
-      id: asString(conversation.id),
-      subject: asString(conversation.subject),
-      status: asString(conversation.status),
-      from: isRecord(conversation.from)
-        ? {
-            name: asString(conversation.from.name),
-            email: asString(conversation.from.email),
-          }
-        : { name: "", email: "" },
-      date: asString(conversation.date),
-      tags: asStringArray(conversation.tags),
-    },
-    messages: messages
-      .map((message): ReadMessage | null => {
-        if (!isRecord(message)) return null;
-        const from = isRecord(message.from) ? message.from : {};
-        return {
-          id: asString(message.id),
-          from: {
-            name: asString(from.name),
-            email: asString(from.email),
-          },
-          date: asString(message.date),
-          is_inbound: Boolean(message.is_inbound),
-          body: asString(message.body),
-          attachments: Array.isArray(message.attachments)
-            ? message.attachments
-              .filter(isRecord)
-              .map((attachment) => ({
-                id: asString(attachment.id),
-                name: asString(attachment.name),
-                content_type: asOptionalString(attachment.content_type) ?? null,
-                size: typeof attachment.size === "number" ? attachment.size : null,
-                source_url: asOptionalString(attachment.source_url) ?? null,
-              }))
-            : [],
-        };
-      })
-      .filter((message): message is ReadMessage => Boolean(message)),
-    attachment_summary: isRecord(result.attachment_summary)
-      ? {
-          total: Number(result.attachment_summary.total ?? 0),
-          cached: Number(result.attachment_summary.cached ?? 0),
-          metadata_only: Number(result.attachment_summary.metadata_only ?? 0),
-          cache_errors: Number(result.attachment_summary.cache_errors ?? 0),
-        }
-      : undefined,
-    fetched_at: asString(result.fetched_at),
-    cache: isRecord(result.cache)
-      ? {
-          hit: typeof result.cache.hit === "boolean" ? result.cache.hit : undefined,
-          source: asOptionalString(result.cache.source),
-          cache_path: asOptionalString(result.cache.cache_path) ?? null,
-          age_seconds: typeof result.cache.age_seconds === "number" ? result.cache.age_seconds : undefined,
-          ttl_seconds: typeof result.cache.ttl_seconds === "number" ? result.cache.ttl_seconds : undefined,
-          refresh_requested:
-            typeof result.cache.refresh_requested === "boolean" ? result.cache.refresh_requested : undefined,
-        }
-      : undefined,
-  };
+/**
+ * Search Front conversations with Front's query syntax (e.g. `is:open is:unreplied`).
+ * Uses GET /conversations/search/{query}, the endpoint `joelclaw email inbox` uses;
+ * the plain GET /conversations list cannot filter on `is:unreplied`. Read-only.
+ */
+export async function searchFrontConversations(input: {
+  query: string;
+  limit: number;
+  token: string | undefined;
+  fetchImpl?: typeof fetch;
+  caller?: string;
+}): Promise<FrontConversationSummary[]> {
+  const token = requireFrontReadToken(input.token, input.caller ?? COMPONENT);
+  const limit = Math.max(1, Math.min(100, Math.floor(input.limit)));
+  const body = await frontReadJson({
+    endpoint: "conversations/search",
+    url: `${FRONT_API}/conversations/search/${encodeURIComponent(input.query)}?limit=${limit}`,
+    token,
+    fetchImpl: input.fetchImpl ?? fetch,
+  });
+  const results = Array.isArray(body._results) ? body._results.filter(isRecord) : [];
+  return results.map(mapFrontConversationSummary);
 }
 
 function buildSummarySystemPrompt(): string {
@@ -1130,18 +1241,10 @@ export const conversationAnnotate = inngest.createFunction(
           throw new Error("conversationId missing");
         }
 
-        const quotedConversationId = conversationId.replace(/'/g, `'"'"'`);
-        const output = execSync(`joelclaw email read --id '${quotedConversationId}'`, {
-          encoding: "utf8",
-          timeout: 30_000,
-          maxBuffer: 10 * 1024 * 1024,
-          env: {
-            ...process.env,
-            TERM: "dumb",
-            NO_COLOR: "1",
-          },
+        const payload = await readFrontConversation({
+          conversationId,
+          token: process.env.FRONT_API_TOKEN,
         });
-        const payload = parseReadConversationPayload(output);
         const participants = collectParticipants(payload);
         const messageCount = payload.messages.length;
         const subject = payload.conversation.subject || "(no subject)";
