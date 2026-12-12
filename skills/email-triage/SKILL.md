@@ -1,8 +1,8 @@
 ---
 name: email-triage
 displayName: Email Triage
-description: "Triage Joel's email inboxes via the joelclaw email CLI. Scan, categorize, archive noise, surface actionable items, and draft replies. Use when: 'check my email', 'scan inbox', 'triage email', 'what needs a reply', 'clean up inbox', 'archive junk', 'email summary', 'anything important in email', or any request involving email inbox review or cleanup."
-version: 2.1.0
+description: "Triage Joel's email inboxes in Front through the front-desk MCP. Scan, categorize, archive noise, surface actionable items, and draft replies. Use when: 'check my email', 'scan inbox', 'triage email', 'what needs a reply', 'clean up inbox', 'archive junk', 'email summary', 'anything important in email', or any request involving email inbox review or cleanup."
+version: 3.0.0
 author: Joel Hooks
 tags: [joelclaw, email, triage, inbox, front]
 disable-model-invocation: true
@@ -10,7 +10,7 @@ disable-model-invocation: true
 
 # Email Triage
 
-Scan Joel's email inboxes (Front), triage conversations by importance, archive noise, and surface items needing attention. All operations use the `joelclaw email` CLI.
+Scan Joel's email inboxes (Front), triage conversations by importance, archive noise, and surface items needing attention. All Front operations go through the front-desk MCP.
 
 ## Canonical Email Interface
 
@@ -38,7 +38,7 @@ Status conflicts (cannot combine):
 - `during:<unix_seconds>` — messages/comments on same day as timestamp
 
 **Front does NOT accept `before:YYYY-MM-DD`** — always convert to unix seconds.
-The CLI `--before` and `--after` flags accept `YYYY-MM-DD` and convert automatically.
+Convert `YYYY-MM-DD` dates yourself before building a query.
 
 ### Recipient filters
 - `from:<handle>` — sender (email, social handle)
@@ -64,93 +64,23 @@ Front search has **no negation** — no `-from:`, no `NOT`, no exclusion operato
 
 ### Max 15 filters per query.
 
-## CLI Commands
+## Tool path: front-desk MCP
 
-### Scan inbox
-```bash
-joelclaw email inbox                          # default: is:open, 50 results
-joelclaw email inbox -n 100                   # more results
-joelclaw email inbox -q "is:open is:unreplied"  # awaiting reply
-joelclaw email inbox --from notifications@github.com  # by sender
-joelclaw email inbox --before 2026-02-01      # auto-converts to unix ts
-joelclaw email inbox --after 2026-01-15       # auto-converts to unix ts
-joelclaw email inbox --page-token "TOKEN"     # pagination (from previous response)
-```
+`joelclaw email` is retired; every subcommand now exits with `EMAIL_RETIRED`. Front triage goes through the **front-desk MCP**: find, read, send, snooze and archive conversations there. Dry-run every send and archive first, check the preview, then execute.
 
-Flags can be combined:
-```bash
-joelclaw email inbox --from matt@totaltypescript.com --after 2026-02-01 -n 20
-```
-
-### Archive single
-```bash
-joelclaw email archive --id cnv_xxx
-```
-
-### Archive multiple by ID (fast, parallel, batched)
-```bash
-joelclaw email archive-ids --ids cnv_abc,cnv_def,cnv_ghi
-```
-Runs 10 concurrent requests. Best for triaging a page of results — grab the IDs of noise and blast them.
-
-### Archive bulk by query (dry-run by default)
-```bash
-joelclaw email archive-bulk -q "is:open from:notifications@github.com"           # dry run — shows count + sample
-joelclaw email archive-bulk -q "is:open from:notifications@github.com" --confirm  # execute
-joelclaw email archive-bulk -q "is:open from:notifications@github.com" --limit 100 --confirm  # batch size
-```
-
-### Read a conversation
-```bash
-joelclaw email read --id cnv_xxx
-joelclaw email read --id cnv_xxx --refresh   # bypass local cache
-```
-
-`joelclaw email read` uses a local thread + attachment cache (default TTL: 60 minutes). Cache path: `~/.cache/joelclaw/email/`. Use `--refresh` to bypass cache and force a fresh fetch from Front.
-
-### Read output shape + jq patterns
-
-`joelclaw email read` returns:
-
-```text
-result.conversation: {id, subject, status, from: {name, email}, date, tags}
-result.messages[]: {id, from: {name, email}, date, is_inbound, body_preview (or body), attachments[]}
-result.attachment_summary: {total, cached, metadata_only, cache_errors}
-result.cache: {hit, source, cache_path, age_seconds, ttl_seconds}
-```
-
-Message content is currently in `body_preview`, with a migration to `body` underway. Treat both as valid for backwards compatibility.
-
-Correct extraction pattern (current field):
-```bash
-joelclaw email read --id cnv_xxx 2>&1 | jq '.result.messages[] | {from: .from.email, date: .date, body: .body_preview}'
-```
-
-Backwards/forwards-compatible extraction pattern:
-```bash
-joelclaw email read --id cnv_xxx 2>&1 | jq '.result.messages[] | {from: .from.email, date: .date, body: (.body // .body_preview)}'
-```
-
-### List inboxes
-```bash
-joelclaw email inboxes
-```
+Use the Front search syntax above when finding conversations. A conversation read returns its subject, status, sender, tags and messages (sender, date, inbound flag, body, attachments).
 
 ## Triage Workflow
 
 ### 1. Load inbox state
 
-```bash
-joelclaw email inbox -n 50
-```
-
-Parse the JSON result. Each conversation has: `id`, `subject`, `from` (name + email), `date`, `status`, `tags`.
+Find open conversations through the front-desk MCP (`is:open`, about 50 at a time). Each conversation has an id, subject, sender, date, status and tags.
 
 Useful follow-up queries:
-```bash
-joelclaw email inbox -q "is:open is:unreplied" -n 50   # awaiting reply
-joelclaw email inbox --before 2026-01-01 -n 50          # old stuff to clean
-joelclaw email inbox --from notifications@github.com    # CI noise check
+```text
+is:open is:unreplied                   # awaiting reply
+is:open before:<unix_seconds>          # old stuff to clean
+is:open from:notifications@github.com  # CI noise check
 ```
 
 ### 2. Categorize using inference
@@ -182,32 +112,22 @@ Organize findings for Joel. Lead with what matters:
 
 ### 4. Execute decisions
 
-**Fastest path for noise:** scan a page, collect noise IDs, use `archive-ids`:
-```bash
-joelclaw email archive-ids --ids cnv_aaa,cnv_bbb,cnv_ccc,cnv_ddd
-```
+**Fastest path for noise:** scan a page, collect the noise conversation IDs, and archive them through the front-desk MCP. Dry-run first.
 
-**For sender-based cleanup:** use `archive-bulk` with `from:` filter:
-```bash
-joelclaw email archive-bulk -q "is:open from:notifications@github.com" --limit 100 --confirm
-```
+**For sender-based cleanup:** find with a `from:` filter (for example `is:open from:notifications@github.com`), check the dry-run count and sample, then archive.
 
-**Rate limiting:** Front allows ~50 req/s. If archiving large batches (>200), add pauses between batches or expect 429s. The CLI handles batching for `archive-ids` (10 concurrent), but `archive-bulk` iterates page-by-page and may hit limits on very large sets.
+**Rate limiting:** Front allows ~50 req/s. Very large archive batches (>200) can hit 429s; work in pages.
 
-**Read before deciding:**
-```bash
-joelclaw email read --id cnv_xxx
-```
+**Read before deciding:** read the conversation through the front-desk MCP.
 
 ## Key Context
 
 - Joel has 8 Front inboxes across joel@egghead.io, joelhooks@gmail.com, joel@skillrecordings.com, joel@badass.dev, joel.hooks@vercel.com, LinkedIn, DMs, and Inngest
-- `joelclaw email inboxes` lists them all with IDs
 - Joel's teammate ID: `tea_hjx3`
-- The CLI handles Front API auth automatically via `secrets lease front_api_token`
+- The front-desk MCP owns Front auth; never lease or handle the Front token yourself
 - Draft-then-approve for replies — never send directly
 - Front search results are eventually consistent — recently archived items may still appear in search for a few minutes
-- Pagination: responses include `next_page_token` when more results exist; pass via `--page-token`
+- Pagination: Front search results include a next-page token when more results exist
 - `[aih]` subject prefix indicates AI Hero project threads via `bricks@aihero.dev` Google Group. Key participants: Alex Hillman (`alex@indyhall.org`), Matt Pocock (`mattpocockvoice@gmail.com`), Amy Hoy (`team@stackingthebricks.com`). Treat as VIP: always surface, never archive.
 
 ## Signals for "Reply Needed"
@@ -232,7 +152,7 @@ These are heuristics, not rules. Use judgment for each:
 
 ## Common Noise Senders (bulk-archive candidates)
 
-These are historically high-volume, low-signal senders. Use `archive-bulk` with `from:` filter:
+These are historically high-volume, low-signal senders. Find them with a `from:` filter and archive in bulk:
 ```
 notifications@github.com        — CI failures, dependabot, PR notifications
 alerts@alerts.betterstack.com   — resolved uptime alerts

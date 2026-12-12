@@ -207,7 +207,7 @@ const root = Command.make("joelclaw", {}, () =>
             docs: "joelclaw docs {add|search|context|list|show|status|enrich|reindex}",
             vault: "joelclaw vault {read|search|ls|tree|adr}",
             skills: "joelclaw skills audit [--deep]",
-            email: "joelclaw email {inboxes|inbox|read|archive|archive-bulk}",
+            email: "joelclaw email (retired: Front work moved to the front-desk MCP)",
             mail: "joelclaw mail {status|register|send|inbox|read|reserve|release|locks|search}",
             messages:
               "joelclaw messages {audit --since 24h [--channel <channel>] [--category <category>] [--direction <direction>] [--limit <limit>]|trace <message-id-or-flow-id>}",

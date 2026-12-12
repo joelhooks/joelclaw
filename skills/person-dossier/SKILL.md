@@ -60,16 +60,14 @@ Use these as query inputs for all sources.
 
 ### 3. Pull Front threads (primary)
 
-```bash
-joelclaw email inbox -q "<person name>" -n 200
-joelclaw email inbox -q "from:<email-or-handle>" -n 200
+Find Front conversations through the front-desk MCP (`joelclaw email` is retired), up to about 200 results per query:
+
+```text
+<person name>
+from:<email-or-handle>
 ```
 
-Read each matching conversation:
-
-```bash
-joelclaw email read --id <cnv_id>
-```
+Read each matching conversation through the front-desk MCP.
 
 ### 4. Pull Granola meetings
 
