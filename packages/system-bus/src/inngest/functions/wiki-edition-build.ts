@@ -23,7 +23,6 @@ type ExecFileFn = (
 const OUTPUT_TAIL_CHARS = 1_500;
 const PHASE_ERROR_MAX_CHARS = 2_000;
 const FIELD_MAX_CHARS = 80;
-const TIMEOUT_SLACK_MS = 1_000;
 
 const WIKI_CWD =
   process.env.JOELCLAW_WIKI_CWD ?? join(homedir(), "Code", "joelhooks", "joelclaw-wiki");
@@ -122,9 +121,9 @@ function exitDetail(error: unknown, timeoutMs: number, elapsedMs?: number): stri
   if (typeof code === "string" && code.length > 0) return `error ${code}`;
   if (typeof signal === "string" && signal.length > 0) {
     // `killed` only says Node sent the signal. It is a timeout only when the
-    // run also lasted (within a second of) the limit; otherwise a signal kill.
-    const timedOut =
-      killed === true && elapsedMs !== undefined && elapsedMs >= timeoutMs - TIMEOUT_SLACK_MS;
+    // run lasted at least our own limit (Node's timer never fires early);
+    // otherwise a signal kill.
+    const timedOut = killed === true && elapsedMs !== undefined && elapsedMs >= timeoutMs;
     return timedOut
       ? `timeout after ${Math.round(timeoutMs / 1000)}s (${timeoutMs}ms, ${signal})`
       : `signal ${signal}`;
@@ -197,52 +196,19 @@ function phaseError(exit: string, ...redactedParts: string[]): string {
     : composed;
 }
 
-function parseJson(text: string): { ok: true; value: unknown } | { ok: false } {
+/**
+ * The CLI with `--json` prints only its JSON object on stdout. Edition stdout
+ * is read only when the WHOLE trimmed stream is exactly one JSON object; any
+ * other stdout (a preamble, mixed lines, an array, truncated) is ignored
+ * entirely, because guessing at mixed output can surface edition source data.
+ */
+function wholeStdoutObject(stdout: string): JsonRecord | null {
   try {
-    return { ok: true, value: JSON.parse(text) as unknown };
+    const value = JSON.parse(stdout.trim()) as unknown;
+    return isRecord(value) ? value : null;
   } catch {
-    return { ok: false };
+    return null;
   }
-}
-
-const MAX_JSON_CANDIDATES = 200;
-
-/**
- * Find the CLI's JSON object anywhere in stdout, so a log preamble cannot hide
- * it. Order: the whole stdout; then the outermost object that starts on a line
- * beginning with `{` and runs to the end (pretty-printed JSON); else the last
- * single line that parses as an object.
- */
-function findCliJson(stdout: string): JsonRecord | null {
-  const whole = parseJson(stdout.trim());
-  if (whole.ok && isRecord(whole.value)) return whole.value;
-  const lines = stdout.split("\n");
-  const starts = lines
-    .map((line, index) => (line.trimStart().startsWith("{") ? index : -1))
-    .filter((index) => index >= 0)
-    .slice(0, MAX_JSON_CANDIDATES);
-  for (const index of starts) {
-    const rest = parseJson(lines.slice(index).join("\n").trim());
-    if (rest.ok && isRecord(rest.value)) return rest.value;
-  }
-  for (const index of [...starts].reverse()) {
-    const line = parseJson(lines[index]?.trim() ?? "");
-    if (line.ok && isRecord(line.value)) return line.value;
-  }
-  return null;
-}
-
-/**
- * When stdout is JSON its raw tail is never used. That is: it parses as any
- * JSON value, or a line starts with `{` (parsable or not, because a CLI object
- * cut short by a timeout or maxBuffer still carries private fields). A leading
- * `[` alone is not JSON; plain logs like `[graph] linking` stay usable.
- */
-function stdoutIsJson(stdout: string): boolean {
-  const trimmed = stdout.trim();
-  if (trimmed.length === 0) return false;
-  if (parseJson(trimmed).ok) return true;
-  return stdout.split("\n").some((line) => line.trimStart().startsWith("{"));
 }
 
 /** Redact first, then cap, so a cut can never leave half a token. */
@@ -252,8 +218,8 @@ function cappedField(value: string): string {
 
 /**
  * The CLI's failure JSON. Only an allowlist of string fields is read
- * (state, error, editionId, phase); everything else, sourceRuns observations
- * included, can carry private content and never reaches the error.
+ * (state, error, editionId, phase). Nothing else from the JSON, sourceRuns
+ * and their kinds included, is copied into a failed result.
  */
 function failedEditionResult(
   parsed: BuildEditionSuccess,
@@ -279,9 +245,6 @@ function failedEditionResult(
     // state reaches OTEL metadata too, so it is redacted like the error.
     state,
     error: phaseError(streams.exit ?? "", label, reason),
-    sourceRuns: parsed.sourceRuns
-      .filter((run) => run.status === "failed" || run.status === "blocked")
-      .map((run) => ({ status: run.status, kind: stringValue(run.kind) ?? "unknown" })),
   };
 }
 
@@ -290,25 +253,17 @@ function buildEditionFailure(
   timeoutMs: number = COMMAND_TIMEOUT_MS,
   elapsedMs?: number,
 ): BuildStepResult {
-  const stdout = stringField(error, "stdout");
   const stderr = stringField(error, "stderr");
   const exit = exitDetail(error, timeoutMs, elapsedMs);
-  const json = findCliJson(stdout);
+  const json = wholeStdoutObject(stringField(error, "stdout"));
   if (json !== null) {
     const parsed = editionFromJson(json);
     if (parsed.state === "exists") return parsed;
     // The CLI's own failure JSON ({ state, error }) is the real error.
     if (typeof json.state === "string") return failedEditionResult(parsed, { stderr, exit });
   }
-  if (json !== null || stdoutIsJson(stdout)) {
-    // JSON without a usable state: stderr or nothing, never the raw JSON.
-    const reason = outputTail(stderr, OUTPUT_TAIL_CHARS) || "no error text";
-    return { ok: false, phase: "build-edition", error: phaseError(exit, reason) };
-  }
-  const reason =
-    outputTail(stderr, OUTPUT_TAIL_CHARS) ||
-    outputTail(stdout, OUTPUT_TAIL_CHARS) ||
-    redactFull(errorMessage(error));
+  // Every other case ignores stdout: the stderr tail, or nothing.
+  const reason = outputTail(stderr, OUTPUT_TAIL_CHARS) || "no error text";
   return { ok: false, phase: "build-edition", error: phaseError(exit, reason) };
 }
 
