@@ -133,75 +133,90 @@ function exitDetail(error: unknown, timeoutMs: number, elapsedMs?: number): stri
   return "";
 }
 
-// redactJoelMessage keeps only the first 1,500 characters of its input, so
-// lines are fed to it in pieces below that limit and nothing is silently cut.
-const REDACT_PIECE_CHARS = 1_400;
-
-// Basename markers. Private-use code points distinct from the \uE000/\uE001
-// markers redactJoelMessage uses internally, so it passes them through.
+// The patterns below are redactJoelMessage's (lib/notify-joel.ts), in its
+// order, run over a whole line in one pass. redactJoelMessage itself keeps only
+// the first 1,500 characters of its input, and feeding it pieces of a long line
+// lets a cut split an address or a path, or separate `ssh` from its host. Every
+// rule that could start mid-run is anchored with a lookbehind so a long run
+// (a 1 MB hex blob) costs linear time; what each rule matches is unchanged.
+// A parity test pins this pass to redactJoelMessage on short lines.
+const URL_ADDRESS = /https?:\/\/[^\s<>"'`]+/giu;
+const QUOTED_PATH = /(["'`])((?:[a-z]:[\\/]|\\\\|~?\/|\.{1,2}\/)[^\n]*?)\1/giu;
+const BARE_PATH = /(?<![\w/])(?:[a-z]:[\\/]|\\\\|~?\/|\.{1,2}\/)[^\s<>"'`]+/giu;
+// Not in redactJoelMessage, which keeps the local part (`joel@[host]`).
+const EMAIL = /(?<![\w.+-])[\w.+-]+@(?:[a-z\d](?:[a-z\d-]*[a-z\d])?\.)+[a-z]{2,}\b/giu;
+const IPV4 = /\b(?:\d{1,3}\.){3}\d{1,3}\b/gu;
+const IPV6_CANDIDATE = /\[?(?<![\da-f:])[\da-f]*:[\da-f:]+(?:%[\w.-]+)?\]?/giu;
+const HOST = /(?<![\w/.-])(?:[a-z\d](?:[a-z\d-]*[a-z\d])?\.)+[a-z]{2,}\b/giu;
+const HOST_KEYWORD = /\b(host(?:name)?[=: ]+|ssh\s+)(?:[\w.-]+@)?[\w.-]+/giu;
+const HOST_FAILED = /\bon\s+[\w.-]+\s+(failed|unreachable|refused)\b/giu;
+const HOST_BEFORE_PATH = /(?<![\w.-])[\w.-]+:(?=\uE002)/gu;
+const TRAILING_PUNCTUATION = /[.,;:!?)\]]+$/u;
+// Basename markers: private-use code points, stripped from the input first.
 const MARK_OPEN = "\uE002";
 const MARK_CLOSE = "\uE003";
 const MARKERS = /[\uE002\uE003]/gu;
 const MARKED = /\uE002(\d+)\uE003/gu;
-const TRAILING_PUNCTUATION = /[.,;:!?)\]]+$/u;
 
 /**
- * Addresses and paths over the WHOLE line, before any split: the same
- * patterns, in the same order, as redactJoelMessage. Each path becomes a
- * marker for its basename, so no later split can leave a directory name
- * standing as the basename of a piece.
+ * IPv6 test without importing node:net: redactJoelMessage turns a lone IP
+ * candidate into exactly "[address]" (its isIP check) and leaves anything
+ * else alone. No IPv6 address, zone and brackets included, runs past 100
+ * characters, so a long hex-and-colon run is never handed over.
  */
-function maskPaths(line: string, basenames: string[]): string {
+function isIpCandidate(candidate: string): boolean {
+  if (candidate.length > 100) return false;
+  return redactJoelMessage(candidate.replace(/^\[|\]$/gu, "")) === "[address]";
+}
+
+/** Emails and IP addresses: the rules that are safe on a file name too. */
+function redactAddresses(text: string): string {
+  return text
+    .replace(EMAIL, "[email]")
+    .replace(IPV4, "[address]")
+    .replace(IPV6_CANDIDATE, (candidate) => (isIpCandidate(candidate) ? "[address]" : candidate));
+}
+
+/**
+ * A kept basename gets secrets, emails and addresses redacted before it goes
+ * back in. The host rule is skipped here, as in redactJoelMessage: it would
+ * turn every `wiki.ts` into `[host]`.
+ */
+function redactBasename(basename: string): string {
+  return redactAddresses(redactSecrets(basename));
+}
+
+/** One whole line: URLs and paths to basenames, then addresses and hosts. */
+function redactLine(line: string): string {
+  const basenames: string[] = [];
   const mark = (path: string): string => {
     const punctuation = path.match(TRAILING_PUNCTUATION)?.[0] ?? "";
     const parts = path.replace(TRAILING_PUNCTUATION, "").split(/[\\/]/u).filter(Boolean);
     basenames.push(parts.at(-1) ?? "[path]");
     return `${MARK_OPEN}${basenames.length - 1}${MARK_CLOSE}${punctuation}`;
   };
-  return line
-    .replace(MARKERS, "")
-    .replace(/https?:\/\/[^\s<>"'`]+/giu, "[address]")
-    .replace(
-      /(["'`])((?:[a-z]:[\\/]|\\\\|~?\/|\.{1,2}\/)[^\n]*?)\1/giu,
-      (_, _quote: string, path: string) => mark(path),
-    )
-    .replace(/(?<![\w/])(?:[a-z]:[\\/]|\\\\|~?\/|\.{1,2}\/)[^\s<>"'`]+/giu, mark)
-    .replace(/[\w.-]+:(?=\uE002)/gu, "[host]:");
-}
-
-/**
- * One line: paths masked over the whole line first, then the rest through
- * redactJoelMessage in pieces cut at whitespace or before a marker (never
- * inside one), then basenames restored.
- */
-function redactLine(line: string): string {
-  const basenames: string[] = [];
-  let rest = maskPaths(line, basenames);
-  const pieces: string[] = [];
-  while (rest.length > REDACT_PIECE_CHARS) {
-    const window = rest.slice(0, REDACT_PIECE_CHARS);
-    const space = window.search(/\s(?=\S*$)/u);
-    let cut = space > 0 ? space + 1 : window.lastIndexOf(MARK_OPEN);
-    if (cut <= 0) {
-      cut = REDACT_PIECE_CHARS;
-      // A hard cut must not split a marker.
-      const open = window.lastIndexOf(MARK_OPEN);
-      if (open > window.lastIndexOf(MARK_CLOSE)) cut = open > 0 ? open : REDACT_PIECE_CHARS;
-    }
-    pieces.push(rest.slice(0, cut));
-    rest = rest.slice(cut);
-  }
-  pieces.push(rest);
-  return pieces
-    .map((piece) => redactJoelMessage(piece))
-    .join("")
-    .replace(MARKED, (_, index: string) => basenames[Number(index)] ?? "[path]");
+  return redactAddresses(
+    line
+      .replace(MARKERS, "")
+      .replace(URL_ADDRESS, "[address]")
+      .replace(QUOTED_PATH, (_, _quote: string, path: string) => mark(path))
+      .replace(BARE_PATH, mark),
+  )
+    .replace(HOST, "[host]")
+    .replace(HOST_KEYWORD, "$1[host]")
+    .replace(HOST_FAILED, "on [host] $1")
+    .replace(HOST_BEFORE_PATH, "[host]:")
+    .replace(MARKED, (_, index: string) => redactBasename(basenames[Number(index)] ?? "[path]"))
+    .replace(/`/gu, "")
+    .split("")
+    .filter((char) => char === "\t" || (char.charCodeAt(0) >= 32 && char.charCodeAt(0) !== 127))
+    .join("");
 }
 
 /**
  * Full redaction of a whole text: secrets over everything, then paths, hosts
- * and addresses line by line (none of those patterns span a newline). Run once
- * per raw input; running redactJoelMessage twice would turn kept basenames
+ * and addresses line by line (none of those patterns span a newline), each
+ * line whole. Run once per raw input; a second pass would turn kept basenames
  * like `wiki.ts` into `[host]`.
  */
 function redactFull(text: string): string {
@@ -431,6 +446,7 @@ function buildNotification(input: {
 
 export const __wikiEditionBuildTestUtils = {
   parseEditionBuild,
+  redactFull,
   blockedSourceRuns,
   buildNotification,
   buildEditionFailure,

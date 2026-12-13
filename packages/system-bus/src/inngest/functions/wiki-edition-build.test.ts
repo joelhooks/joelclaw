@@ -2,6 +2,7 @@ import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import * as notification from "../../lib/notify-agent";
 import * as joel from "../../lib/notify-joel";
 import * as telemetry from "../../observability/emit";
+import { redactSecrets } from "./observation-secrets";
 import { __wikiEditionBuildTestUtils, wikiEditionBuild } from "./wiki-edition-build";
 
 const {
@@ -590,16 +591,135 @@ describe("wiki edition build follow-ups after the sixth review", () => {
       "signal SIGTERM: stderr:\nstopping",
     );
     mock.restore();
-    // A step backwards cannot hide a real timeout: the monotonic clock still counts it.
+    // The wall clock steps back an hour on every read, while the monotonic
+    // clock shows the full limit passed: a real timeout stays a timeout.
     const realNow = performance.now.bind(performance);
-    let calls = 0;
-    spyOn(Date, "now").mockImplementation(() => 0);
-    spyOn(performance, "now").mockImplementation(() =>
-      calls++ === 0 ? realNow() : realNow() + limits.COMMAND_TIMEOUT_MS,
-    );
+    const monotonicAfter = (elapsedMs: number) => {
+      let calls = 0;
+      const base = realNow();
+      return () => (calls++ === 0 ? base : base + elapsedMs);
+    };
+    let backward = 1_000_000_000_000;
+    spyOn(Date, "now").mockImplementation(() => {
+      backward -= 3_600_000;
+      return backward;
+    });
+    const firstRead = Date.now();
+    expect(Date.now()).toBeLessThan(firstRead);
+    const perfNow = spyOn(performance, "now");
+    perfNow.mockImplementation(monotonicAfter(limits.COMMAND_TIMEOUT_MS));
     expect(errorOf(await runBuildEdition(rejectingExec(killed).exec))).toBe(
       "timeout after 600s (600000ms, SIGTERM): stopping",
     );
+    perfNow.mockImplementation(monotonicAfter(limits.SITE_BUILD_TIMEOUT_MS));
+    expect(errorOf(await runBuildStatic(built, rejectingExec(killed).exec))).toBe(
+      "timeout after 1800s (1800000ms, SIGTERM): stderr:\nstopping",
+    );
+  });
+});
+
+describe("wiki edition build redaction, blind review round 1", () => {
+  const { redactFull } = __wikiEditionBuildTestUtils;
+  const MARK_OPEN = String.fromCharCode(0xe002);
+  const MARK_CLOSE = String.fromCharCode(0xe003);
+
+  test("a kept basename has its email address, token and IP redacted", () => {
+    const stderr = [
+      `open failed: /home/alice/secret/joel@example.com-${FAKE_GITHUB_TOKEN}.log`,
+      "rotate failed: /var/log/hosts/10.0.0.7.log",
+    ].join("\n");
+    for (const text of [
+      errorOf(buildEditionFailure(execRejection({ code: 1, stderr }))),
+      errorOf(buildStaticFailure(execRejection({ code: 1, stderr }))),
+    ]) {
+      for (const leak of ["joel@", "example.com", FAKE_GITHUB_TOKEN, "/Users", "10.0.0.7"])
+        expect(text).not.toContain(leak);
+      expect(text).toContain("open failed: [email]-[REDACTED].log");
+      expect(text).toEndWith("rotate failed: [address].log");
+    }
+  });
+
+  test("an address straddling the old 1,400-character cut is redacted whole", () => {
+    const pad = (n: number) => "w".repeat(n);
+    const cases = [
+      // "exampl|e.com": the old hard cut fell inside the domain.
+      {
+        line: `${pad(1_388)}=joel@example.com;end`,
+        leaks: ["joel", "exampl"],
+        kept: "[email];end",
+      },
+      // "10.20|.30.40": neither half looked like an IPv4 address.
+      { line: `${pad(1_394)}=10.20.30.40;end`, leaks: ["10.20", "30.40"], kept: "=[address];end" },
+      // "ssh |host-a": the old whitespace cut separated ssh from its host.
+      { line: `${pad(1_395)} ssh host-a end`, leaks: ["host-a"], kept: " ssh [host] end" },
+    ];
+    for (const { line, leaks, kept } of cases) {
+      expect(line.length).toBeGreaterThan(1_400);
+      for (const text of [
+        errorOf(buildEditionFailure(execRejection({ code: 1, stderr: line }))),
+        errorOf(buildStaticFailure(execRejection({ code: 1, stderr: line }))),
+      ]) {
+        for (const leak of leaks) expect(text).not.toContain(leak);
+        expect(text).toEndWith(kept);
+      }
+    }
+  });
+
+  test("a line far past the cut keeps every basename and no marker", () => {
+    // 400 paths: well over 1,400 characters even after masking, with markers
+    // on both sides of the old cut. A marker-shaped sequence in the input is
+    // stripped, never resolved to a basename.
+    const paths = Array.from({ length: 400 }, (_, i) => `/home/alice/p${i}/f${i}.ts`);
+    const line = `${MARK_OPEN}3${MARK_CLOSE} ${paths.join(" ")}`;
+    const redacted = redactFull(line);
+    expect(redacted).toBe(`3 ${paths.map((_, i) => `f${i}.ts`).join(" ")}`);
+    expect(redacted.length).toBeGreaterThan(1_400);
+    for (const marker of [MARK_OPEN, MARK_CLOSE]) expect(redacted).not.toContain(marker);
+    const tail = errorOf(buildEditionFailure(execRejection({ code: 1, stderr: line })));
+    expect(tail).toEndWith("f398.ts f399.ts");
+    expect(tail).not.toContain("/home");
+  });
+
+  test("the one-pass redactor matches redactJoelMessage on short lines", () => {
+    // Guards drift: these patterns are copied from lib/notify-joel.ts.
+    const fixtures = [
+      "at /home/alice/Code/joelclaw-wiki/src/cli/wiki.ts:42",
+      "open 'C:\\Users\\joel\\x.txt' failed",
+      "see ~/Code/x/y.md, then ./a/b.ts and ../c/d.ts.",
+      '"/srv/with space/file.txt" missing',
+      "fetch https://example.com/a?b=c failed",
+      "connect 10.0.0.12:5432 refused",
+      "listen [fe80::1%eth0]:80 and ::1 and 2001:db8::7",
+      "time 12:30:45 abc:def deadbeef",
+      "host=host-a hostname: host-b ssh alice@host-c",
+      "on host-d failed; on host-e unreachable",
+      "host-a.example.net:/srv/x and 10.0.0.1:/var/y",
+      "`code` with\u0007bell\u007fdel\ttab",
+      "brain/projects/foo.svx (from wiki.ts) vite built in 41s",
+    ];
+    for (const line of fixtures)
+      expect({ line, out: redactFull(line) }).toEqual({
+        line,
+        out: joel.redactJoelMessage(redactSecrets(line)),
+      });
+  });
+
+  test("a 1 MB line redacts in linear time", () => {
+    // Shapes that made the unanchored IPv6, email and host-before-path rules
+    // quadratic (minutes per MB). Long runs of dots or dashes are left out:
+    // redactSecrets' scheme://user:pass@ pattern is quadratic on them, a
+    // separate issue outside this file.
+    for (const blob of [
+      "a1".repeat(500_000),
+      "q".repeat(1_000_000),
+      "x@".repeat(500_000),
+      "a:".repeat(500_000),
+      "x=1;".repeat(250_000),
+    ]) {
+      const started = performance.now();
+      redactFull(blob);
+      expect(performance.now() - started).toBeLessThan(3_000);
+    }
   });
 });
 
