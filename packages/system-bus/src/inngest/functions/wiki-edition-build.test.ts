@@ -475,6 +475,103 @@ describe("wiki edition build keeps the real error from a rejected execFile", () 
   });
 });
 
+describe("wiki edition build follow-ups to the error review", () => {
+  test("build-edition: exit 0 with stdout that is not one JSON object fails with the stderr tail", async () => {
+    const json = JSON.stringify({ state: "built", editionId: "private-edition-id" });
+    const stdouts = {
+      empty: "",
+      plainLog: "[graph] linking private-plain-log\n",
+      preamble: `[wiki] loading private-preamble\n${json}`,
+      array: `[${json}]`,
+      truncated: json.slice(0, -5),
+      laterProgressObject: `${json}\n{"progress":1}`,
+    };
+    for (const [name, stdout] of Object.entries(stdouts)) {
+      const withStderr = errorOf(
+        await runBuildEdition(async () => ({
+          stdout,
+          stderr: `auth failed: GITHUB_TOKEN=${FAKE_GITHUB_TOKEN}`,
+        })),
+      );
+      const withoutStderr = errorOf(await runBuildEdition(async () => ({ stdout, stderr: "" })));
+      expect({ name, text: withStderr }).toEqual({
+        name,
+        text: "stdout was not one JSON object: auth failed: GITHUB_TOKEN=[REDACTED]",
+      });
+      expect({ name, text: withoutStderr }).toEqual({
+        name,
+        text: "stdout was not one JSON object: no error text",
+      });
+      for (const text of [withStderr, withoutStderr]) expect(text).not.toContain("private");
+    }
+  });
+
+  test("build-edition: failure paths read only state, error, editionId and phase from the JSON", async () => {
+    const allowed = ["state", "error", "editionId", "phase"];
+    const cases = [
+      { state: "failed", exitCode: 0 },
+      { state: "cancelled", exitCode: 0 },
+      { state: "failed", exitCode: 1 },
+      { state: "cancelled", exitCode: 1 },
+    ];
+    for (const { state, exitCode } of cases) {
+      const reads = new Set<string>();
+      const raw = {
+        state,
+        error: "fixture error",
+        sourceRuns: [{ kind: "mail", status: "failed" }],
+        written: 3,
+      };
+      const recorded = new Proxy(raw, {
+        get(target, key, receiver) {
+          if (typeof key === "string") reads.add(key);
+          return Reflect.get(target, key, receiver);
+        },
+      });
+      spyOn(JSON, "parse").mockReturnValueOnce(recorded);
+      const stdout = JSON.stringify(raw);
+      const exec =
+        exitCode === 0
+          ? async () => ({ stdout, stderr: "" })
+          : rejectingExec(execRejection({ code: exitCode, stdout })).exec;
+      const result = await runBuildEdition(exec);
+      mock.restore();
+      expect(result).toEqual({
+        ok: false,
+        phase: "build-edition",
+        state,
+        error: `${exitCode === 0 ? "" : `exit ${exitCode}: `}${state}: fixture error`,
+      });
+      const unexpected = [...reads].filter((key) => !allowed.includes(key));
+      expect({ state, exitCode, unexpected }).toEqual({ state, exitCode, unexpected: [] });
+    }
+  });
+
+  test("timeout versus signal uses the monotonic clock, not the wall clock", async () => {
+    const killed = execRejection({ killed: true, signal: "SIGTERM", stderr: "stopping" });
+    const built = parseEditionBuild(JSON.stringify({ state: "built", editionId: "e" }));
+    // A wall-clock jump past both limits must not turn a quick signal kill into a timeout.
+    let wall = 0;
+    spyOn(Date, "now").mockImplementation(() => (wall += limits.SITE_BUILD_TIMEOUT_MS + 1));
+    expect(errorOf(await runBuildEdition(rejectingExec(killed).exec))).toBe(
+      "signal SIGTERM: stopping",
+    );
+    expect(errorOf(await runBuildStatic(built, rejectingExec(killed).exec))).toBe(
+      "signal SIGTERM: stderr:\nstopping",
+    );
+    mock.restore();
+    // The monotonic clock is the one consulted: past the limit, it is a timeout.
+    let monotonic = 0;
+    spyOn(performance, "now").mockImplementation(() => (monotonic += limits.SITE_BUILD_TIMEOUT_MS));
+    expect(errorOf(await runBuildEdition(rejectingExec(killed).exec))).toBe(
+      "timeout after 600s (600000ms, SIGTERM): stopping",
+    );
+    expect(errorOf(await runBuildStatic(built, rejectingExec(killed).exec))).toBe(
+      "timeout after 1800s (1800000ms, SIGTERM): stderr:\nstopping",
+    );
+  });
+});
+
 describe("wiki edition build wiring through the handler", () => {
   const handler = (wikiEditionBuild as unknown as { fn: (ctx: unknown) => Promise<unknown> }).fn;
   const EDITION_ARGS = ["run", "src/cli/wiki.ts", "edition", "build", "--gmail", "--json"];
@@ -490,7 +587,7 @@ describe("wiki edition build wiring through the handler", () => {
       if (answer instanceof Error) throw answer;
       return answer as { stdout: string; stderr: string };
     });
-    spyOn(telemetry, "emitOtelEvent").mockResolvedValue({} as never);
+    const emit = spyOn(telemetry, "emitOtelEvent").mockResolvedValue({} as never);
     spyOn(notification, "notifyAgent").mockResolvedValue(undefined);
     const notifyJoel = spyOn(joel, "notifyJoel").mockResolvedValue(undefined);
     const steps: string[] = [];
@@ -507,8 +604,35 @@ describe("wiki edition build wiring through the handler", () => {
       (value) => ({ ok: true as const, value }),
       (error: unknown) => ({ ok: false as const, error }),
     );
-    return { commands, steps, notifyJoel, outcome };
+    return { commands, steps, notifyJoel, emit, outcome };
   }
+
+  test("exit 0 without one JSON object reaches Joel's receipt and OTEL with redacted stderr", async () => {
+    const run = await runHandler({
+      edition: () => ({
+        stdout: "[wiki] loading private-stdout-content\n",
+        stderr: `auth failed: GITHUB_TOKEN=${FAKE_GITHUB_TOKEN}`,
+      }),
+      static: () => {
+        throw new Error("static build must not run");
+      },
+    });
+    const expected =
+      "build-edition: stdout was not one JSON object: auth failed: GITHUB_TOKEN=[REDACTED]";
+    expect(run.commands).toEqual([EDITION_ARGS]);
+    expect(run.steps).not.toContain("build-static");
+    expect(run.outcome.ok).toBe(false);
+    const message = run.notifyJoel.mock.calls[0]?.[0].message ?? "";
+    expect(message).toContain(`failed: ${expected}`);
+    expect(run.emit).toHaveBeenLastCalledWith(
+      expect.objectContaining({ success: false, error: expected }),
+    );
+    const otelError = String(run.emit.mock.calls.at(-1)?.[0].error);
+    for (const text of [message, otelError]) {
+      expect(text).not.toContain(FAKE_GITHUB_TOKEN);
+      expect(text).not.toContain("private");
+    }
+  });
 
   test("an edition failure skips the static build and its composed error reaches Joel's receipt", async () => {
     const run = await runHandler({
