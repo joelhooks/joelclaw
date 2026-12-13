@@ -195,9 +195,8 @@ describe("wiki edition build keeps the real error from a rejected execFile", () 
       }),
     );
     if (words.ok) throw new Error("expected failure");
-    expect(words.state).toHaveLength(limits.FIELD_MAX_CHARS);
-    expect(words.error).toStartWith("exit 1: s s s");
-    expect(words.error).toEndWith(": x");
+    expect(words.state).toBe(tooLong);
+    expect(words.error).toBe(`exit 1: ${tooLong}: x`);
   });
 
   test("build-edition: JSON without a state, or JSON-looking stdout, never falls back to its raw tail", () => {
@@ -410,20 +409,26 @@ describe("wiki edition build keeps the real error from a rejected execFile", () 
 
   test("a home path sitting right at the tail cut is never shown in part", () => {
     const path = "/home/joel/Code/client-project/src/file.ts";
-    // A raw last-1,400 cut would land inside the path, leaving "ient-project/src/file.ts".
-    const stderr = `${path} ${"yyy ".repeat(333)}${"y".repeat(43)}`;
-    expect(stderr.slice(-limits.REDACT_WINDOW)).toStartWith("ient-project/src/file.ts ");
+    // A raw last-1,400 cut would land inside the path's line, leaving
+    // "ient-project/src/file.ts"; that partial line is dropped.
+    const stderr = `${path}\n${Array.from({ length: 344 }, () => "yyy").join("\n")}`;
+    expect(stderr.slice(-limits.REDACT_WINDOW)).toStartWith("ient-project/src/file.ts\n");
     for (const text of [
       errorOf(buildEditionFailure(execRejection({ code: 1, stderr }))),
       errorOf(buildStaticFailure(execRejection({ code: 1, stderr }))),
     ]) {
       expect(text).not.toContain("project");
       expect(text).not.toContain("/home");
-      expect(text).toEndWith("y".repeat(40));
+      expect(text).toEndWith("yyy\nyyy");
     }
+    // The same path in one line longer than the window: the marker.
+    const oneLine = `${path} ${"yyy ".repeat(333)}${"y".repeat(43)}`;
+    expect(errorOf(buildEditionFailure(execRejection({ code: 1, stderr: oneLine })))).toBe(
+      "exit 1: [last line too long to show]",
+    );
   });
 
-  test("a single stderr line that fits the window is kept whole; one longer is cut at a token", () => {
+  test("a single stderr line that fits the window is kept whole; one longer is too long to show", () => {
     const fits = `${"q".repeat(limits.REDACT_WINDOW - "FAILED-AT-THE-END".length)}FAILED-AT-THE-END`;
     expect(fits).toHaveLength(limits.REDACT_WINDOW);
     expect(errorOf(buildEditionFailure(execRejection({ code: 1, stderr: fits })))).toBe(
@@ -435,11 +440,16 @@ describe("wiki edition build keeps the real error from a rejected execFile", () 
     expect(errorOf(buildEditionFailure(execRejection({ code: 1, stderr: over })))).toBe(
       `exit 1: [last line too long to show]`,
     );
-    // A 3,000-character line with a path past the window: redacted, end kept.
+    // A 3,000-character line, even with spaces, is not shown in part; the
+    // complete lines before it still are.
     const long = `${"w ".repeat(1_000)}at /home/joel/private/x.ts ${"v".repeat(900)}END`;
-    const longError = errorOf(buildEditionFailure(execRejection({ code: 1, stderr: long })));
-    expect(longError).toEndWith("END");
-    expect(longError).not.toContain("/home");
+    expect(errorOf(buildEditionFailure(execRejection({ code: 1, stderr: long })))).toBe(
+      "exit 1: [last line too long to show]",
+    );
+    const after = errorOf(
+      buildEditionFailure(execRejection({ code: 1, stderr: `error: at /home/alice/a.ts\n${long}` })),
+    );
+    expect(after).toBe("exit 1: error: at a.ts\n[last line too long to show]");
   });
 
   test("a secret cut by the tail boundary is still redacted", () => {
@@ -473,13 +483,13 @@ describe("wiki edition build keeps the real error from a rejected execFile", () 
       buildEditionFailure(
         execRejection({
           code: 1,
-          stdout: JSON.stringify({ state: "failed", error: "zz ".repeat(1_700) }),
+          stdout: JSON.stringify({ state: "failed", error: "zz\n".repeat(1_700) }),
         }),
       ),
     );
     expect(jsonError.length).toBeLessThanOrEqual(limits.PHASE_ERROR_MAX_CHARS);
     // The detail leads, so the cap can never cut it.
-    expect(jsonError).toStartWith("exit 1: failed: zz zz");
+    expect(jsonError).toStartWith("exit 1: failed: zz\nzz");
 
     const timedOutJson = errorOf(
       await runBuildEdition(
@@ -487,14 +497,14 @@ describe("wiki edition build keeps the real error from a rejected execFile", () 
           execRejection({
             killed: true,
             signal: "SIGTERM",
-            stdout: JSON.stringify({ state: "failed", error: "zz ".repeat(1_700) }),
+            stdout: JSON.stringify({ state: "failed", error: "zz\n".repeat(1_700) }),
           }),
         ).exec,
         clockAfter(limits.COMMAND_TIMEOUT_MS),
       ),
     );
     expect(timedOutJson.length).toBeLessThanOrEqual(limits.PHASE_ERROR_MAX_CHARS);
-    expect(timedOutJson).toStartWith("timeout after 600s (600000ms, SIGTERM): failed: zz zz");
+    expect(timedOutJson).toStartWith("timeout after 600s (600000ms, SIGTERM): failed: zz\nzz");
   });
 });
 
@@ -567,23 +577,20 @@ describe("wiki edition build follow-ups after the sixth review", () => {
   });
 
   test("a long path across the window start never leaves a private directory showing", () => {
-    // The window starts inside the path, so the path is dropped up to the
-    // first whitespace instead of being shown from the middle.
+    // One line longer than the window is never shown in part.
     const stderr = `at=/home/alice/Code/client-secret-dir/${"a".repeat(1_400)}/file.ts:7 failed`;
-    for (const text of [
-      errorOf(buildEditionFailure(execRejection({ code: 1, stderr }))),
-      errorOf(buildStaticFailure(execRejection({ code: 1, stderr }))),
-    ]) {
-      expect(text).not.toContain("client-secret-dir");
-      expect(text).not.toContain("/home");
-      expect(text).toEndWith("failed");
-    }
-    // Many paths in one long line: each shown path keeps only its basename.
-    const many = Array.from({ length: 80 }, (_, i) => `/srv/private-${i}/page-${i}.svx`).join(" ");
+    expect(errorOf(buildEditionFailure(execRejection({ code: 1, stderr })))).toBe(
+      "exit 1: [last line too long to show]",
+    );
+    expect(errorOf(buildStaticFailure(execRejection({ code: 1, stderr })))).toBe(
+      "exit 1: stderr:\n[last line too long to show]",
+    );
+    // Many paths, one per line: each shown path keeps only its basename.
+    const many = Array.from({ length: 80 }, (_, i) => `/srv/private-${i}/page-${i}.svx`).join("\n");
     const manyError = errorOf(buildEditionFailure(execRejection({ code: 1, stderr: many })));
     expect(manyError).not.toContain("private-");
     expect(manyError).not.toContain("/srv");
-    expect(manyError).toEndWith("page-78.svx page-79.svx");
+    expect(manyError).toEndWith("page-78.svx\npage-79.svx");
     // Project-relative paths stay: they name the failing wiki page, not the machine.
     const relative = errorOf(
       buildStaticFailure(
@@ -663,12 +670,16 @@ describe("wiki edition build receipt window", () => {
     expect(tailForReceipt(whole)).toBe("k".repeat(limits.REDACT_WINDOW));
   });
 
-  test("inside one long line the window starts after the first whitespace", () => {
-    const stderr = `${"a".repeat(100)} ${"midtoken".repeat(200)} tail words END`;
-    expect(tailForReceipt(stderr)).toBe("tail words END");
+  test("a last line longer than the window is the marker, after the lines before it", () => {
+    // Never a whitespace cut inside one line: the line's context (a quote
+    // opened earlier, `host <value>`) would be gone.
+    const longLine = `${"a".repeat(100)} '/home/alice/Private ${"midtoken".repeat(200)} Client/x.ts' END`;
+    expect(tailForReceipt(longLine)).toBe(TOO_LONG);
+    const stderr = `first error\nsecond line\n${longLine}`;
+    expect(tailForReceipt(stderr)).toBe(`first error\nsecond line\n${TOO_LONG}`);
     for (const text of both(stderr)) {
-      expect(text).toMatch(/(?:: |\n)tail words END$/u);
-      expect(text).not.toContain("midtoken");
+      expect(text).toEndWith(`first error\nsecond line\n${TOO_LONG}`);
+      for (const leak of ["midtoken", "Client", "END"]) expect(text).not.toContain(leak);
     }
   });
 
@@ -747,7 +758,7 @@ describe("wiki edition build receipt window", () => {
           code: 1,
           stdout: JSON.stringify({
             state: "failed",
-            error: `${"noise ".repeat(900)}at /home/alice/x.ts END`,
+            error: `${"noise\n".repeat(900)}at /home/alice/x.ts END`,
           }),
         }),
       ),
@@ -1053,15 +1064,22 @@ describe("wiki edition build", () => {
     ).toMatchObject({ ok: true, state: "exists", editionId: "fixture-edition" });
   });
 
-  test("static failure shows only the end of stderr, from a token start", () => {
+  test("static failure shows only the end of stderr, from a line start", () => {
     const result = buildStaticFailure(
       Object.assign(new Error("Command failed"), {
-        stderr: `${"x".repeat(1_700)}vite adapter failed`,
+        stderr: `${"x ".repeat(850)}\nvite adapter failed`,
       }),
     );
     expect(result).toMatchObject({ ok: false, phase: "build-static" });
     if (result.ok) throw new Error("expected failure");
-    expect(result.error).toBe("stderr:\nadapter failed");
+    expect(result.error).toBe("stderr:\nvite adapter failed");
+    const oneLine = buildStaticFailure(
+      Object.assign(new Error("Command failed"), {
+        stderr: `${"x".repeat(1_700)}vite adapter failed`,
+      }),
+    );
+    if (oneLine.ok) throw new Error("expected failure");
+    expect(oneLine.error).toBe("stderr:\n[last line too long to show]");
   });
 
   test("failures go to Joel and the morning receipt goes to Rat King", async () => {

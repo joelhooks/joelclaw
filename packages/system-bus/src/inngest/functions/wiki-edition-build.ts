@@ -152,9 +152,9 @@ function insideKey(before: string): boolean {
 
 /**
  * The end of a text, at most `maxChars` characters, never starting mid-token.
- * A window that starts mid-line drops that partial line; inside one long
- * line it drops up to the first whitespace; with neither, the line is too
- * long to show. It never starts inside a private key: it skips to after the
+ * A window that starts mid-line drops that partial line. A last line longer
+ * than the window is too long to show: it becomes a marker after the lines
+ * before it. It never starts inside a private key: it skips to after the
  * key's END line, or shows nothing when the key has none (main's key rule
  * then hides everything to the end).
  */
@@ -166,8 +166,17 @@ function tailForReceipt(raw: string, maxChars: number = REDACT_WINDOW): string {
   let tail = text.slice(start);
   if (text[start - 1] !== "\n") {
     const newline = tail.indexOf("\n");
-    const cut = newline >= 0 ? newline : tail.search(/\s/u);
-    tail = cut >= 0 ? tail.slice(cut + 1) : "";
+    if (newline < 0) {
+      // The last line alone is longer than the window: never shown in part.
+      // The complete lines before it still are.
+      const lastBreak = text.lastIndexOf("\n");
+      const earlier =
+        lastBreak < 0
+          ? ""
+          : tailForReceipt(text.slice(0, lastBreak), maxChars - LINE_TOO_LONG.length - 1);
+      return earlier ? `${earlier}\n${LINE_TOO_LONG}` : LINE_TOO_LONG;
+    }
+    tail = tail.slice(newline + 1);
   }
   if (insideKey(text.slice(0, text.length - tail.length))) {
     const lines = tail.split("\n");
