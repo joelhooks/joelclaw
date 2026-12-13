@@ -1,5 +1,4 @@
 import { execSync } from "node:child_process";
-import { once } from "node:events";
 import { createWriteStream } from "node:fs";
 import { readdir, rm } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -1524,9 +1523,20 @@ export async function exportOtelEvents(
   }
 
   const writer = createWriteStream(outputPath, { flags: "w" });
-  let failed = false;
+  // Listen for a writer error from the start, so one raised while a page is
+  // being fetched is caught instead of crashing the worker.
+  let writeError: unknown;
+  const flushed = new Promise<void>((resolve, reject) => {
+    writer.once("finish", resolve);
+    writer.once("error", reject);
+  });
+  flushed.catch((error: unknown) => {
+    writeError = error;
+  });
+  let completed = false;
   try {
     while (documents.length > 0) {
+      if (writeError) throw writeError;
       for (const document of documents) {
         writer.write(`${JSON.stringify(document)}\n`);
         count += 1;
@@ -1536,13 +1546,15 @@ export async function exportOtelEvents(
       page += 1;
       documents = await fetchOtelPage(cutoffTimestamp, page, perPage);
     }
-  } catch (error) {
-    failed = true;
-    throw error;
-  } finally {
     writer.end();
-    await once(writer, "finish");
-    if (failed) await rm(outputPath, { force: true });
+    await flushed;
+    completed = true;
+  } finally {
+    // Any path that did not flush the whole export removes the partial archive.
+    if (!completed) {
+      writer.destroy();
+      await rm(outputPath, { force: true });
+    }
   }
 
   return count;

@@ -1,6 +1,7 @@
 import { describe, expect, mock, spyOn, test } from "bun:test";
 import * as telemetry from "../../observability/emit";
 import { mkdir, rm } from "node:fs/promises";
+import * as fs from "node:fs";
 import { existsSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -200,6 +201,39 @@ describe("OTEL rotation", () => {
       mock.restore();
     }
   });
+
+  test("replays an old memoized numeric export count", async () => {
+    const previousKey = process.env.TYPESENSE_API_KEY;
+    const previousFetch = globalThis.fetch;
+    spyOn(telemetry, "emitOtelEvent").mockResolvedValue({} as never);
+    spyOn(telemetry, "emitMeasuredOtelEvent").mockImplementation((async (
+      _input: unknown,
+      run: () => Promise<unknown>,
+    ) => run()) as never);
+    const step = {
+      run: async (id: string, fn: () => Promise<unknown>) => {
+        if (id === "check-nas-mount" || id === "prepare-otel-dir") return undefined;
+        // A run in flight across the deploy memoized the old shape: a bare number.
+        if (id === "export-otel-events") return 42;
+        return fn();
+      },
+    };
+    const handler = (rotateOtel as unknown as { fn: (context: unknown) => Promise<unknown> }).fn;
+    try {
+      process.env.TYPESENSE_API_KEY = "test-key";
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify({ num_deleted: 42 }), {
+          status: 200,
+        })) as unknown as typeof fetch;
+      const value = await handler({ step });
+      expect(value).toMatchObject({ exportedCount: 42, deletedCount: 42 });
+    } finally {
+      globalThis.fetch = previousFetch;
+      if (previousKey === undefined) delete process.env.TYPESENSE_API_KEY;
+      else process.env.TYPESENSE_API_KEY = previousKey;
+      mock.restore();
+    }
+  });
 });
 
 describe("OTEL export", () => {
@@ -268,5 +302,40 @@ describe("OTEL export", () => {
         ),
       ),
     ).toBe(false);
+  });
+
+  test("a writer error after data was written removes the partial archive", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "otel-export-"));
+    const outputPath = join(dir, "otel.jsonl");
+    const realCreate = fs.createWriteStream;
+    let written = 0;
+    spyOn(fs, "createWriteStream").mockImplementation(((path: string, options: unknown) => {
+      const stream = realCreate(path, options as never);
+      const realWrite = stream.write.bind(stream);
+      stream.write = ((chunk: unknown, ...rest: unknown[]) => {
+        written += 1;
+        const accepted = (realWrite as (...args: unknown[]) => boolean)(chunk, ...rest);
+        // Fail the disk once data is on its way, while the next page is being fetched.
+        if (written === 10) process.nextTick(() => stream.destroy(new Error("ENOSPC: simulated")));
+        return accepted;
+      }) as typeof stream.write;
+      return stream;
+    }) as never);
+    try {
+      const outcome = await withFetch(
+        [fullPage(), new Response(JSON.stringify({ hits: [] }), { status: 200 })],
+        () =>
+          exportOtelEvents(0, outputPath).then(
+            () => undefined,
+            (error: unknown) => error,
+          ),
+      );
+      expect(written).toBeGreaterThan(10);
+      expect(String((outcome as Error).message)).toContain("ENOSPC");
+      expect(existsSync(outputPath)).toBe(false);
+    } finally {
+      mock.restore();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

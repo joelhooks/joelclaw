@@ -9,23 +9,28 @@ import { inngest } from "../client";
 
 const MESSAGE_EVENT_LOG_LATCH_MS = 5 * 60_000;
 const MESSAGE_EVENT_LOG_SKIPPED = "message-event-log unavailable";
-// Connection-class evidence only. A bare HTTP status is not enough: a 5xx from a
-// log that answered is a real failure and must throw.
+// Connection-class evidence only. A bare HTTP status or a server message is not
+// enough: a log that answered and failed must throw.
 const UNAVAILABLE_CODES = new Set([
   "ECONNREFUSED",
+  "ECONNRESET",
   "EHOSTUNREACH",
-  "ENETUNREACH",
   "ENOTFOUND",
   "ETIMEDOUT",
   "UND_ERR_CONNECT_TIMEOUT",
 ]);
-const UNAVAILABLE_MESSAGE =
-  /(?:unable to connect|connection refused|connect timeout|deployment address)/iu;
+// Exact client-side shapes: Bun's fetch connect failure, and the Convex client's
+// own constructor errors when no usable URL is configured.
+const UNAVAILABLE_MESSAGES = [
+  /^(?:[A-Z]+: )?Unable to connect\. Is the computer able to access the url\?$/u,
+  /^Client created with undefined deployment address\./u,
+  /^Invalid deployment address: /u,
+];
 
 /**
  * True when the error chain shows the message-event log can't be reached at
- * all: refused, unresolvable or unreachable host, a connect timeout, or no
- * usable deployment address (unconfigured). A retired deployment falls back to
+ * all: a refused, reset, unresolvable or unreachable connection, a connect
+ * timeout, or no usable URL configured. A retired deployment falls back to
  * a local URL nothing listens on, so it lands here as a refused connection.
  */
 export function messageEventLogUnavailable(error: unknown): boolean {
@@ -34,7 +39,12 @@ export function messageEventLogUnavailable(error: unknown): boolean {
     if (typeof current !== "object") return false;
     const value = current as { cause?: unknown; code?: unknown; message?: unknown };
     if (typeof value.code === "string" && UNAVAILABLE_CODES.has(value.code)) return true;
-    if (typeof value.message === "string" && UNAVAILABLE_MESSAGE.test(value.message)) return true;
+    if (
+      typeof value.message === "string" &&
+      UNAVAILABLE_MESSAGES.some((pattern) => pattern.test(value.message as string))
+    ) {
+      return true;
+    }
     current = value.cause;
   }
   return false;

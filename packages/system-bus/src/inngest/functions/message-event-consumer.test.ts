@@ -294,4 +294,48 @@ describe("message event consumer", () => {
     expect(execution.result).toBeUndefined();
     expect(String((execution.error as Error | undefined)?.message)).toContain("pending failed");
   });
+
+  test("still fails on a server error that names the deployment address", async () => {
+    const fn = createMessageEventConsumerFunction({
+      pending: async () => {
+        throw Object.assign(new Error("Message event log pending failed"), {
+          cause: new Error("Server error: deployment address already registered"),
+        });
+      },
+      materialize: async () => {
+        throw new Error("must not run");
+      },
+      emit: async () => ({ stored: true }),
+    });
+
+    const execution = await new InngestTestEngine({
+      function: fn as any,
+      events: [event],
+    }).execute();
+
+    expect(execution.result).toBeUndefined();
+    expect(String((execution.error as Error | undefined)?.message)).toContain("pending failed");
+  });
+
+  test("a rejected warning does not fail the skip", async () => {
+    const fn = createMessageEventConsumerFunction({
+      pending: async () => {
+        throw Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" });
+      },
+      materialize: async () => {
+        throw new Error("must not run");
+      },
+      emit: async () => {
+        throw new Error("telemetry down");
+      },
+    });
+
+    const execution = await new InngestTestEngine({
+      function: fn as any,
+      events: [event],
+    }).execute();
+
+    expect(execution.error).toBeUndefined();
+    expect(execution.result).toMatchObject({ skipped: "message-event-log unavailable" });
+  });
 });

@@ -238,4 +238,18 @@ describe("o11y triage runbook metadata", () => {
       emitRejects = false;
     }
   });
+
+  test("replays an old memoized scan array as events", async () => {
+    mockScanError = new Error("scan must not run on replay");
+    const { o11yTriage } = await import("./o11y-triage");
+
+    const execution = await new InngestTestEngine({
+      function: o11yTriage as any,
+      events: [{ name: "check/o11y-triage.requested", data: {} } as any],
+      steps: [{ id: "scan", handler: () => [tier1Event] }],
+    }).execute();
+
+    expect(execution.error).toBeUndefined();
+    expect(execution.result).toMatchObject({ scanned: 1, tier1: 1 });
+  });
 });
