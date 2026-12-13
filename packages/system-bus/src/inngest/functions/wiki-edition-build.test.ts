@@ -46,6 +46,12 @@ function rejectingExec(error: Error) {
   return { exec, calls };
 }
 
+/** A clock that reads 0 at the start and `elapsedMs` when the rejection lands. */
+function clockAfter(elapsedMs: number) {
+  let calls = 0;
+  return () => (calls++ === 0 ? 0 : elapsedMs);
+}
+
 function errorOf(result: Awaited<ReturnType<typeof runBuildEdition>>): string {
   if (result.ok) throw new Error("expected failure");
   return result.error;
@@ -126,6 +132,69 @@ describe("wiki edition build keeps the real error from a rejected execFile", () 
       expect(error).not.toContain(secret);
   });
 
+  test("build-edition: CLI JSON after a log preamble is found; only allowlisted fields are read", () => {
+    const json = JSON.stringify({
+      state: "failed",
+      error: "gmail quota exceeded",
+      phase: "gmail-fetch",
+      message: "private-top-level-string",
+      sourceRuns: [{ kind: "gmail", status: "failed", observations: "private-run-content" }],
+    });
+    const preamble = "$ bun run src/cli/wiki.ts\n[wiki] loading sources\n[graph] linking\n";
+    const result = buildEditionFailure(execRejection({ code: 1, stdout: `${preamble}${json}\n` }));
+    expect(result).toMatchObject({
+      ok: false,
+      state: "failed",
+      error: "exit 1: failed (phase gmail-fetch): gmail quota exceeded",
+      sourceRuns: [{ kind: "gmail", status: "failed" }],
+    });
+    // Pretty-printed JSON after a preamble, and the last object line when there
+    // are several, are found the same way.
+    const pretty = JSON.stringify(JSON.parse(json), null, 2);
+    const fromPretty = errorOf(
+      buildEditionFailure(execRejection({ code: 1, stdout: `${preamble}${pretty}` })),
+    );
+    expect(fromPretty).toBe("exit 1: failed (phase gmail-fetch): gmail quota exceeded");
+    const twoObjects = `${preamble}{"progress":1}\n${json}\ntrailing log line`;
+    const fromLast = errorOf(buildEditionFailure(execRejection({ code: 1, stdout: twoObjects })));
+    expect(fromLast).toBe("exit 1: failed (phase gmail-fetch): gmail quota exceeded");
+    // Found JSON without a state: stderr or nothing, never the raw stdout.
+    const noState = `${preamble}{"message":"private-top-level-string"}`;
+    const fromNoState = errorOf(buildEditionFailure(execRejection({ code: 1, stdout: noState })));
+    expect(fromNoState).toBe("exit 1: no error text");
+    for (const text of [result.ok ? "" : result.error, fromPretty, fromLast, fromNoState]) {
+      expect(text).not.toContain("private-top-level-string");
+      expect(text).not.toContain("private-run-content");
+      expect(text).not.toContain("loading sources");
+    }
+  });
+
+  test("build-edition: plain log stdout starting with [ comes back as the tail", () => {
+    expect(
+      errorOf(buildEditionFailure(execRejection({ code: 1, stdout: "[graph] linking\n" }))),
+    ).toBe("exit 1: [graph] linking");
+  });
+
+  test("build-edition: state, phase and editionId are capped at 80 so the error survives", () => {
+    const result = buildEditionFailure(
+      execRejection({
+        code: 1,
+        stdout: JSON.stringify({
+          state: `failed${"s".repeat(5_000)}`,
+          phase: "p".repeat(5_000),
+          editionId: "e".repeat(5_000),
+          error: "the real short error",
+        }),
+      }),
+    );
+    if (result.ok) throw new Error("expected failure");
+    const cap = limits.FIELD_MAX_CHARS;
+    expect(result.state).toHaveLength(cap);
+    expect(result.error).toBe(
+      `exit 1: failed${"s".repeat(cap - 6)} (phase ${"p".repeat(cap)}, edition ${"e".repeat(cap)}): the real short error`,
+    );
+  });
+
   test("build-edition: JSON without a state, or JSON-looking stdout, never falls back to its raw tail", () => {
     const noState = JSON.stringify({ message: "private-top-level-string", ok: false });
     expect(errorOf(buildEditionFailure(execRejection({ code: 1, stdout: noState })))).toBe(
@@ -194,12 +263,19 @@ describe("wiki edition build keeps the real error from a rejected execFile", () 
 
   test("timeouts say timeout and the limit for both phases", async () => {
     const timedOut = execRejection({ killed: true, signal: "SIGTERM", stdout: "[graph] linking" });
-    const edition = errorOf(await runBuildEdition(rejectingExec(timedOut).exec));
-    expect(edition).toContain("timeout after 600s (600000ms, SIGTERM)");
+    const edition = errorOf(
+      await runBuildEdition(rejectingExec(timedOut).exec, clockAfter(limits.COMMAND_TIMEOUT_MS)),
+    );
+    // A leading `[` is not JSON: plain log stdout comes back as the tail.
+    expect(edition).toBe("timeout after 600s (600000ms, SIGTERM): [graph] linking");
 
     const built = parseEditionBuild(JSON.stringify({ state: "built", editionId: "e" }));
     const { exec, calls } = rejectingExec(timedOut);
-    const staticResult = await runBuildStatic(built, exec);
+    const staticResult = await runBuildStatic(
+      built,
+      exec,
+      clockAfter(limits.SITE_BUILD_TIMEOUT_MS + 3),
+    );
     expect(calls).toEqual([
       {
         file: "bun",
@@ -213,10 +289,26 @@ describe("wiki edition build keeps the real error from a rejected execFile", () 
     );
   });
 
-  test("a killing signal without a timeout and a maxBuffer overflow are named", () => {
+  test("a killing signal without a timeout and a maxBuffer overflow are named", async () => {
     expect(errorOf(buildStaticFailure(execRejection({ signal: "SIGKILL", stderr: "oom" })))).toBe(
       "signal SIGKILL: stderr:\noom",
     );
+    // killed: true only means Node sent the signal; 12s into a 600s limit is not a timeout.
+    const killedEarly = execRejection({ killed: true, signal: "SIGTERM", stderr: "stopping" });
+    expect(
+      errorOf(await runBuildEdition(rejectingExec(killedEarly).exec, clockAfter(12_000))),
+    ).toBe("signal SIGTERM: stopping");
+    expect(
+      errorOf(
+        await runBuildStatic(
+          parseEditionBuild(JSON.stringify({ state: "built", editionId: "e" })),
+          rejectingExec(killedEarly).exec,
+          clockAfter(12_000),
+        ),
+      ),
+    ).toBe("signal SIGTERM: stderr:\nstopping");
+    // With no elapsed time known, killed: true is still reported as a signal kill.
+    expect(errorOf(buildEditionFailure(killedEarly))).toBe("signal SIGTERM: stopping");
     expect(
       errorOf(
         buildStaticFailure(
@@ -371,6 +463,7 @@ describe("wiki edition build keeps the real error from a rejected execFile", () 
             stdout: JSON.stringify({ state: "failed", error: "z".repeat(5_000) }),
           }),
         ).exec,
+        clockAfter(limits.COMMAND_TIMEOUT_MS),
       ),
     );
     expect(timedOutJson.length).toBeLessThanOrEqual(limits.PHASE_ERROR_MAX_CHARS);
