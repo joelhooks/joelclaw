@@ -59,6 +59,41 @@ describe("redactSecrets", () => {
     ].join("\n");
     expect(redactSecrets(prose)).toBe(prose);
   });
+
+  test("masks credentials in a URL wherever the scheme run starts", () => {
+    const password = alnum(14);
+    const login = ["admin", password].join(":");
+    const cases = [
+      [`dsn postgres://${login}@db:5432/app`, "dsn "],
+      [`--db-postgres://${login}@db`, ""],
+      [`9.postgres://${login}@db`, ""],
+      [`DB_postgres://${login}@db`, "DB_"],
+      [`url="mysql+pymysql://${login}@db"`, 'url="'],
+    ] as const;
+    for (const [input, kept] of cases) {
+      const output = redactSecrets(input);
+      expect(output).not.toContain(password);
+      expect({ input, output }).toMatchObject({
+        output: expect.stringMatching(new RegExp(`^${kept}\\[REDACTED\\]`, "u")),
+      });
+    }
+    // A URL with no password stays.
+    expect(redactSecrets("see https://example.com/a.b-c")).toBe("see https://example.com/a.b-c");
+  });
+
+  test("a 1 MB run of dots or dashes is scanned in linear time", () => {
+    for (const line of [
+      "ab.".repeat(333_333),
+      "w.".repeat(500_000),
+      "a-".repeat(500_000),
+      "x+".repeat(500_000),
+      `${"ab.".repeat(333_333)}://`,
+    ]) {
+      const started = performance.now();
+      expect(redactSecrets(line)).toBe(line);
+      expect(performance.now() - started).toBeLessThan(500);
+    }
+  });
 });
 
 describe("observer capture paths mask planted keys", () => {

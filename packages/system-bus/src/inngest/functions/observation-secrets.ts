@@ -12,7 +12,12 @@ const SHAPED_SECRET_PATTERNS: readonly RegExp[] = [
   /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/gu,
   /\bsignkey-(?:prod|test|branch)-[0-9a-f]{16,}\b/gu,
   /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/gu,
-  /\b[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s:/@]+:[^\s@/]{6,}@/gu,
+  // Credentials in a URL (scheme://user:pass@). The scheme run is matched
+  // from its first character only, so a long run of dots or dashes is
+  // scanned once, not once per position (a 1 MB `ab.ab.…` line took ~47 s).
+  // From the run start it covers every span the old `\b[A-Za-z]` start did
+  // (`--db-postgres://`, `9.postgres://`) and also `DB_postgres://`.
+  /(?<![A-Za-z0-9+.-])[A-Za-z0-9+.-]*:\/\/[^\s:/@]+:[^\s@/]{6,}@/gu,
 ];
 
 const ASSIGNED_SECRET_PATTERN = new RegExp(
