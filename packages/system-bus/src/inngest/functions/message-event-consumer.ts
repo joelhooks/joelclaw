@@ -9,36 +9,32 @@ import { inngest } from "../client";
 
 const MESSAGE_EVENT_LOG_LATCH_MS = 5 * 60_000;
 const MESSAGE_EVENT_LOG_SKIPPED = "message-event-log unavailable";
+// Connection-class evidence only. A bare HTTP status is not enough: a 5xx from a
+// log that answered is a real failure and must throw.
 const UNAVAILABLE_CODES = new Set([
   "ECONNREFUSED",
-  "ECONNRESET",
   "EHOSTUNREACH",
   "ENETUNREACH",
   "ENOTFOUND",
   "ETIMEDOUT",
   "UND_ERR_CONNECT_TIMEOUT",
 ]);
+const UNAVAILABLE_MESSAGE =
+  /(?:unable to connect|connection refused|connect timeout|deployment address)/iu;
 
 /**
- * True when the error chain says the message-event log can't be reached: a
- * connection error, a gateway 5xx, or a fetch failure. Retired or unconfigured
- * deployments fall back to a local URL nothing listens on, so they land here too.
+ * True when the error chain shows the message-event log can't be reached at
+ * all: refused, unresolvable or unreachable host, a connect timeout, or no
+ * usable deployment address (unconfigured). A retired deployment falls back to
+ * a local URL nothing listens on, so it lands here as a refused connection.
  */
 export function messageEventLogUnavailable(error: unknown): boolean {
   let current: unknown = error;
   for (let depth = 0; depth < 5 && current; depth += 1) {
     if (typeof current !== "object") return false;
-    const value = current as { cause?: unknown; code?: unknown; message?: unknown; status?: unknown };
+    const value = current as { cause?: unknown; code?: unknown; message?: unknown };
     if (typeof value.code === "string" && UNAVAILABLE_CODES.has(value.code)) return true;
-    if (typeof value.status === "number" && [502, 503, 504].includes(value.status)) return true;
-    if (
-      typeof value.message === "string" &&
-      /(?:fetch failed|connection refused|connection reset|connect timeout|unable to connect|network is unreachable|host is unreachable)/iu.test(
-        value.message,
-      )
-    ) {
-      return true;
-    }
+    if (typeof value.message === "string" && UNAVAILABLE_MESSAGE.test(value.message)) return true;
     current = value.cause;
   }
   return false;
@@ -82,8 +78,7 @@ export function createMessageEventConsumerFunction(
         operation: "pending" | "materialize",
         run: () => Promise<T>,
       ): Promise<T | { unavailable: string; retryAt: string }> => {
-        const now = Date.now();
-        if (now < latchedUntilMs) {
+        if (Date.now() < latchedUntilMs) {
           return { unavailable: latchReason, retryAt: new Date(latchedUntilMs).toISOString() };
         }
         try {
@@ -92,7 +87,8 @@ export function createMessageEventConsumerFunction(
           return result;
         } catch (error) {
           if (!messageEventLogUnavailable(error)) throw error;
-          latchedUntilMs = now + MESSAGE_EVENT_LOG_LATCH_MS;
+          // Stamp from when the failure surfaced, so a slow timeout keeps its full window.
+          latchedUntilMs = Date.now() + MESSAGE_EVENT_LOG_LATCH_MS;
           latchReason = `message-event log ${operation} unavailable`;
           const retryAt = new Date(latchedUntilMs).toISOString();
           try {

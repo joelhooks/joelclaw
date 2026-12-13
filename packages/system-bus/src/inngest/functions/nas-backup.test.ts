@@ -1,8 +1,14 @@
 import { describe, expect, mock, spyOn, test } from "bun:test";
 import * as telemetry from "../../observability/emit";
 import { mkdir, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
+  exportOtelEvents,
   isLocalSnapshotPathWithinRoot,
+  isOtelCollectionMissing,
   parseTypesenseSnapshotSource,
   rotateOtel,
   stageTypesenseSnapshotForBackup,
@@ -116,10 +122,13 @@ describe("Typesense backup source", () => {
 });
 
 describe("OTEL rotation", () => {
-  const runRotation = async (response: Response) => {
+  const runRotation = async (response: Response, emitResult: "resolve" | "reject" = "resolve") => {
     const previousKey = process.env.TYPESENSE_API_KEY;
     const previousFetch = globalThis.fetch;
-    const emit = spyOn(telemetry, "emitOtelEvent").mockResolvedValue({} as never);
+    const emit =
+      emitResult === "reject"
+        ? spyOn(telemetry, "emitOtelEvent").mockRejectedValue(new Error("telemetry down"))
+        : spyOn(telemetry, "emitOtelEvent").mockResolvedValue({} as never);
     spyOn(telemetry, "emitMeasuredOtelEvent").mockImplementation((async (
       _input: unknown,
       run: () => Promise<unknown>,
@@ -177,5 +186,87 @@ describe("OTEL rotation", () => {
     } finally {
       mock.restore();
     }
+  });
+
+  test("a rejected warning does not fail the skip", async () => {
+    try {
+      const { value, error } = await runRotation(
+        new Response('{"message":"Collection not found"}', { status: 404 }),
+        "reject",
+      );
+      expect(error).toBeUndefined();
+      expect(value).toMatchObject({ skipped: "otel-collection-missing" });
+    } finally {
+      mock.restore();
+    }
+  });
+});
+
+describe("OTEL export", () => {
+  const withFetch = async <T>(responses: Response[], run: () => Promise<T>) => {
+    const previousKey = process.env.TYPESENSE_API_KEY;
+    const previousFetch = globalThis.fetch;
+    let call = 0;
+    process.env.TYPESENSE_API_KEY = "test-key";
+    globalThis.fetch = (async () =>
+      responses[Math.min(call++, responses.length - 1)]) as unknown as typeof fetch;
+    try {
+      return await run();
+    } finally {
+      globalThis.fetch = previousFetch;
+      if (previousKey === undefined) delete process.env.TYPESENSE_API_KEY;
+      else process.env.TYPESENSE_API_KEY = previousKey;
+    }
+  };
+  const fullPage = () =>
+    new Response(
+      JSON.stringify({
+        hits: Array.from({ length: 250 }, (_, index) => ({ document: { id: `evt-${index}` } })),
+      }),
+      { status: 200 },
+    );
+  const missing = () => new Response('{"message":"Collection not found"}', { status: 404 });
+
+  test("a missing collection on the first page writes nothing and returns null", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "otel-export-"));
+    const outputPath = join(dir, "otel.jsonl");
+    try {
+      expect(await withFetch([missing()], () => exportOtelEvents(0, outputPath))).toBeNull();
+      expect(existsSync(outputPath)).toBe(false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a failure after page 1 throws and removes the partial archive", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "otel-export-"));
+    const outputPath = join(dir, "otel.jsonl");
+    try {
+      const outcome = await withFetch([fullPage(), missing()], () =>
+        exportOtelEvents(0, outputPath).then(
+          () => undefined,
+          (error: unknown) => error,
+        ),
+      );
+      expect(String((outcome as Error).message)).toContain("(404)");
+      expect(existsSync(outputPath)).toBe(false);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("matches only the export's own 404 status prefix", () => {
+    expect(
+      isOtelCollectionMissing(
+        new Error('Typesense otel search failed (404): {"message":"Collection not found"}'),
+      ),
+    ).toBe(true);
+    expect(
+      isOtelCollectionMissing(
+        new Error(
+          'Typesense otel search failed (500): {"message":"saw (404): Collection not found"}',
+        ),
+      ),
+    ).toBe(false);
   });
 });

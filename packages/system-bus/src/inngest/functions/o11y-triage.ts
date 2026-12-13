@@ -35,10 +35,14 @@ const O11Y_TIER3_OPERATOR_ACTIONS = process.env.O11Y_TIER3_OPERATOR_ACTIONS ?? "
 const localTelegramEscalationSentAt: number[] = [];
 const OTEL_COLLECTION_MISSING = "otel-collection-missing";
 
-/** True only for Typesense's 404 "Collection not found"; every other error still throws. */
+/**
+ * True only for the Typesense client's own 404 "Collection not found" error,
+ * matched from its status prefix so a different status whose body happens to
+ * quote "(404)" still throws.
+ */
 export function isOtelCollectionMissing(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
-  return /\(404\)/u.test(message) && /collection not found/iu.test(message);
+  return /^Typesense search failed \(404\): [\s\S]*collection not found/iu.test(message);
 }
 
 type TodoistTaskResult = {
@@ -522,27 +526,33 @@ export const o11yTriage = inngest.createFunction(
   async ({ step, ...rest }) => {
     const gateway = (rest as { gateway?: GatewayContext }).gateway;
 
+    // Success keeps the old memoized shape (an array), so a run in flight across
+    // a deploy still reads its events.
     const scan = await step.run("scan", async () => {
       try {
-        return { events: await scanRecentFailures(15) };
+        return await scanRecentFailures(15);
       } catch (error) {
         if (!isOtelCollectionMissing(error)) throw error;
-        await emitOtelEvent({
-          level: "warn",
-          source: "worker",
-          component: "o11y-triage",
-          action: "triage.scan_skipped",
-          // success: true keeps the scanner from triaging its own skip notice.
-          success: true,
-          metadata: { reason: OTEL_COLLECTION_MISSING, collection: OTEL_COLLECTION, backend: "typesense" },
-        });
+        try {
+          await emitOtelEvent({
+            level: "warn",
+            source: "worker",
+            component: "o11y-triage",
+            action: "triage.scan_skipped",
+            // success: true keeps the scanner from triaging its own skip notice.
+            success: true,
+            metadata: { reason: OTEL_COLLECTION_MISSING, collection: OTEL_COLLECTION, backend: "typesense" },
+          });
+        } catch {
+          // A failed warning must not turn the skip into a failure.
+        }
         return { skipped: OTEL_COLLECTION_MISSING };
       }
     });
-    if (!("events" in scan)) {
+    if (!Array.isArray(scan)) {
       return { skipped: scan.skipped, collection: OTEL_COLLECTION, scanned: 0 };
     }
-    const events = scan.events as OtelEvent[];
+    const events = scan as OtelEvent[];
 
     const triaged = await step.run("classify", async () => triageFailures(events));
     const historicalFixesContext = await step.run("prefetch-memory", async () => {

@@ -45,9 +45,12 @@ mock.module("node:child_process", () => ({
   execSync: () => "",
 }));
 
+let emitRejects = false;
+
 mock.module("../../observability/emit", () => ({
   emitOtelEvent: async (event: Record<string, any>) => {
     emittedEvents.push(event);
+    if (emitRejects) throw new Error("telemetry down");
   },
 }));
 
@@ -202,5 +205,37 @@ describe("o11y triage runbook metadata", () => {
 
     expect(execution.result).toBeUndefined();
     expect(String((execution.error as Error | undefined)?.message)).toContain("(503)");
+  });
+
+  test("still fails when a non-404 error body only quotes the missing-collection text", async () => {
+    mockScanError = new Error(
+      'Typesense search failed (500): {"message":"proxy saw (404): Collection not found upstream"}',
+    );
+    const { o11yTriage } = await import("./o11y-triage");
+
+    const execution = await new InngestTestEngine({
+      function: o11yTriage as any,
+      events: [{ name: "check/o11y-triage.requested", data: {} } as any],
+    }).execute();
+
+    expect(execution.result).toBeUndefined();
+    expect(String((execution.error as Error | undefined)?.message)).toContain("(500)");
+  });
+
+  test("a rejected warning does not fail the skip", async () => {
+    mockScanError = new Error('Typesense search failed (404): {"message":"Collection not found"}');
+    emitRejects = true;
+    try {
+      const { o11yTriage } = await import("./o11y-triage");
+      const execution = await new InngestTestEngine({
+        function: o11yTriage as any,
+        events: [{ name: "check/o11y-triage.requested", data: {} } as any],
+      }).execute();
+
+      expect(execution.error).toBeUndefined();
+      expect(execution.result).toMatchObject({ skipped: "otel-collection-missing" });
+    } finally {
+      emitRejects = false;
+    }
   });
 });

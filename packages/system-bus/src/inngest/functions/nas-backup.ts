@@ -75,10 +75,14 @@ const OTEL_QUERY_BY = "action,error,component,source,metadata_json,search_text";
 const OTEL_EXPORT_ROOT = `${NAS_HDD_ROOT}/otel`;
 const OTEL_COLLECTION_MISSING = "otel-collection-missing";
 
-/** True only for Typesense's 404 "Collection not found"; every other error still throws. */
+/**
+ * True only for this file's own 404 "Collection not found" error from
+ * `fetchOtelPage`, matched from its status prefix so a different status whose
+ * body happens to quote "(404)" still throws.
+ */
 export function isOtelCollectionMissing(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
-  return /\(404\)/u.test(message) && /collection not found/iu.test(message);
+  return /^Typesense otel search failed \(404\): [\s\S]*collection not found/iu.test(message);
 }
 
 const MEMORY_LOG_ROOT = `${HOME_DIR}/.joelclaw/workspace/memory`;
@@ -1496,15 +1500,31 @@ async function fetchOtelPage(
     .filter((doc): doc is Record<string, unknown> => !!doc && typeof doc === "object");
 }
 
-async function exportOtelEvents(cutoffTimestamp: number, outputPath: string): Promise<number> {
+/**
+ * Returns the exported count, or null when the collection is missing on the
+ * first page (nothing written). A failure on a later page throws and removes
+ * the partial archive.
+ */
+export async function exportOtelEvents(
+  cutoffTimestamp: number,
+  outputPath: string,
+): Promise<number | null> {
   const perPage = 250;
   let page = 1;
   let count = 0;
 
   // Read the first page before opening the archive, so a missing collection
   // leaves no file behind.
-  let documents = await fetchOtelPage(cutoffTimestamp, page, perPage);
+  let documents: Record<string, unknown>[];
+  try {
+    documents = await fetchOtelPage(cutoffTimestamp, page, perPage);
+  } catch (error) {
+    if (isOtelCollectionMissing(error)) return null;
+    throw error;
+  }
+
   const writer = createWriteStream(outputPath, { flags: "w" });
+  let failed = false;
   try {
     while (documents.length > 0) {
       for (const document of documents) {
@@ -1516,9 +1536,13 @@ async function exportOtelEvents(cutoffTimestamp: number, outputPath: string): Pr
       page += 1;
       documents = await fetchOtelPage(cutoffTimestamp, page, perPage);
     }
+  } catch (error) {
+    failed = true;
+    throw error;
   } finally {
     writer.end();
     await once(writer, "finish");
+    if (failed) await rm(outputPath, { force: true });
   }
 
   return count;
@@ -2052,11 +2076,12 @@ export const rotateOtel = inngest.createFunction(
           await ensureDir(OTEL_EXPORT_ROOT);
         });
 
+        // Success keeps the old memoized shape (a number), so a run in flight
+        // across a deploy still reads its count.
         const exported = await step.run("export-otel-events", async () => {
+          const count = await exportOtelEvents(cutoffTimestamp, outputPath);
+          if (count !== null) return count;
           try {
-            return { count: await exportOtelEvents(cutoffTimestamp, outputPath) };
-          } catch (error) {
-            if (!isOtelCollectionMissing(error)) throw error;
             await emitOtelEvent({
               level: "warn",
               source: "worker",
@@ -2069,16 +2094,18 @@ export const rotateOtel = inngest.createFunction(
                 backend: "typesense",
               },
             });
-            return { skipped: OTEL_COLLECTION_MISSING };
+          } catch {
+            // A failed warning must not turn the skip into a failure.
           }
+          return { skipped: OTEL_COLLECTION_MISSING };
         });
-        if (!("count" in exported)) {
+        if (typeof exported !== "number") {
           metadata.month = monthStamp;
           metadata.skipped = exported.skipped;
           metadata.collection = OTEL_COLLECTION;
           return { month: monthStamp, skipped: exported.skipped, collection: OTEL_COLLECTION };
         }
-        const exportedCount = exported.count;
+        const exportedCount = exported;
 
         const deletedCount = await step.run("delete-exported-otel-events", async () => {
           if (exportedCount === 0) return 0;
