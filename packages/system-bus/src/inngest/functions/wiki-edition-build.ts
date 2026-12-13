@@ -150,27 +150,34 @@ const IPV6_CANDIDATE = /\[?(?<![\da-f:])[\da-f]*:[\da-f:]+(?:%[\w.-]+)?\]?/giu;
 const HOST = /(?<![\w/.-])(?:[a-z\d](?:[a-z\d-]*[a-z\d])?\.)+[a-z]{2,}\b/giu;
 const HOST_KEYWORD = /\b(host(?:name)?[=: ]+|ssh\s+)(?:[\w.-]+@)?[\w.-]+/giu;
 const HOST_FAILED = /\bon\s+[\w.-]+\s+(failed|unreachable|refused)\b/giu;
-const HOST_BEFORE_PATH = /(?<![\w.-])[\w.-]+:(?=\uE002)/gu;
+// redactJoelMessage's marker is U+E000, so it also treats a U+E000 in the input
+// as a path; matched here too, so what it hides stays hidden.
+const HOST_BEFORE_PATH = /(?<![\w.-])[\w.-]+:(?=[\uE000\uE002])/gu;
+// Detection forms of the two context rules, with the host captured as group 2.
+const HOST_KEYWORD_VALUE = /\b(host(?:name)?[=: ]+|ssh\s+)((?:[\w.-]+@)?[\w.-]+)/giu;
+const HOST_FAILED_VALUE = /\b(on\s+)([\w.-]+)(?=\s+(?:failed|unreachable|refused)\b)/giu;
 const TRAILING_PUNCTUATION = ".,;:!?)]";
-// Basename markers: private-use code points. Every private-use character is
-// removed from the input before any rule runs (JOINERS), so only ours remain.
+// Basename markers: private-use code points. Input copies of them become
+// U+E000 (another joiner) before any rule runs, so only ours remain.
 const MARK_OPEN = "\uE002";
 const MARK_CLOSE = "\uE003";
 const MARKED = /\uE002(\d+)\uE003/gu;
+const FORGED_MARKER = /[\uE002\uE003]/gu;
 // Characters that can sit inside a value and hide it from the rules: control
 // (Cc) and format (Cf: zero-width space, BOM, soft hyphen) characters,
-// private-use code points (our markers and redactJoelMessage's U+E000/E001),
-// and backticks. Newlines and tabs are kept by the replacer.
-const JOINERS = /[`\p{Cc}\p{Cf}\p{Co}]/gu;
+// private-use code points (redactJoelMessage's U+E000/E001 among them) and
+// backticks. Newlines, tabs and our own markers are not joiners.
+const JOINER = /(?![\n\t\uE002\uE003])[`\p{Cc}\p{Cf}\p{Co}]/gu;
 
 /**
  * IPv6 test without importing node:net: redactJoelMessage turns a lone IP
  * candidate into exactly "[address]" (its isIP check) and leaves anything
- * else alone. No IPv6 address, zone and brackets included, runs past 100
- * characters, so a long hex-and-colon run is never handed over.
+ * else alone. A candidate past 100 characters is not handed over, so a long
+ * hex-and-colon run stays linear; it is redacted instead, because isIP takes
+ * an address whose zone suffix is that long.
  */
 function isIpCandidate(candidate: string): boolean {
-  if (candidate.length > 100) return false;
+  if (candidate.length > 100) return true;
   return redactJoelMessage(candidate.replace(/^\[|\]$/gu, "")) === "[address]";
 }
 
@@ -182,23 +189,210 @@ function redactAddresses(text: string): string {
     .replace(IPV6_CANDIDATE, (candidate) => (isIpCandidate(candidate) ? "[address]" : candidate));
 }
 
-/**
- * A kept basename gets secrets, emails and addresses redacted before it goes
- * back in. The host rule is skipped here, as in redactJoelMessage: it would
- * turn every `wiki.ts` into `[host]`.
- */
-function redactBasename(basename: string): string {
-  return redactAddresses(redactSecrets(basename));
+/** A rule whose match is a whole value: an address, email, host or URL. */
+interface ValueRule {
+  pattern: RegExp;
+  label: string;
+  /** Only group 2 is the value; group 1 is a kept prefix. */
+  valueInGroup2?: boolean;
+}
+
+const ADDRESS_RULES: readonly ValueRule[] = [
+  { pattern: EMAIL, label: "[email]" },
+  { pattern: IPV4, label: "[address]" },
+  { pattern: IPV6_CANDIDATE, label: "[address]" },
+];
+
+const VALUE_RULES: readonly ValueRule[] = [
+  { pattern: URL_ADDRESS, label: "[address]" },
+  ...ADDRESS_RULES,
+  { pattern: HOST, label: "[host]" },
+  { pattern: HOST_KEYWORD_VALUE, label: "[host]", valueInGroup2: true },
+  { pattern: HOST_FAILED_VALUE, label: "[host]", valueInGroup2: true },
+];
+
+/** One replace step: a pattern and what each match becomes (from match and groups). */
+type Groups = ArrayLike<string | undefined>;
+type ReplaceRule = readonly [RegExp, (groups: Groups) => string];
+
+const ADDRESS_REPLACE_RULES: readonly ReplaceRule[] = [
+  [EMAIL, () => "[email]"],
+  [IPV4, () => "[address]"],
+  [IPV6_CANDIDATE, (groups) => (isIpCandidate(groups[0] ?? "") ? "[address]" : (groups[0] ?? ""))],
+];
+
+/** redactJoelMessage's rules in its order, plus emails, with paths marked for later. */
+function lineRules(mark: (path: string) => string): readonly ReplaceRule[] {
+  return [
+    [URL_ADDRESS, () => "[address]"],
+    [QUOTED_PATH, (groups) => mark(groups[2] ?? "")],
+    [BARE_PATH, (groups) => mark(groups[0] ?? "")],
+    ...ADDRESS_REPLACE_RULES,
+    [HOST, () => "[host]"],
+    [HOST_KEYWORD, (groups) => `${groups[1] ?? ""}[host]`],
+    [HOST_FAILED, (groups) => `on [host] ${groups[1] ?? ""}`],
+    [HOST_BEFORE_PATH, () => "[host]:"],
+  ];
 }
 
 /**
- * One whole line: URLs and paths to basenames, then addresses and hosts.
- * Nothing is stripped afterwards. Restoring a basename is the one late join,
- * so the email and IP rules run once more over the finished line: a quoted
- * path cannot rebuild `10.0.0.12` around itself.
+ * Text part-way through the rules. Character i came from source characters
+ * from[i] to to[i] (exclusive): itself when untouched, the whole match when
+ * it is part of a label or marker.
  */
-function redactLine(line: string): string {
-  const basenames: string[] = [];
+interface Traced {
+  text: string;
+  from: number[];
+  to: number[];
+}
+
+function applyTraced(source: Traced, [pattern, replace]: ReplaceRule): Traced {
+  const out: Traced = { text: "", from: [], to: [] };
+  const parts: string[] = [];
+  const copy = (start: number, end: number): void => {
+    parts.push(source.text.slice(start, end));
+    for (let i = start; i < end; i += 1) {
+      out.from.push(source.from[i] ?? 0);
+      out.to.push(source.to[i] ?? 0);
+    }
+  };
+  let last = 0;
+  for (const match of source.text.matchAll(pattern)) {
+    const end = match.index + match[0].length;
+    copy(last, match.index);
+    const replacement = replace(match);
+    if (replacement === match[0]) {
+      copy(match.index, end);
+    } else {
+      parts.push(replacement);
+      const from = source.from[match.index] ?? 0;
+      const to = source.to[end - 1] ?? 0;
+      for (let i = 0; i < replacement.length; i += 1) {
+        out.from.push(from);
+        out.to.push(to);
+      }
+    }
+    last = end;
+  }
+  copy(last, source.text.length);
+  out.text = parts.join("");
+  return out;
+}
+
+/**
+ * Values a joiner hides: the value rules run over the text with its joiners
+ * removed, and each value (overlapping finds merged) that spans a joiner is
+ * returned as a source range with its label. Values that span no joiner are
+ * left out; the rules find those in the text as it is.
+ */
+function joinedValues(
+  text: string,
+  rules: readonly ValueRule[],
+): { from: number; to: number; label: string }[] {
+  // at[i] is the index in `text` of character i of `joined`.
+  const at = new Int32Array(text.length);
+  let joined = "";
+  let last = 0;
+  const keep = (end: number): void => {
+    for (let i = last; i < end; i += 1) at[joined.length + i - last] = i;
+    joined += text.slice(last, end);
+  };
+  for (const match of text.matchAll(JOINER)) {
+    keep(match.index);
+    last = match.index + match[0].length;
+  }
+  keep(text.length);
+
+  const spans: { start: number; end: number; label: string }[] = [];
+  for (const { pattern, label, valueInGroup2 } of rules) {
+    for (const match of joined.matchAll(pattern)) {
+      if (pattern === IPV6_CANDIDATE && !isIpCandidate(match[0])) continue;
+      const start = match.index + (valueInGroup2 ? (match[1] ?? "").length : 0);
+      const length = valueInGroup2 ? (match[2] ?? "").length : match[0].length;
+      if (length > 0) spans.push({ start, end: start + length, label });
+    }
+  }
+  spans.sort((a, b) => a.start - b.start || b.end - a.end);
+
+  const values: { from: number; to: number; label: string }[] = [];
+  for (let i = 0; i < spans.length; ) {
+    const first = spans[i];
+    if (first === undefined) break;
+    let end = first.end;
+    for (i += 1; i < spans.length && (spans[i]?.start ?? end) < end; i += 1) {
+      end = Math.max(end, spans[i]?.end ?? end);
+    }
+    const from = at[first.start] ?? 0;
+    const to = (at[end - 1] ?? 0) + 1;
+    if (to - from !== end - first.start) values.push({ from, to, label: first.label });
+  }
+  return values;
+}
+
+/**
+ * Runs the rules over the text, joiners in place, then labels the values a
+ * joiner hid. A joiner can hide a value from every rule (`10.0<BEL>.0.12`),
+ * but it is also a boundary the rules rely on: removing every joiner first
+ * turns `` a`10.0.0.12 `` into `a10.0.0.12`, which no rule matches, and
+ * unquotes `` `/home/alice/Private Client/draft.ts` ``. Labelling a joined
+ * value first can instead swallow the start of a path the rules would have
+ * matched. So the rules run first, tracking where each output character came
+ * from, and every output character that came from a joined value is then
+ * replaced by that value's label. The second step only replaces, so it hides
+ * everything the rules hid and every joined value. Joiners stay in the text.
+ */
+function redactWithJoiners(
+  text: string,
+  rules: readonly ReplaceRule[],
+  values: readonly ValueRule[],
+): string {
+  if (text.search(JOINER) === -1) {
+    return rules.reduce(
+      (current, [pattern, replace]) =>
+        current.replace(pattern, (...groups: string[]) => replace(groups)),
+      text,
+    );
+  }
+  const start: Traced = { text, from: [], to: [] };
+  for (let i = 0; i < text.length; i += 1) {
+    start.from.push(i);
+    start.to.push(i + 1);
+  }
+  const ruled = rules.reduce(applyTraced, start);
+  let out = "";
+  let cursor = 0;
+  let next = 0;
+  for (const value of joinedValues(text, values)) {
+    // Characters are in source order, so the ones from this value are a run.
+    while (next < ruled.text.length && (ruled.to[next] ?? 0) <= value.from) next += 1;
+    let end = Math.max(next, cursor);
+    while (end < ruled.text.length && (ruled.from[end] ?? 0) < value.to) end += 1;
+    const begin = Math.max(next, cursor);
+    if (end === begin) continue;
+    out += ruled.text.slice(cursor, begin) + value.label;
+    cursor = end;
+    next = end;
+  }
+  return out + ruled.text.slice(cursor);
+}
+
+function dropJoiners(text: string): string {
+  return text.replace(JOINER, "");
+}
+
+/**
+ * A kept basename gets secrets, emails and addresses redacted before it goes
+ * back in, with its joiners in place and again with them removed. The host
+ * rule is skipped here, as in redactJoelMessage: it would turn every
+ * `wiki.ts` into `[host]`.
+ */
+function redactBasename(basename: string): string {
+  const once = redactWithJoiners(redactSecrets(basename), ADDRESS_REPLACE_RULES, ADDRESS_RULES);
+  return redactAddresses(redactSecrets(dropJoiners(once)));
+}
+
+/** One whole line, joiners in place, with paths as basename markers. */
+function markLine(line: string, basenames: string[]): string {
   const mark = (path: string): string => {
     // One right-to-left trim: the same run as /[.,;:!?)\]]+$/u, without that
     // pattern rescanning a long `!!!…!x` run from every `!`.
@@ -209,37 +403,46 @@ function redactLine(line: string): string {
     basenames.push(parts.at(-1) ?? "[path]");
     return `${MARK_OPEN}${basenames.length - 1}${MARK_CLOSE}${punctuation}`;
   };
-  const restored = redactAddresses(
-    line
-      .replace(URL_ADDRESS, "[address]")
-      .replace(QUOTED_PATH, (_, _quote: string, path: string) => mark(path))
-      .replace(BARE_PATH, mark),
-  )
-    .replace(HOST, "[host]")
-    .replace(HOST_KEYWORD, "$1[host]")
-    .replace(HOST_FAILED, "on [host] $1")
-    .replace(HOST_BEFORE_PATH, "[host]:")
-    .replace(MARKED, (_, index: string) => redactBasename(basenames[Number(index)] ?? "[path]"));
-  return redactAddresses(restored);
+  return redactWithJoiners(line, lineRules(mark), VALUE_RULES);
 }
 
 /**
- * Joiners go first, before secrets and every rule: removed afterwards, a BEL,
- * backtick or marker inside `10.0.0.12` would hide the address from every
- * rule and then rejoin it. Removed here, the rules see the joined value.
- */
-function dropJoiners(text: string): string {
-  return text.replace(JOINERS, (char) => (char === "\n" || char === "\t" ? char : ""));
-}
-
-/**
- * Full redaction of a whole text: secrets over everything, then paths, hosts
- * and addresses line by line (none of those patterns span a newline), each
- * line whole. Run once per raw input; a second pass would turn kept basenames
- * like `wiki.ts` into `[host]`.
+ * Full redaction of a whole text. Redaction only grows: what main's
+ * redactSecrets-then-redactJoelMessage hid stays hidden.
+ *
+ * 1. redactSecrets over the original text, joiners in place, as main ran it.
+ * 2. Each line whole (none of the line patterns span a newline): main's
+ *    rules with joiners in place, then values a joiner hid (redactWithJoiners).
+ * 3. Joiners are dropped and basenames restored. A bare path can run through
+ *    a quoted path's marker, so a basename's own markers are restored too.
+ *    Dropping and restoring are the late joins, so emails, IPs and secrets
+ *    are redacted once more over the finished text: a quoted path cannot
+ *    rebuild `10.0.0.12` or an access key around itself.
+ *
+ * Run once per raw input; a second run would turn kept basenames like
+ * `wiki.ts` into `[host]`.
  */
 function redactFull(text: string): string {
-  return redactSecrets(dropJoiners(text)).split("\n").map(redactLine).join("\n");
+  const basenames: string[] = [];
+  const marked = redactSecrets(text)
+    .replace(FORGED_MARKER, "\uE000")
+    .split("\n")
+    .map((line) => markLine(line, basenames))
+    .join("\n");
+  const restored = new Map<number, string>();
+  const restore = (line: string): string =>
+    line.replace(MARKED, (_, index: string) => {
+      const at = Number(index);
+      let basename = restored.get(at);
+      if (basename === undefined) {
+        // A nested marker always has a lower index, so this ends.
+        basename = redactBasename(restore(basenames[at] ?? "[path]"));
+        restored.set(at, basename);
+      }
+      return basename;
+    });
+  const finished = restore(dropJoiners(marked)).split("\n").map(redactAddresses).join("\n");
+  return redactSecrets(finished);
 }
 
 /** Tail of an already redacted text, dropping a partial first line when one is close. */

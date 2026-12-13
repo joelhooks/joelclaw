@@ -827,6 +827,125 @@ describe("wiki edition build redaction, round 3", () => {
   });
 });
 
+describe("wiki edition build redaction, round 4", () => {
+  const { redactFull } = __wikiEditionBuildTestUtils;
+  /** Main 85304a79's redaction of one short line: redactSecrets, then redactJoelMessage. */
+  const mainRedact = (line: string) => joel.redactJoelMessage(redactSecrets(line));
+  /** Main leaves format and private-use characters in; compare what a reader sees. */
+  const visible = (text: string) => text.replace(/[\p{Cf}\p{Co}]/gu, "");
+  // Built from pieces so no key shape sits in source.
+  const ACCESS_KEY_ID = ["AK", "IA", "QZ7MP2LX", "9TK4WB8R"].join("");
+  const LONG_ZONE = "eth".repeat(40);
+  const BEL = String.fromCharCode(7);
+  const PRIVATE_USE = String.fromCharCode(0xe000);
+  const both = (stderr: string) => [
+    redactFull(stderr),
+    errorOf(buildEditionFailure(execRejection({ code: 1, stderr }))),
+    errorOf(buildStaticFailure(execRejection({ code: 1, stderr }))),
+  ];
+
+  test("item 1: a backtick-quoted path with a space keeps only its basename", () => {
+    const stderr = "see `/home/alice/Private Client/draft.ts` now";
+    expect(mainRedact(stderr)).toBe("see draft.ts now");
+    for (const text of both(stderr)) {
+      for (const leak of ["/home", "alice", "Private", "Client"]) expect(text).not.toContain(leak);
+      expect(text).toEndWith("see draft.ts now");
+    }
+  });
+
+  test("item 2: a joiner after an access key ID still ends it for the secret rule", () => {
+    const stderr = `id ${ACCESS_KEY_ID}\`x`;
+    expect(mainRedact(stderr)).toBe("id [REDACTED]x");
+    for (const text of both(stderr)) {
+      expect(text).not.toContain(ACCESS_KEY_ID);
+      expect(text).toEndWith("id [REDACTED]x");
+    }
+  });
+
+  test("item 4: an IPv6 address whose zone runs past 100 characters is redacted", () => {
+    const stderr = `listen [fe80::1%${LONG_ZONE}]:80`;
+    expect(stderr.length).toBeGreaterThan(100);
+    expect(mainRedact(stderr)).toBe("listen [address]:80");
+    for (const text of both(stderr)) {
+      expect(text).not.toContain("fe80");
+      expect(text).toEndWith("listen [address]:80");
+    }
+  });
+
+  test("item 5: a restored basename cannot assemble an access key ID", () => {
+    // The quoted path's basename is the middle of the key; put back between
+    // the two halves after the secret passes, it used to rebuild the key.
+    const stderr = `id ${ACCESS_KEY_ID.slice(0, 10)}'/tmp/${ACCESS_KEY_ID.slice(10, 14)}'${ACCESS_KEY_ID.slice(14)} x`;
+    for (const text of both(stderr)) {
+      expect(text).not.toContain(ACCESS_KEY_ID);
+      expect(text).toEndWith("id [REDACTED] x");
+    }
+  });
+
+  test("joiners stay boundaries for the rules main ran with them in place", () => {
+    // Removed first, the joiner glued each value to its neighbour and no
+    // rule matched: the address, the whole home path and the host showed.
+    expect(redactFull("a`10.0.0.12 and 10.0.0.12`a")).toBe("a[address] and [address]a");
+    expect(redactFull(`x${BEL}/home/alice/q.ts`)).toBe("xq.ts");
+    expect(redactFull("x`host=build-a")).toBe("xhost=[host]");
+  });
+
+  test("a joined value cannot swallow the start of a path main redacted", () => {
+    // Joined, the zone `eth0C` takes the `C` of `C:\`; the path is hidden
+    // with the address rather than left without its drive letter.
+    const stderr = `ip fe80::1%eth0${BEL}C:\\Users\\bob\\x.txt`;
+    expect(mainRedact(stderr)).toBe("ip [address]x.txt");
+    for (const text of both(stderr)) {
+      for (const leak of ["Users", "bob", "fe80"]) expect(text).not.toContain(leak);
+    }
+  });
+
+  test("a bare path through a quoted path's marker restores both basenames", () => {
+    expect(redactFull("./x/y.ts'/home/alice/p q/r.ts'tail")).toBe("y.tsr.tstail");
+    expect(redactFull(`./x/y.ts'/home/alice/p q/r.ts'tail${BEL}`)).toBe("y.tsr.tstail");
+  });
+
+  test("property: every string main redacts is absent from the new output", () => {
+    const corpus: readonly (readonly [string, readonly string[]])[] = [
+      ["see `/home/alice/Private Client/draft.ts` now", ["/home", "alice", "Private", "Client"]],
+      ["(`/home/alice/Private Client/draft.ts`)", ["/home", "alice", "Private", "Client"]],
+      [`id ${ACCESS_KEY_ID}\`x`, [ACCESS_KEY_ID]],
+      [`id ${ACCESS_KEY_ID}${BEL}x and ${ACCESS_KEY_ID}`, [ACCESS_KEY_ID]],
+      [`listen [fe80::1%${LONG_ZONE}]:80`, ["fe80", LONG_ZONE]],
+      [`listen fe80::1%${LONG_ZONE} now`, ["fe80", LONG_ZONE]],
+      [
+        `id ${ACCESS_KEY_ID.slice(0, 10)}'/tmp/${ACCESS_KEY_ID.slice(10, 14)}'${ACCESS_KEY_ID.slice(14)} x`,
+        ["/tmp"],
+      ],
+      [
+        `auth x-${["eyJ" + "a1".repeat(6), "eyJ" + "b2".repeat(8), "c3".repeat(8)].join(".")}`,
+        ["eyJ"],
+      ],
+      ["a`10.0.0.12 and 10.0.0.12`a", ["10.0.0.12"]],
+      [`a${BEL}10.0.0.12${BEL}5 and 10.0.0.12${PRIVATE_USE}b`, ["10.0.0.12"]],
+      [`x${BEL}/home/alice/q.ts and x\`/srv/data/r.ts`, ["/home", "alice", "/srv", "data"]],
+      ["x`host=build-a and x`ssh alice@host-c", ["build-a", "alice", "host-c"]],
+      [`ip fe80::1%eth0${BEL}C:\\Users\\bob\\x.txt`, ["Users", "bob", "fe80"]],
+      [`=host-a:${PRIVATE_USE}::1`, ["host-a", "::1"]],
+      ["./x/y.ts'/home/alice/p q/r.ts'tail", ["/home", "alice"]],
+      ["mail joel@example.com and `joel@example.com`", ["example.com"]],
+      ["open 'C:\\Users\\bob\\x.txt' failed", ["Users", "bob"]],
+      ["fetch https://host-b.example.org/a?b=c` failed", ["host-b", "example.org"]],
+      ["on host-d failed; host-a.example.net:/srv/x", ["host-d", "host-a", "example.net", "/srv"]],
+      [`connect 10.0.0.12${BEL}:5432 via [2001:db8::7]${BEL}`, ["10.0.0.12", "2001:db8::7"]],
+    ];
+    for (const [line, hidden] of corpus) {
+      const main = visible(mainRedact(line));
+      const now = redactFull(line);
+      for (const value of hidden) {
+        // The corpus lists only strings main redacts.
+        expect({ line, value, main: main.includes(value) }).toEqual({ line, value, main: false });
+        expect({ line, value, now: now.includes(value) }).toEqual({ line, value, now: false });
+      }
+    }
+  });
+});
+
 describe("wiki edition build wiring through the handler", () => {
   const handler = (wikiEditionBuild as unknown as { fn: (ctx: unknown) => Promise<unknown> }).fn;
   const EDITION_ARGS = ["run", "src/cli/wiki.ts", "edition", "build", "--gmail", "--json"];
