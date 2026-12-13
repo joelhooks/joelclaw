@@ -475,6 +475,134 @@ describe("wiki edition build keeps the real error from a rejected execFile", () 
   });
 });
 
+describe("wiki edition build follow-ups after the sixth review", () => {
+  test("exit 0 with stdout that is not one JSON object gives the stderr tail, never stdout", async () => {
+    const stdoutCases = [
+      "private-plain-stdout\n",
+      '{"state":"built","message":"private-truncated',
+      '["private-array"]',
+      `[wiki] private-preamble\n${JSON.stringify({ state: "built" })}`,
+    ];
+    for (const stdout of stdoutCases) {
+      const withStderr = errorOf(
+        await runBuildEdition(async () => ({
+          stdout,
+          stderr: "warn: gmail token near expiry\nerror: edition writer crashed",
+        })),
+      );
+      expect({ stdout, text: withStderr }).toEqual({
+        stdout,
+        text: "stdout was not one JSON object: warn: gmail token near expiry\nerror: edition writer crashed",
+      });
+      expect(withStderr).not.toContain("private");
+      const leaky = errorOf(
+        await runBuildEdition(async () => ({
+          stdout,
+          stderr: `auth ${FAKE_BEARER} at /home/alice/Code/clients/wiki.ts`,
+        })),
+      );
+      expect(leaky).toBe("stdout was not one JSON object: auth Bearer [REDACTED] at wiki.ts");
+      const silent = errorOf(await runBuildEdition(async () => ({ stdout, stderr: "" })));
+      expect(silent).toBe("stdout was not one JSON object: no error text");
+    }
+  });
+
+  test("failure paths read only the allowlisted JSON fields, never sourceRuns", async () => {
+    const failures = [
+      { state: "failed", error: "gmail quota", phase: "fetch", editionId: "e1" },
+      { state: "cancelled", error: "stopped" },
+    ];
+    for (const payload of failures) {
+      for (const rejected of [false, true]) {
+        const read = new Set<string>();
+        const trap = new Proxy(
+          { ...payload, sourceRuns: [{ kind: "private-kind", status: "failed" }] },
+          {
+            get(target, key, receiver) {
+              if (typeof key === "string") read.add(key);
+              return Reflect.get(target, key, receiver);
+            },
+          },
+        );
+        // The function parses stdout exactly once; hand it the trap for that parse.
+        spyOn(JSON, "parse").mockImplementationOnce(() => trap);
+        const exec = rejected
+          ? rejectingExec(execRejection({ code: 1, stdout: "{}" })).exec
+          : async () => ({ stdout: "{}", stderr: "" });
+        const result = await runBuildEdition(exec);
+        mock.restore();
+        expect(result.ok).toBe(false);
+        expect(result).not.toHaveProperty("sourceRuns");
+        const allowed = new Set(["state", "error", "editionId", "phase"]);
+        expect({
+          payload,
+          rejected,
+          outside: [...read].filter((key) => !allowed.has(key)),
+        }).toEqual({ payload, rejected, outside: [] });
+      }
+    }
+  });
+
+  test("a long path split for the redactor never leaves a private directory as a basename", () => {
+    // No whitespace in the first 1,400 characters, so the old splitter cut the
+    // path at its last `/` there and redacted `/home/.../client-secret-dir` alone.
+    const stderr = `at=/home/alice/Code/client-secret-dir/${"a".repeat(1_400)}/file.ts:7 failed`;
+    for (const text of [
+      errorOf(buildEditionFailure(execRejection({ code: 1, stderr }))),
+      errorOf(buildStaticFailure(execRejection({ code: 1, stderr }))),
+    ]) {
+      expect(text).not.toContain("client-secret-dir");
+      expect(text).not.toContain("/home");
+      expect(text).toEndWith("at=file.ts:7 failed");
+    }
+    // Many paths in one long line: each keeps only its basename.
+    const many = Array.from({ length: 80 }, (_, i) => `/srv/private-${i}/page-${i}.svx`).join(" ");
+    const manyError = errorOf(buildEditionFailure(execRejection({ code: 1, stderr: many })));
+    expect(manyError).not.toContain("private-");
+    expect(manyError).toContain("page-0.svx page-1.svx");
+    expect(manyError).toEndWith("page-78.svx page-79.svx");
+    // Project-relative paths stay: they name the failing wiki page, not the machine.
+    const relative = errorOf(
+      buildStaticFailure(
+        execRejection({
+          code: 1,
+          stderr:
+            "prerender failed: brain/projects/foo.svx (from /home/alice/Code/joelclaw-wiki/src/x.ts)",
+        }),
+      ),
+    );
+    expect(relative).toBe("exit 1: stderr:\nprerender failed: brain/projects/foo.svx (from x.ts)");
+  });
+
+  test("a wall-clock step cannot turn a signal kill into a timeout, or the reverse", async () => {
+    const killed = execRejection({ killed: true, signal: "SIGTERM", stderr: "stopping" });
+    const built = parseEditionBuild(JSON.stringify({ state: "built", editionId: "e" }));
+    // The wall clock jumps forward an hour mid-run; the real run lasts milliseconds.
+    let wall = 1_000_000;
+    spyOn(Date, "now").mockImplementation(() => {
+      wall += 3_600_000;
+      return wall;
+    });
+    expect(errorOf(await runBuildEdition(rejectingExec(killed).exec))).toBe(
+      "signal SIGTERM: stopping",
+    );
+    expect(errorOf(await runBuildStatic(built, rejectingExec(killed).exec))).toBe(
+      "signal SIGTERM: stderr:\nstopping",
+    );
+    mock.restore();
+    // A step backwards cannot hide a real timeout: the monotonic clock still counts it.
+    const realNow = performance.now.bind(performance);
+    let calls = 0;
+    spyOn(Date, "now").mockImplementation(() => 0);
+    spyOn(performance, "now").mockImplementation(() =>
+      calls++ === 0 ? realNow() : realNow() + limits.COMMAND_TIMEOUT_MS,
+    );
+    expect(errorOf(await runBuildEdition(rejectingExec(killed).exec))).toBe(
+      "timeout after 600s (600000ms, SIGTERM): stopping",
+    );
+  });
+});
+
 describe("wiki edition build wiring through the handler", () => {
   const handler = (wikiEditionBuild as unknown as { fn: (ctx: unknown) => Promise<unknown> }).fn;
   const EDITION_ARGS = ["run", "src/cli/wiki.ts", "edition", "build", "--gmail", "--json"];

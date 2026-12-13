@@ -82,6 +82,7 @@ function parseEditionBuild(stdout: string): BuildEditionSuccess {
   return editionFromJson(JSON.parse(stdout) as unknown);
 }
 
+/** The success parser. Failure paths never call it: it reads sourceRuns. */
 function editionFromJson(parsed: unknown): BuildEditionSuccess {
   if (!isRecord(parsed)) {
     throw new Error("wiki edition build returned non-object JSON");
@@ -136,22 +137,65 @@ function exitDetail(error: unknown, timeoutMs: number, elapsedMs?: number): stri
 // lines are fed to it in pieces below that limit and nothing is silently cut.
 const REDACT_PIECE_CHARS = 1_400;
 
-/** One line through redactJoelMessage, split at whitespace or `/` when long. */
+// Basename markers. Private-use code points distinct from the \uE000/\uE001
+// markers redactJoelMessage uses internally, so it passes them through.
+const MARK_OPEN = "\uE002";
+const MARK_CLOSE = "\uE003";
+const MARKERS = /[\uE002\uE003]/gu;
+const MARKED = /\uE002(\d+)\uE003/gu;
+const TRAILING_PUNCTUATION = /[.,;:!?)\]]+$/u;
+
+/**
+ * Addresses and paths over the WHOLE line, before any split: the same
+ * patterns, in the same order, as redactJoelMessage. Each path becomes a
+ * marker for its basename, so no later split can leave a directory name
+ * standing as the basename of a piece.
+ */
+function maskPaths(line: string, basenames: string[]): string {
+  const mark = (path: string): string => {
+    const punctuation = path.match(TRAILING_PUNCTUATION)?.[0] ?? "";
+    const parts = path.replace(TRAILING_PUNCTUATION, "").split(/[\\/]/u).filter(Boolean);
+    basenames.push(parts.at(-1) ?? "[path]");
+    return `${MARK_OPEN}${basenames.length - 1}${MARK_CLOSE}${punctuation}`;
+  };
+  return line
+    .replace(MARKERS, "")
+    .replace(/https?:\/\/[^\s<>"'`]+/giu, "[address]")
+    .replace(
+      /(["'`])((?:[a-z]:[\\/]|\\\\|~?\/|\.{1,2}\/)[^\n]*?)\1/giu,
+      (_, _quote: string, path: string) => mark(path),
+    )
+    .replace(/(?<![\w/])(?:[a-z]:[\\/]|\\\\|~?\/|\.{1,2}\/)[^\s<>"'`]+/giu, mark)
+    .replace(/[\w.-]+:(?=\uE002)/gu, "[host]:");
+}
+
+/**
+ * One line: paths masked over the whole line first, then the rest through
+ * redactJoelMessage in pieces cut at whitespace or before a marker (never
+ * inside one), then basenames restored.
+ */
 function redactLine(line: string): string {
-  if (line.length <= REDACT_PIECE_CHARS) return redactJoelMessage(line);
+  const basenames: string[] = [];
+  let rest = maskPaths(line, basenames);
   const pieces: string[] = [];
-  let rest = line;
   while (rest.length > REDACT_PIECE_CHARS) {
     const window = rest.slice(0, REDACT_PIECE_CHARS);
     const space = window.search(/\s(?=\S*$)/u);
-    // Prefer whitespace; else cut before a `/` so the next piece starts as a path.
-    let cut = space > 0 ? space + 1 : window.lastIndexOf("/");
-    if (cut <= 0) cut = REDACT_PIECE_CHARS;
+    let cut = space > 0 ? space + 1 : window.lastIndexOf(MARK_OPEN);
+    if (cut <= 0) {
+      cut = REDACT_PIECE_CHARS;
+      // A hard cut must not split a marker.
+      const open = window.lastIndexOf(MARK_OPEN);
+      if (open > window.lastIndexOf(MARK_CLOSE)) cut = open > 0 ? open : REDACT_PIECE_CHARS;
+    }
     pieces.push(rest.slice(0, cut));
     rest = rest.slice(cut);
   }
   pieces.push(rest);
-  return pieces.map((piece) => redactJoelMessage(piece)).join("");
+  return pieces
+    .map((piece) => redactJoelMessage(piece))
+    .join("")
+    .replace(MARKED, (_, index: string) => basenames[Number(index)] ?? "[path]");
 }
 
 /**
@@ -217,17 +261,18 @@ function cappedField(value: string): string {
 }
 
 /**
- * The CLI's failure JSON. Only an allowlist of string fields is read
- * (state, error, editionId, phase). Nothing else from the JSON, sourceRuns
- * and their kinds included, is copied into a failed result.
+ * The CLI's failure JSON. Only an allowlist of top-level fields is read
+ * (state, error, editionId, phase), straight from the JSON and before any
+ * other parsing: the success parser is never run on a failure, so sourceRuns
+ * and their kinds are never even read.
  */
 function failedEditionResult(
-  parsed: BuildEditionSuccess,
+  json: JsonRecord,
   streams: { stderr?: string; exit?: string } = {},
 ): BuildStepResult {
-  const field = (key: "error" | "editionId" | "phase") => stringValue(parsed.result[key]);
+  const field = (key: "error" | "editionId" | "phase") => stringValue(json[key]);
   // state, phase and editionId are capped so the CLI error keeps most of the budget.
-  const state = cappedField(typeof parsed.state === "string" ? parsed.state : "unknown");
+  const state = cappedField(typeof json.state === "string" ? json.state : "unknown");
   const phase = field("phase");
   const editionId = field("editionId");
   const context = [
@@ -256,11 +301,11 @@ function buildEditionFailure(
   const stderr = stringField(error, "stderr");
   const exit = exitDetail(error, timeoutMs, elapsedMs);
   const json = wholeStdoutObject(stringField(error, "stdout"));
-  if (json !== null) {
-    const parsed = editionFromJson(json);
-    if (parsed.state === "exists") return parsed;
+  const state = json?.state;
+  if (json !== null && typeof state === "string") {
+    if (state === "exists") return editionFromJson(json);
     // The CLI's own failure JSON ({ state, error }) is the real error.
-    if (typeof json.state === "string") return failedEditionResult(parsed, { stderr, exit });
+    return failedEditionResult(json, { stderr, exit });
   }
   // Every other case ignores stdout: the stderr tail, or nothing.
   const reason = outputTail(stderr, OUTPUT_TAIL_CHARS) || "no error text";
@@ -299,33 +344,54 @@ function setExecFileForTest(exec?: ExecFileFn): void {
   execFileImpl = exec ?? execFile;
 }
 
+/**
+ * Exit 0. stdout counts only when the whole stream is one JSON object; any
+ * other stdout is a failure whose text is the redacted stderr tail alone.
+ */
+function buildEditionExited(stdout: string, stderr: string): BuildStepResult {
+  const json = wholeStdoutObject(stdout);
+  if (json === null) {
+    const reason = outputTail(stderr, OUTPUT_TAIL_CHARS) || "no error text";
+    return {
+      ok: false,
+      phase: "build-edition",
+      error: phaseError("", "stdout was not one JSON object", reason),
+    };
+  }
+  // the machine can terminate in failed/cancelled WITHOUT the process
+  // crashing — a parseable JSON payload is not success; the state is.
+  if (json.state === "failed" || json.state === "cancelled") {
+    return failedEditionResult(json, { stderr });
+  }
+  return editionFromJson(json);
+}
+
+// Elapsed time comes from the monotonic clock: a wall-clock step during a run
+// must not turn a signal kill into a timeout, or the reverse.
+const monotonicNow = (): number => performance.now();
+
 async function runBuildEdition(
   exec: ExecFileFn = execFileImpl,
-  clock: () => number = Date.now,
+  clock: () => number = monotonicNow,
 ): Promise<BuildStepResult> {
   const started = clock();
+  let output: { stdout: string; stderr: string };
   try {
-    const { stdout, stderr } = await exec(
+    output = await exec(
       "bun",
       ["run", "src/cli/wiki.ts", "edition", "build", "--gmail", "--json"],
       { cwd: WIKI_CWD, timeout: COMMAND_TIMEOUT_MS },
     );
-    const parsed = parseEditionBuild(stdout);
-    // the machine can terminate in failed/cancelled WITHOUT the process
-    // crashing — a parseable JSON payload is not success; the state is.
-    if (parsed.state === "failed" || parsed.state === "cancelled") {
-      return failedEditionResult(parsed, { stderr });
-    }
-    return parsed;
   } catch (error) {
     return buildEditionFailure(error, COMMAND_TIMEOUT_MS, clock() - started);
   }
+  return buildEditionExited(output.stdout, output.stderr);
 }
 
 async function runBuildStatic(
   built: BuildStepResult,
   exec: ExecFileFn = execFileImpl,
-  clock: () => number = Date.now,
+  clock: () => number = monotonicNow,
 ): Promise<BuildStepResult> {
   const started = clock();
   try {
