@@ -57,6 +57,26 @@ const NEARBY_SECRET_PATTERN = new RegExp(
 
 const BEARER_PATTERN = /\b(Bearer\s+)([A-Za-z0-9._~+/-]{16,}=*)/gu;
 
+/**
+ * Credentials in a URL whose scheme the URL-credential rule above never
+ * starts on: one glued to a word by `_` (`DB_postgres://`), or one that starts
+ * with a digit, `+`, `.` or `-` (`9://`). Runs last, on text every other rule
+ * has already redacted, so the result is main's output with more masked and
+ * nothing revealed.
+ *
+ * It masks only `user:password`, keeping `scheme://` and the `@`: the URL
+ * keeps the same `/` segments, so `redactJoelMessage` still treats `//…` as a
+ * path and `http://…` as an address, and shows nothing it hid before. User
+ * and password stop at whitespace and quotes, so a match never crosses the
+ * closing quote of a quoted path. Quotes are the ASCII ones plus typographic
+ * ones: initial and final quote punctuation (`\p{Pi}`, `\p{Pf}`: “” ‘’ «» ‹›)
+ * and the low-9 openers `„` and `‚`, which Unicode files as open
+ * punctuation. Linear: a scheme-shaped run is tried once, from its first
+ * character.
+ */
+const MISSED_URL_CREDENTIAL_PATTERN =
+  /(?<![A-Za-z0-9+.-])([A-Za-z0-9+.-]+:\/\/)[^\s:/@'"`\p{Pi}\p{Pf}\u201A\u201E]+:[^\s@/'"`\p{Pi}\p{Pf}\u201A\u201E]{6,}(?=@)/gu;
+
 function looksLikeSecretValue(value: string): boolean {
   return !value.startsWith("[REDACTED") && /[A-Za-z]/u.test(value) && /[0-9]/u.test(value);
 }
@@ -71,5 +91,6 @@ export function redactSecrets(text: string): string {
     looksLikeSecretValue(value) ? `${prefix}${REDACTED_SECRET}` : match,
   );
   redacted = redacted.replace(NEARBY_SECRET_PATTERN, `$1${REDACTED_SECRET}`);
+  redacted = redacted.replace(MISSED_URL_CREDENTIAL_PATTERN, `$1${REDACTED_SECRET}`);
   return redacted;
 }
