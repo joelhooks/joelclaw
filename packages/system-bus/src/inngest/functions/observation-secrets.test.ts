@@ -94,6 +94,47 @@ describe("redactSecrets", () => {
       expect(performance.now() - started).toBeLessThan(500);
     }
   });
+
+  test("a 1 MB run of eyJ- word starts is scanned for a JWT in linear time", () => {
+    // Every `-eyJ` is a word-boundary start; the old rule rescanned the run
+    // from each one (36 s for the first line). Now each run is tried once.
+    const tail = ["", `.eyJ${alnum(9)}`, `.eyJ${alnum(9)}.`];
+    for (const end of tail) {
+      const line = `${"eyJ-".repeat(250_000)}${end}`;
+      const started = performance.now();
+      expect(redactSecrets(line)).toBe(line);
+      expect(performance.now() - started).toBeLessThan(250);
+    }
+  });
+
+  test("the JWT rule still masks from the same leftmost start and keeps the prefix", () => {
+    // The rule before the linear-time rewrite, for comparison.
+    const before = /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/gu;
+    const header = `eyJ${alnum(12)}`;
+    const payload = `eyJ${alnum(20)}`;
+    const signature = alnum(16);
+    const jwt = [header, payload, signature].join(".");
+    const cases = [
+      `cookie ${jwt}`,
+      `x-${jwt} trailing`,
+      `ab-eyJ-x-${jwt}`,
+      `eyJ${alnum(9)}-${jwt}`,
+      `pre_${jwt}`,
+      `${jwt}.${jwt}`,
+      `a.${jwt}`,
+      `${header}.${payload}`,
+      `${header}-.${payload}.${signature}`,
+      `eyJ${alnum(7)}.${payload}.${signature}`,
+      `${header}.${payload}.${alnum(7)}`,
+    ];
+    for (const input of cases) {
+      expect({ input, output: redactSecrets(input) }).toEqual({
+        input,
+        output: input.replace(before, REDACTED_SECRET),
+      });
+    }
+    expect(redactSecrets(`x-${jwt} trailing`)).toBe(`x-${REDACTED_SECRET} trailing`);
+  });
 });
 
 describe("observer capture paths mask planted keys", () => {
