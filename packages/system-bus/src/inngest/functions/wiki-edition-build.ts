@@ -151,7 +151,7 @@ const HOST = /(?<![\w/.-])(?:[a-z\d](?:[a-z\d-]*[a-z\d])?\.)+[a-z]{2,}\b/giu;
 const HOST_KEYWORD = /\b(host(?:name)?[=: ]+|ssh\s+)(?:[\w.-]+@)?[\w.-]+/giu;
 const HOST_FAILED = /\bon\s+[\w.-]+\s+(failed|unreachable|refused)\b/giu;
 const HOST_BEFORE_PATH = /(?<![\w.-])[\w.-]+:(?=\uE002)/gu;
-const TRAILING_PUNCTUATION = /[.,;:!?)\]]+$/u;
+const TRAILING_PUNCTUATION = ".,;:!?)]";
 // Basename markers: private-use code points, stripped from the input first.
 const MARK_OPEN = "\uE002";
 const MARK_CLOSE = "\uE003";
@@ -190,8 +190,12 @@ function redactBasename(basename: string): string {
 function redactLine(line: string): string {
   const basenames: string[] = [];
   const mark = (path: string): string => {
-    const punctuation = path.match(TRAILING_PUNCTUATION)?.[0] ?? "";
-    const parts = path.replace(TRAILING_PUNCTUATION, "").split(/[\\/]/u).filter(Boolean);
+    // One right-to-left trim: the same run as /[.,;:!?)\]]+$/u, without that
+    // pattern rescanning a long `!!!…!x` run from every `!`.
+    let end = path.length;
+    while (end > 0 && TRAILING_PUNCTUATION.includes(path[end - 1] ?? "")) end -= 1;
+    const punctuation = path.slice(end);
+    const parts = path.slice(0, end).split(/[\\/]/u).filter(Boolean);
     basenames.push(parts.at(-1) ?? "[path]");
     return `${MARK_OPEN}${basenames.length - 1}${MARK_CLOSE}${punctuation}`;
   };
@@ -207,9 +211,21 @@ function redactLine(line: string): string {
     .replace(HOST_FAILED, "on [host] $1")
     .replace(HOST_BEFORE_PATH, "[host]:")
     .replace(MARKED, (_, index: string) => redactBasename(basenames[Number(index)] ?? "[path]"))
-    .replace(/`/gu, "")
+    .replace(/`/gu, "");
+}
+
+/**
+ * Control characters go first, before any rule runs: removed afterwards, a
+ * BEL inside `10.0.\u00070.12` would hide the address from every rule and
+ * then rejoin it. Newlines and tabs stay.
+ */
+function dropControlChars(text: string): string {
+  return text
     .split("")
-    .filter((char) => char === "\t" || (char.charCodeAt(0) >= 32 && char.charCodeAt(0) !== 127))
+    .filter((char) => {
+      const code = char.charCodeAt(0);
+      return char === "\n" || char === "\t" || (code >= 32 && code !== 127);
+    })
     .join("");
 }
 
@@ -220,7 +236,7 @@ function redactLine(line: string): string {
  * like `wiki.ts` into `[host]`.
  */
 function redactFull(text: string): string {
-  return redactSecrets(text).split("\n").map(redactLine).join("\n");
+  return redactSecrets(dropControlChars(text)).split("\n").map(redactLine).join("\n");
 }
 
 /** Tail of an already redacted text, dropping a partial first line when one is close. */

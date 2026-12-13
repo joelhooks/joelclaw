@@ -696,6 +696,7 @@ describe("wiki edition build redaction, blind review round 1", () => {
       "host-a.example.net:/srv/x and 10.0.0.1:/var/y",
       "`code` with\u0007bell\u007fdel\ttab",
       "brain/projects/foo.svx (from wiki.ts) vite built in 41s",
+      "tail /var/log/host-a.example.net.log failed!!",
     ];
     for (const line of fixtures)
       expect({ line, out: redactFull(line) }).toEqual({
@@ -720,6 +721,53 @@ describe("wiki edition build redaction, blind review round 1", () => {
       redactFull(blob);
       expect(performance.now() - started).toBeLessThan(3_000);
     }
+  });
+});
+
+describe("wiki edition build redaction, blind review round 2", () => {
+  const { redactFull } = __wikiEditionBuildTestUtils;
+  const BEL = String.fromCharCode(7);
+
+  test("a control character inside an address cannot hide it from the rules", () => {
+    const stderr = [
+      `connect 10.0.${BEL}0.12:5432 refused`,
+      `mail joel@exa${BEL}mple.com bounced`,
+      `open /home/alice/joel@exa${BEL}mple.com-${BEL}1.log`,
+    ].join("\n");
+    for (const text of [
+      redactFull(stderr),
+      errorOf(buildEditionFailure(execRejection({ code: 1, stderr }))),
+      errorOf(buildStaticFailure(execRejection({ code: 1, stderr }))),
+    ]) {
+      for (const leak of ["10.0.0.12", "joel", "example.com", BEL])
+        expect(text).not.toContain(leak);
+      expect(text).toContain("connect [address]:5432 refused");
+      expect(text).toContain("mail [email] bounced");
+      // `example.com-1.log` is itself a domain shape, so the whole basename goes.
+      expect(text).toEndWith("open [email]");
+    }
+  });
+
+  test("a 1 MB path ending in a long punctuation run redacts in linear time", () => {
+    for (const line of [
+      `/home/alice/a/${"!".repeat(1_000_000)}x`,
+      `at /home/alice/b/${")".repeat(500_000)}y and /srv/c/${".".repeat(500_000)}z`,
+    ]) {
+      const started = performance.now();
+      const redacted = redactFull(line);
+      expect(performance.now() - started).toBeLessThan(500);
+      expect(redacted).not.toContain("/home");
+    }
+    // Trailing punctuation is still split off the basename and kept.
+    expect(redactFull("see /home/alice/c/wiki.ts:42!).")).toBe("see wiki.ts:42!).");
+  });
+
+  test("a host-shaped basename is kept, as redactJoelMessage keeps it", () => {
+    // Pinned current behaviour: the host rule would also eat `wiki.ts`, so
+    // basenames skip it. Only the directories are removed.
+    const line = "tail /var/log/host-a.example.net.log failed";
+    expect(redactFull(line)).toBe("tail host-a.example.net.log failed");
+    expect(redactFull(line)).toBe(joel.redactJoelMessage(line));
   });
 });
 
