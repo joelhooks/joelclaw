@@ -1,10 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import {
-  applySecretRules,
-  REDACTED_SECRET,
-  redactSecrets,
-  WORD_START_SECRET_RULES,
-} from "./observation-secrets";
+import { REDACTED_SECRET, redactSecrets } from "./observation-secrets";
 import { sanitizeObservationText, sanitizeObservationTranscript } from "./observation-sanitize";
 import { normalizeObservations } from "./observe-session-noted";
 import { mainRedactSecrets } from "./wiki-redaction-main.fixture";
@@ -72,14 +67,13 @@ describe("redactSecrets", () => {
     expect(redactSecrets(prose)).toBe(prose);
   });
 
-  test("masks credentials in a URL wherever the scheme run starts", () => {
+  test("masks credentials in a URL where the scheme starts with a letter at a word boundary", () => {
     const password = alnum(14);
     const login = ["admin", password].join(":");
     const cases = [
       [`dsn postgres://${login}@db:5432/app`, "dsn "],
-      [`--db-postgres://${login}@db`, ""],
-      [`9.postgres://${login}@db`, ""],
-      [`DB_postgres://${login}@db`, "DB_"],
+      [`--db-postgres://${login}@db`, "--"],
+      [`9.postgres://${login}@db`, "9."],
       [`url="mysql+pymysql://${login}@db"`, 'url="'],
     ] as const;
     for (const [input, kept] of cases) {
@@ -93,10 +87,21 @@ describe("redactSecrets", () => {
     expect(redactSecrets("see https://example.com/a.b-c")).toBe("see https://example.com/a.b-c");
   });
 
-  test("the word-start rules match main's redactSecrets exactly", () => {
-    // wiki-edition-build runs its path rules over this output, so it must be
-    // what main 85304a79 produced (frozen copy), credential starts included.
+  // The original rule needs a letter at a word boundary, so these stay. A
+  // wider rule changes a shared redactor: its own change, reviewed by the
+  // observations owner.
+  test.todo("known gap: credentials after `DB_postgres://` or `9://` are not masked", () => {
+    const password = alnum(14);
+    for (const scheme of ["DB_postgres", "9"]) {
+      expect(redactSecrets(`${scheme}://admin:${password}@db`)).not.toContain(password);
+    }
+  });
+
+  test("matches main's redactSecrets exactly, credential starts included", () => {
+    // Only linear-time rewrites, no new matches: a frozen copy of main
+    // 85304a79's redactSecrets gives the same output.
     const login = ["admin", alnum(14)].join(":");
+    const jwt = ["eyJ" + alnum(10), "eyJ" + alnum(12), alnum(10)].join(".");
     const pieces = [
       "",
       "a",
@@ -115,28 +120,22 @@ describe("redactSecrets", () => {
       "token=",
     ];
     const schemes = ["postgres", "9", "db+pg", "x.y", ""];
+    const inputs: string[] = [];
     for (const before of pieces) {
       for (const scheme of schemes) {
         for (const after of ["@db:5432/app", "'@db", "@"]) {
-          const input = `${before}${scheme}://${login}${after}`;
-          expect({ input, out: applySecretRules(input, WORD_START_SECRET_RULES) }).toEqual({
-            input,
-            out: mainRedactSecrets(input),
-          });
+          inputs.push(`${before}${scheme}://${login}${after}`);
         }
       }
+      for (const glue of ["", "-", "x-", "_", "eyJ-", "-eyJ-"])
+        inputs.push(`${before}${glue}${jwt} end`);
     }
-  });
-
-  test("the word-start rules scan a 1 MB run of dots or dashes in linear time", () => {
-    for (const line of [
-      "ab.".repeat(333_333),
-      `${"_a.".repeat(333_333)}://u:`,
-      `${"9.".repeat(500_000)}://u:${alnum(8)}@`,
-    ]) {
-      const started = performance.now();
-      applySecretRules(line, WORD_START_SECRET_RULES);
-      expect(performance.now() - started).toBeLessThan(500);
+    inputs.push(...Object.values(planted).map((secret) => `value ${secret} end`));
+    for (const input of inputs) {
+      expect({ input, out: redactSecrets(input) }).toEqual({
+        input,
+        out: mainRedactSecrets(input),
+      });
     }
   });
 
@@ -147,6 +146,7 @@ describe("redactSecrets", () => {
       "a-".repeat(500_000),
       "x+".repeat(500_000),
       `${"ab.".repeat(333_333)}://`,
+      `${"_a.".repeat(333_333)}://u:`,
     ]) {
       const started = performance.now();
       expect(redactSecrets(line)).toBe(line);

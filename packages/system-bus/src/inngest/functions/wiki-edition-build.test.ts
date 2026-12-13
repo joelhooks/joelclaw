@@ -2,6 +2,7 @@ import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import * as notification from "../../lib/notify-agent";
 import * as joel from "../../lib/notify-joel";
 import * as telemetry from "../../observability/emit";
+import { redactSecrets } from "./observation-secrets";
 import { __wikiEditionBuildTestUtils, wikiEditionBuild } from "./wiki-edition-build";
 import {
   mainRedactJoelMessage,
@@ -180,11 +181,23 @@ describe("wiki edition build keeps the real error from a rejected execFile", () 
       }),
     );
     if (result.ok) throw new Error("expected failure");
-    const cap = limits.FIELD_MAX_CHARS;
-    expect(result.state).toHaveLength(cap);
+    // Each field shows its own tail window, so one 5,000-character token is
+    // too long to show; the CLI error still comes through whole.
+    const tooLong = "[last line too long to show]";
+    expect(result.state).toBe(tooLong);
     expect(result.error).toBe(
-      `exit 1: failed${"s".repeat(cap - 6)} (phase ${"p".repeat(cap)}, edition ${"e".repeat(cap)}): the real short error`,
+      `exit 1: ${tooLong} (phase ${tooLong}, edition ${tooLong}): the real short error`,
     );
+    const words = buildEditionFailure(
+      execRejection({
+        code: 1,
+        stdout: JSON.stringify({ state: `failed ${"s ".repeat(2_500)}`, error: "x" }),
+      }),
+    );
+    if (words.ok) throw new Error("expected failure");
+    expect(words.state).toHaveLength(limits.FIELD_MAX_CHARS);
+    expect(words.error).toStartWith("exit 1: s s s");
+    expect(words.error).toEndWith(": x");
   });
 
   test("build-edition: JSON without a state, or JSON-looking stdout, never falls back to its raw tail", () => {
@@ -395,11 +408,11 @@ describe("wiki edition build keeps the real error from a rejected execFile", () 
     }
   });
 
-  test("a home path sitting right at the tail cut is redacted before slicing", () => {
+  test("a home path sitting right at the tail cut is never shown in part", () => {
     const path = "/home/joel/Code/client-project/src/file.ts";
-    // A raw last-1,500 cut would land inside the path, leaving "ient-project/src/file.ts".
-    const stderr = `${path} ${"y".repeat(1_475)}`;
-    expect(stderr.slice(-1_500)).toStartWith("ient-project/src/file.ts ");
+    // A raw last-1,400 cut would land inside the path, leaving "ient-project/src/file.ts".
+    const stderr = `${path} ${"yyy ".repeat(333)}${"y".repeat(43)}`;
+    expect(stderr.slice(-limits.REDACT_WINDOW)).toStartWith("ient-project/src/file.ts ");
     for (const text of [
       errorOf(buildEditionFailure(execRejection({ code: 1, stderr }))),
       errorOf(buildStaticFailure(execRejection({ code: 1, stderr }))),
@@ -410,14 +423,19 @@ describe("wiki edition build keeps the real error from a rejected execFile", () 
     }
   });
 
-  test("a single 1,500-character stderr line keeps its last characters", () => {
-    const line = `${"q".repeat(1_500 - "FAILED-AT-THE-END".length)}FAILED-AT-THE-END`;
-    expect(line).toHaveLength(1_500);
-    const edition = errorOf(buildEditionFailure(execRejection({ code: 1, stderr: line })));
-    expect(edition).toBe(`exit 1: ${line}`);
-    const staticError = errorOf(buildStaticFailure(execRejection({ code: 1, stderr: line })));
+  test("a single stderr line that fits the window is kept whole; one longer is cut at a token", () => {
+    const fits = `${"q".repeat(limits.REDACT_WINDOW - "FAILED-AT-THE-END".length)}FAILED-AT-THE-END`;
+    expect(fits).toHaveLength(limits.REDACT_WINDOW);
+    expect(errorOf(buildEditionFailure(execRejection({ code: 1, stderr: fits })))).toBe(
+      `exit 1: ${fits}`,
+    );
+    const staticError = errorOf(buildStaticFailure(execRejection({ code: 1, stderr: fits })));
     expect(staticError).toEndWith("FAILED-AT-THE-END");
-    // A 3,000-character line with a path past the old 1,500 cap: redacted, end kept.
+    const over = `q${fits}`;
+    expect(errorOf(buildEditionFailure(execRejection({ code: 1, stderr: over })))).toBe(
+      `exit 1: [last line too long to show]`,
+    );
+    // A 3,000-character line with a path past the window: redacted, end kept.
     const long = `${"w ".repeat(1_000)}at /home/joel/private/x.ts ${"v".repeat(900)}END`;
     const longError = errorOf(buildEditionFailure(execRejection({ code: 1, stderr: long })));
     expect(longError).toEndWith("END");
@@ -455,13 +473,13 @@ describe("wiki edition build keeps the real error from a rejected execFile", () 
       buildEditionFailure(
         execRejection({
           code: 1,
-          stdout: JSON.stringify({ state: "failed", error: "z".repeat(5_000) }),
+          stdout: JSON.stringify({ state: "failed", error: "zz ".repeat(1_700) }),
         }),
       ),
     );
     expect(jsonError.length).toBeLessThanOrEqual(limits.PHASE_ERROR_MAX_CHARS);
     // The detail leads, so the cap can never cut it.
-    expect(jsonError).toStartWith("exit 1: failed: zzz");
+    expect(jsonError).toStartWith("exit 1: failed: zz zz");
 
     const timedOutJson = errorOf(
       await runBuildEdition(
@@ -469,14 +487,14 @@ describe("wiki edition build keeps the real error from a rejected execFile", () 
           execRejection({
             killed: true,
             signal: "SIGTERM",
-            stdout: JSON.stringify({ state: "failed", error: "z".repeat(5_000) }),
+            stdout: JSON.stringify({ state: "failed", error: "zz ".repeat(1_700) }),
           }),
         ).exec,
         clockAfter(limits.COMMAND_TIMEOUT_MS),
       ),
     );
     expect(timedOutJson.length).toBeLessThanOrEqual(limits.PHASE_ERROR_MAX_CHARS);
-    expect(timedOutJson).toStartWith("timeout after 600s (600000ms, SIGTERM): failed: zzz");
+    expect(timedOutJson).toStartWith("timeout after 600s (600000ms, SIGTERM): failed: zz zz");
   });
 });
 
@@ -548,9 +566,9 @@ describe("wiki edition build follow-ups after the sixth review", () => {
     }
   });
 
-  test("a long path split for the redactor never leaves a private directory as a basename", () => {
-    // No whitespace in the first 1,400 characters, so the old splitter cut the
-    // path at its last `/` there and redacted `/home/.../client-secret-dir` alone.
+  test("a long path across the window start never leaves a private directory showing", () => {
+    // The window starts inside the path, so the path is dropped up to the
+    // first whitespace instead of being shown from the middle.
     const stderr = `at=/home/alice/Code/client-secret-dir/${"a".repeat(1_400)}/file.ts:7 failed`;
     for (const text of [
       errorOf(buildEditionFailure(execRejection({ code: 1, stderr }))),
@@ -558,13 +576,13 @@ describe("wiki edition build follow-ups after the sixth review", () => {
     ]) {
       expect(text).not.toContain("client-secret-dir");
       expect(text).not.toContain("/home");
-      expect(text).toEndWith("at=file.ts:7 failed");
+      expect(text).toEndWith("failed");
     }
-    // Many paths in one long line: each keeps only its basename.
+    // Many paths in one long line: each shown path keeps only its basename.
     const many = Array.from({ length: 80 }, (_, i) => `/srv/private-${i}/page-${i}.svx`).join(" ");
     const manyError = errorOf(buildEditionFailure(execRejection({ code: 1, stderr: many })));
     expect(manyError).not.toContain("private-");
-    expect(manyError).toContain("page-0.svx page-1.svx");
+    expect(manyError).not.toContain("/srv");
     expect(manyError).toEndWith("page-78.svx page-79.svx");
     // Project-relative paths stay: they name the failing wiki page, not the machine.
     const relative = errorOf(
@@ -622,460 +640,176 @@ describe("wiki edition build follow-ups after the sixth review", () => {
   });
 });
 
-describe("wiki edition build redaction, blind review round 1", () => {
-  const { redactFull } = __wikiEditionBuildTestUtils;
-  const MARK_OPEN = String.fromCharCode(0xe002);
-  const MARK_CLOSE = String.fromCharCode(0xe003);
-
-  test("a kept basename has its email address, token and IP redacted", () => {
-    const stderr = [
-      `open failed: /home/alice/secret/joel@example.com-${FAKE_GITHUB_TOKEN}.log`,
-      "rotate failed: /var/log/hosts/10.0.0.7.log",
-    ].join("\n");
-    for (const text of [
-      errorOf(buildEditionFailure(execRejection({ code: 1, stderr }))),
-      errorOf(buildStaticFailure(execRejection({ code: 1, stderr }))),
-    ]) {
-      for (const leak of ["joel@", "example.com", FAKE_GITHUB_TOKEN, "/Users", "10.0.0.7"])
-        expect(text).not.toContain(leak);
-      expect(text).toContain("open failed: [email]-[REDACTED].log");
-      expect(text).toEndWith("rotate failed: [address].log");
-    }
-  });
-
-  test("an address straddling the old 1,400-character cut is redacted whole", () => {
-    const pad = (n: number) => "w".repeat(n);
-    const cases = [
-      // "exampl|e.com": the old hard cut fell inside the domain.
-      {
-        line: `${pad(1_388)}=joel@example.com;end`,
-        leaks: ["joel", "exampl"],
-        kept: "[email];end",
-      },
-      // "10.20|.30.40": neither half looked like an IPv4 address.
-      { line: `${pad(1_394)}=10.20.30.40;end`, leaks: ["10.20", "30.40"], kept: "=[address];end" },
-      // "ssh |host-a": the old whitespace cut separated ssh from its host.
-      { line: `${pad(1_395)} ssh host-a end`, leaks: ["host-a"], kept: " ssh [host] end" },
-    ];
-    for (const { line, leaks, kept } of cases) {
-      expect(line.length).toBeGreaterThan(1_400);
-      for (const text of [
-        errorOf(buildEditionFailure(execRejection({ code: 1, stderr: line }))),
-        errorOf(buildStaticFailure(execRejection({ code: 1, stderr: line }))),
-      ]) {
-        for (const leak of leaks) expect(text).not.toContain(leak);
-        expect(text).toEndWith(kept);
-      }
-    }
-  });
-
-  test("a line far past the cut keeps every basename and no marker", () => {
-    // 400 paths: well over 1,400 characters even after masking, with markers
-    // on both sides of the old cut. A marker-shaped sequence in the input is
-    // stripped, never resolved to a basename.
-    const paths = Array.from({ length: 400 }, (_, i) => `/home/alice/p${i}/f${i}.ts`);
-    const line = `${MARK_OPEN}3${MARK_CLOSE} ${paths.join(" ")}`;
-    const redacted = redactFull(line);
-    expect(redacted).toBe(`3 ${paths.map((_, i) => `f${i}.ts`).join(" ")}`);
-    expect(redacted.length).toBeGreaterThan(1_400);
-    for (const marker of [MARK_OPEN, MARK_CLOSE]) expect(redacted).not.toContain(marker);
-    const tail = errorOf(buildEditionFailure(execRejection({ code: 1, stderr: line })));
-    expect(tail).toEndWith("f398.ts f399.ts");
-    expect(tail).not.toContain("/home");
-  });
-
-  test("the one-pass redactor matches main's frozen pipeline on short lines", () => {
-    // Guards drift against main 85304a79's own redactSecrets and
-    // redactJoelMessage (a frozen copy), not the candidate's redactSecrets.
-    const fixtures = [
-      "at /home/alice/Code/joelclaw-wiki/src/cli/wiki.ts:42",
-      "open 'C:\\Users\\joel\\x.txt' failed",
-      "see ~/Code/x/y.md, then ./a/b.ts and ../c/d.ts.",
-      '"/srv/with space/file.txt" missing',
-      "fetch https://example.com/a?b=c failed",
-      "connect 10.0.0.12:5432 refused",
-      "listen [fe80::1%eth0]:80 and ::1 and 2001:db8::7",
-      "time 12:30:45 abc:def deadbeef",
-      "host=host-a hostname: host-b ssh alice@host-c",
-      "on host-d failed; on host-e unreachable",
-      "host-a.example.net:/srv/x and 10.0.0.1:/var/y",
-      "`code` with\u0007bell\u007fdel\ttab",
-      "brain/projects/foo.svx (from wiki.ts) vite built in 41s",
-      "tail /var/log/host-a.example.net.log failed!!",
-    ];
-    for (const line of fixtures) {
-      // The frozen copy still matches the live redactJoelMessage, which this
-      // branch leaves unchanged.
-      expect(mainRedactJoelMessage(line)).toBe(joel.redactJoelMessage(line));
-      expect({ line, out: redactFull(line) }).toEqual({
-        line,
-        out: mainRedactJoelMessage(mainRedactSecrets(line)),
-      });
-    }
-  });
-
-  test("a 1 MB line redacts in linear time", () => {
-    // Shapes that made the unanchored IPv6, email and host-before-path rules
-    // quadratic (minutes per MB). Long runs of dots or dashes are left out:
-    // redactSecrets' scheme://user:pass@ pattern is quadratic on them, a
-    // separate issue outside this file.
-    for (const blob of [
-      "a1".repeat(500_000),
-      "q".repeat(1_000_000),
-      "x@".repeat(500_000),
-      "a:".repeat(500_000),
-      "x=1;".repeat(250_000),
-    ]) {
-      const started = performance.now();
-      redactFull(blob);
-      expect(performance.now() - started).toBeLessThan(3_000);
-    }
-  });
-});
-
-describe("wiki edition build redaction, blind review round 2", () => {
-  const { redactFull } = __wikiEditionBuildTestUtils;
-  const BEL = String.fromCharCode(7);
-
-  test("a control character inside an address cannot hide it from the rules", () => {
-    const stderr = [
-      `connect 10.0.${BEL}0.12:5432 refused`,
-      `mail joel@exa${BEL}mple.com bounced`,
-      `open /home/alice/joel@exa${BEL}mple.com-${BEL}1.log`,
-    ].join("\n");
-    for (const text of [
-      redactFull(stderr),
-      errorOf(buildEditionFailure(execRejection({ code: 1, stderr }))),
-      errorOf(buildStaticFailure(execRejection({ code: 1, stderr }))),
-    ]) {
-      for (const leak of ["10.0.0.12", "joel", "example.com", BEL])
-        expect(text).not.toContain(leak);
-      expect(text).toContain("connect [address]:5432 refused");
-      expect(text).toContain("mail [email] bounced");
-      // `example.com-1.log` is itself a domain shape, so the whole basename goes.
-      expect(text).toEndWith("open [email]");
-    }
-  });
-
-  test("a 1 MB path ending in a long punctuation run redacts in linear time", () => {
-    for (const line of [
-      `/home/alice/a/${"!".repeat(1_000_000)}x`,
-      `at /home/alice/b/${")".repeat(500_000)}y and /srv/c/${".".repeat(500_000)}z`,
-    ]) {
-      const started = performance.now();
-      const redacted = redactFull(line);
-      expect(performance.now() - started).toBeLessThan(500);
-      expect(redacted).not.toContain("/home");
-    }
-    // Trailing punctuation is still split off the basename and kept.
-    expect(redactFull("see /home/alice/c/wiki.ts:42!).")).toBe("see wiki.ts:42!).");
-  });
-
-  test("a host-shaped basename is kept, as redactJoelMessage keeps it", () => {
-    // Pinned current behaviour: the host rule would also eat `wiki.ts`, so
-    // basenames skip it. Only the directories are removed.
-    const line = "tail /var/log/host-a.example.net.log failed";
-    expect(redactFull(line)).toBe("tail host-a.example.net.log failed");
-    expect(redactFull(line)).toBe(joel.redactJoelMessage(line));
-  });
-});
-
-describe("wiki edition build redaction, round 3", () => {
-  const { redactFull } = __wikiEditionBuildTestUtils;
-  const joiners = {
-    backtick: "`",
-    "U+E000": String.fromCharCode(0xe000),
-    "U+E001": String.fromCharCode(0xe001),
-    "zero-width space": String.fromCharCode(0x200b),
-  };
-
-  // One test per character and address shape, so each fails on its own.
-  const shapes = [
-    [
-      "email local part",
-      (j: string) => `mail joel${j}@example.com bounced`,
-      "mail [email] bounced",
-    ],
-    ["email domain", (j: string) => `mail joel@exa${j}mple.com bounced`, "mail [email] bounced"],
-    ["IPv4", (j: string) => `connect 10.0${j}.0.12 refused`, "connect [address] refused"],
-    [
-      "IPv4 with port",
-      (j: string) => `connect 10.0.0${j}.12:5432 refused`,
-      "connect [address]:5432 refused",
-    ],
-  ] as const;
-  for (const [name, joiner] of Object.entries(joiners)) {
-    for (const [shape, line, expected] of shapes) {
-      test(`a ${name} inside an ${shape} cannot hide it`, () => {
-        const stderr = line(joiner);
-        expect(redactFull(stderr)).toBe(expected);
-        expect(errorOf(buildEditionFailure(execRejection({ code: 1, stderr })))).toBe(
-          `exit 1: ${expected}`,
-        );
-        expect(errorOf(buildStaticFailure(execRejection({ code: 1, stderr })))).toBe(
-          `exit 1: stderr:\n${expected}`,
-        );
-      });
-    }
-  }
-
-  test("restoring a basename cannot rebuild an address around it", () => {
-    // The quoted path's basename is `0`; put back between `10.` and `.0.12`
-    // after the rules ran, it used to rebuild the address.
-    expect(redactFull("connect 10.'/a/0'.0.12 refused")).toBe("connect [address] refused");
-    expect(redactFull("mail joel'/a/x'@example.com")).not.toContain("example.com");
-  });
-
-  test("our own markers and backtick-quoted paths stay handled", () => {
-    // Regression guards; these already held before this round.
-    for (const marker of [String.fromCharCode(0xe002), String.fromCharCode(0xe003)]) {
-      expect(redactFull(`connect 10.0${marker}.0.12 refused`)).toBe("connect [address] refused");
-      expect(redactFull(`${marker}0${marker} /home/alice/a/b.ts`)).toBe("0 b.ts");
-    }
-    expect(redactFull("see `/home/alice/x/y.ts` for details")).toBe("see y.ts for details");
-  });
-});
-
-describe("wiki edition build redaction, round 4", () => {
-  const { redactFull } = __wikiEditionBuildTestUtils;
-  /** Main 85304a79's redaction of one short line (frozen copy): redactSecrets, then redactJoelMessage. */
-  const mainRedact = (line: string) => mainRedactJoelMessage(mainRedactSecrets(line));
-  // Built from pieces so no key shape sits in source.
-  const ACCESS_KEY_ID = ["AK", "IA", "QZ7MP2LX", "9TK4WB8R"].join("");
-  const LONG_ZONE = "eth".repeat(40);
-  const BEL = String.fromCharCode(7);
+describe("wiki edition build receipt window", () => {
+  const { tailForReceipt, redactForReceipt } = __wikiEditionBuildTestUtils;
+  const TOO_LONG = "[last line too long to show]";
+  // Built from pieces so no key armor line sits in source.
+  const armor = (kind: "BEGIN" | "END", glue = "") =>
+    ["-----", kind, " PRIVATE KEY", glue, "-----"].join("");
   const both = (stderr: string) => [
-    redactFull(stderr),
     errorOf(buildEditionFailure(execRejection({ code: 1, stderr }))),
     errorOf(buildStaticFailure(execRejection({ code: 1, stderr }))),
   ];
 
-  test("item 1: a backtick-quoted path with a space keeps only its basename", () => {
-    const stderr = "see `/home/alice/Private Client/draft.ts` now";
-    expect(mainRedact(stderr)).toBe("see draft.ts now");
+  test("a window that starts mid-line drops that partial line", () => {
+    const stderr = `${"private-head-token ".repeat(80)}\nsecond line\nerror: build failed`;
+    expect(stderr.length).toBeGreaterThan(limits.REDACT_WINDOW);
+    expect(tailForReceipt(stderr)).toBe("second line\nerror: build failed");
+    expect(errorOf(buildEditionFailure(execRejection({ code: 1, stderr })))).toBe(
+      "exit 1: second line\nerror: build failed",
+    );
+    // A window that starts right after a newline keeps its first line whole.
+    const whole = `dropped\n${"k".repeat(limits.REDACT_WINDOW)}`;
+    expect(tailForReceipt(whole)).toBe("k".repeat(limits.REDACT_WINDOW));
+  });
+
+  test("inside one long line the window starts after the first whitespace", () => {
+    const stderr = `${"a".repeat(100)} ${"midtoken".repeat(200)} tail words END`;
+    expect(tailForReceipt(stderr)).toBe("tail words END");
     for (const text of both(stderr)) {
-      for (const leak of ["/home", "alice", "Private", "Client"]) expect(text).not.toContain(leak);
-      expect(text).toEndWith("see draft.ts now");
+      expect(text).toMatch(/(?:: |\n)tail words END$/u);
+      expect(text).not.toContain("midtoken");
     }
   });
 
-  test("item 2: a joiner after an access key ID still ends it for the secret rule", () => {
-    const stderr = `id ${ACCESS_KEY_ID}\`x`;
-    expect(mainRedact(stderr)).toBe("id [REDACTED]x");
-    for (const text of both(stderr)) {
-      expect(text).not.toContain(ACCESS_KEY_ID);
-      expect(text).toEndWith("id [REDACTED]x");
+  test("one long line with no whitespace in the window gives the omitted marker", () => {
+    for (const stderr of [
+      "q".repeat(3_000),
+      `/home/alice/Code/client-secret-dir/${"a".repeat(1_500)}/file.ts:7`,
+    ]) {
+      expect(tailForReceipt(stderr)).toBe(TOO_LONG);
+      expect(errorOf(buildEditionFailure(execRejection({ code: 1, stderr })))).toBe(
+        `exit 1: ${TOO_LONG}`,
+      );
+      expect(errorOf(buildStaticFailure(execRejection({ code: 1, stderr })))).toBe(
+        `exit 1: stderr:\n${TOO_LONG}`,
+      );
     }
   });
 
-  test("item 4: an IPv6 address whose zone runs past 100 characters is redacted", () => {
-    const stderr = `listen [fe80::1%${LONG_ZONE}]:80`;
-    expect(stderr.length).toBeGreaterThan(100);
-    expect(mainRedact(stderr)).toBe("listen [address]:80");
+  test("a window that starts inside a private key's body cannot show it", () => {
+    // Secrets are masked over the whole stream before the window is taken:
+    // the window alone has no BEGIN line, so the key rule would miss it.
+    const body = Array.from(
+      { length: 30 },
+      (_, i) => `MIIE${String(i).padStart(2, "0")}${"Qx7v".repeat(15)}`,
+    );
+    const stderr = [armor("BEGIN"), ...body, armor("END"), "error: signing failed"].join("\n");
+    expect(stderr.length).toBeGreaterThan(limits.REDACT_WINDOW);
+    // The raw window alone has no BEGIN line, so the key rule misses it.
+    expect(mainRedactStream(stderr.slice(-limits.REDACT_WINDOW))).toContain(body.at(-1) ?? "");
     for (const text of both(stderr)) {
-      expect(text).not.toContain("fe80");
-      expect(text).toEndWith("listen [address]:80");
+      for (const line of body) expect(text).not.toContain(line.slice(6));
+      expect(text).toEndWith("error: signing failed");
     }
   });
 
-  test("item 5: a restored basename cannot assemble an access key ID", () => {
-    // The quoted path's basename is the middle of the key; put back between
-    // the two halves after the secret passes, it used to rebuild the key.
-    const stderr = `id ${ACCESS_KEY_ID.slice(0, 10)}'/tmp/${ACCESS_KEY_ID.slice(10, 14)}'${ACCESS_KEY_ID.slice(14)} x`;
+  test("a window never starts inside a private key whose BEGIN line a backtick broke", () => {
+    // redactSecrets misses the broken BEGIN line; main hid the key only in its
+    // last pass, after redactJoelMessage dropped the backtick, with that line in
+    // view. The window skips to after the key's END line.
+    const body = Array.from(
+      { length: 30 },
+      (_, i) => `MIIE${String(i).padStart(2, "0")}${"Qx7v".repeat(15)}`,
+    );
+    const stderr = [armor("BEGIN", "`"), ...body, armor("END"), "error: signing failed"].join("\n");
+    expect(mainRedactStream(stderr)).not.toContain(body.at(-1) ?? "");
     for (const text of both(stderr)) {
-      expect(text).not.toContain(ACCESS_KEY_ID);
-      expect(text).toEndWith("id [REDACTED] x");
+      for (const line of body) expect(text).not.toContain(line.slice(6));
+      expect(text).toEndWith("error: signing failed");
+    }
+    // With no END line, or one a kept character (a soft hyphen) broke, main's
+    // key rule hid everything to the end; nothing after the BEGIN line shows.
+    const open = stderr.split("\n").slice(0, -2).join("\n");
+    expect(tailForReceipt(open)).toBe(TOO_LONG);
+    const brokenEnd = stderr.replace(armor("END"), armor("END", "\u00ad"));
+    expect(mainRedactStream(brokenEnd)).not.toContain("signing failed");
+    for (const text of both(brokenEnd)) {
+      expect(text).not.toContain("Qx7v");
+      expect(text).not.toContain("signing failed");
     }
   });
 
-  test("joiners stay boundaries for the rules main ran with them in place", () => {
-    // Removed first, the joiner glued each value to its neighbour and no
-    // rule matched: the address, the whole home path and the host showed.
-    expect(redactFull("a`10.0.0.12 and 10.0.0.12`a")).toBe("a[address] and [address]a");
-    expect(redactFull(`x${BEL}/home/alice/q.ts`)).toBe("xq.ts");
-    expect(redactFull("x`host=build-a")).toBe("xhost=[host]");
+  test("the composed cap drops only the end, after every redaction ran", () => {
+    const code = `${"c".repeat(2_500)} ${FAKE_GITHUB_TOKEN}`;
+    for (const text of [
+      errorOf(buildEditionFailure(execRejection({ code, stderr: "boom" }))),
+      errorOf(buildStaticFailure(execRejection({ code, stderr: "boom" }))),
+    ]) {
+      expect(text).toHaveLength(limits.PHASE_ERROR_MAX_CHARS);
+      expect(text).toStartWith(`error ${"c".repeat(100)}`);
+      expect(text).not.toContain(FAKE_GITHUB_TOKEN.slice(4));
+    }
+    // A long CLI error keeps its end, under the cap with the detail first.
+    const error = errorOf(
+      buildEditionFailure(
+        execRejection({
+          code: 1,
+          stdout: JSON.stringify({
+            state: "failed",
+            error: `${"noise ".repeat(900)}at /home/alice/x.ts END`,
+          }),
+        }),
+      ),
+    );
+    expect(error.length).toBeLessThanOrEqual(limits.PHASE_ERROR_MAX_CHARS);
+    expect(error).toStartWith("exit 1: failed: noise");
+    expect(error).toEndWith("at x.ts END");
   });
 
-  test("a joined value cannot swallow the start of a path main redacted", () => {
-    // Joined, the zone `eth0C` takes the `C` of `C:\`; the path is hidden
-    // with the address rather than left without its drive letter.
-    const stderr = `ip fe80::1%eth0${BEL}C:\\Users\\bob\\x.txt`;
-    expect(mainRedact(stderr)).toBe("ip [address]x.txt");
-    for (const text of both(stderr)) {
-      for (const leak of ["Users", "bob", "fe80"]) expect(text).not.toContain(leak);
+  test("a 1 MB stream is redacted in linear time", () => {
+    // Secrets run over the whole stream; redactJoelMessage only sees the window.
+    for (const blob of [
+      "a1".repeat(500_000),
+      "x@".repeat(500_000),
+      "a:".repeat(500_000),
+      `/home/alice/a/${"!".repeat(1_000_000)}x`,
+      `at /home/alice/b/${")".repeat(500_000)}y and /srv/c/${".".repeat(500_000)}z`,
+      "line of build noise /home/alice/x.ts\n".repeat(30_000),
+    ]) {
+      const started = performance.now();
+      for (const text of both(blob)) expect(text).not.toContain("/home");
+      expect(performance.now() - started).toBeLessThan(1_000);
     }
   });
 
-  test("a bare path through a quoted path's marker keeps the inner basename hidden, as main did", () => {
-    // Main restored markers in one pass, so the inner `r.ts` never came back.
-    const line = "./x/y.ts'/home/alice/p q/r.ts'tail";
-    expect(mainRedactStream(line)).not.toContain("r.ts");
-    expect(redactFull(line)).toBe("y.ts[path]tail");
-    expect(redactFull(`${line}${BEL}`)).toBe("y.ts[path]tail");
+  test("the frozen fixture is still main's: same output as the live redactors", () => {
+    // The live redactJoelMessage is unchanged since main 85304a79, and
+    // redactSecrets only gained linear-time rewrites with the same output. If
+    // either drifts, the corpus below stops measuring against main.
+    for (const line of [
+      "at /home/alice/Code/joelclaw-wiki/src/cli/wiki.ts:42",
+      "open 'C:\\Users\\bob\\x.txt' failed",
+      "see ~/Code/x/y.md, then ./a/b.ts and ../c/d.ts.",
+      "fetch https://example.com/a?b=c failed",
+      "listen [fe80::1%eth0]:80 and ::1 and 2001:db8::7",
+      "host=host-a hostname: host-b ssh alice@host-c",
+      "on host-d failed; on host-e unreachable",
+      "`code` with\u0007bell\u007fdel\ttab",
+      `dsn postgres://admin:${"Qx7v".repeat(4)}@db:5432/app and x-${FAKE_BEARER}`,
+    ]) {
+      expect(mainRedactJoelMessage(line)).toBe(joel.redactJoelMessage(line));
+      expect(mainRedactSecrets(line)).toBe(redactSecrets(line));
+      expect(redactForReceipt(line)).toBe(mainRedactJoelMessage(mainRedactSecrets(line)).trim());
+    }
   });
-});
 
-describe("wiki edition build redaction, round 5", () => {
-  const { redactFull } = __wikiEditionBuildTestUtils;
   const BEL = String.fromCharCode(7);
   const NUL = String.fromCharCode(0);
   const ZWSP = String.fromCharCode(0x200b);
-  const SOFT_HYPHEN = String.fromCharCode(0xad);
   const PRIVATE_USE = String.fromCharCode(0xe000);
   // Built from pieces so no key shape sits in source.
   const ACCESS_KEY_ID = ["AK", "IA", "QZ7MP2LX", "9TK4WB8R"].join("");
   const LONG_ZONE = "eth".repeat(40);
-  const both = (stderr: string) => [
-    redactFull(stderr),
-    errorOf(buildEditionFailure(execRejection({ code: 1, stderr }))),
-    errorOf(buildStaticFailure(execRejection({ code: 1, stderr }))),
-  ];
   /** What a reader sees: joiners and control characters gone. */
   const seen = (text: string) => text.replace(/[\p{Cc}\p{Cf}\p{Co}`]/gu, "");
   const LABELS = /\[(?:REDACTED|address|host|email|path)\]/gu;
 
-  test("item 1: a URL credential cannot take a path's closing quote", () => {
-    // The wider credential rule (any run start, here `9://`) used to run
-    // before the path rules and swallow the closing `'`, so the quoted path
-    // fell apart and showed `Private Client`. The path rules now see main's
-    // secrets output; the wider rule's span is hidden after them.
-    const stderr = "see '/home/Private Client/draft 9://u:abcdefgh'@tail";
-    expect(mainRedactStream(stderr)).toBe("see u:abcdefgh@tail");
-    for (const text of both(stderr)) {
-      for (const leak of ["/home", "Private", "Client", "draft", "abcdefgh"])
-        expect(text).not.toContain(leak);
-      expect(text).toEndWith("see [REDACTED]tail");
-    }
-  });
-
-  test("item 1: the wider credential rule cannot change what the URL, path or key rules see", () => {
-    const cases = [
-      // `x_https`: main's URL rule hid the whole URL; replacing the
-      // credential first took its scheme and left `private-dir` showing.
-      ["x_https://u:secret1@example.com/private-dir/file", ["private", "example", "secret1"]],
-      // `password=` took the whole value on main; a credential label in
-      // front of it is not a secret value, so `hostx` showed.
-      ["password=9://u:abcdefgh@hostx", ["hostx", "abcdefgh"]],
-    ] as const;
-    for (const [stderr, leaks] of cases) {
-      for (const leak of leaks) expect(seen(mainRedactStream(stderr))).not.toContain(leak);
-      for (const text of both(stderr)) for (const leak of leaks) expect(text).not.toContain(leak);
-    }
-  });
-
-  test("item 1: the wider rule still hides credentials main's rule missed", () => {
-    for (const stderr of [
-      "connect DB_postgres://dbuser:abcdefgh@host-a/app failed",
-      "connect 9://dbuser:pa'ssword9@host-a failed",
-    ]) {
-      for (const text of both(stderr)) {
-        expect(text).not.toContain("dbuser");
-        expect(text).not.toContain("ssword9");
-        expect(text).not.toContain("abcdefgh");
-      }
-    }
-  });
-
-  // Item 2: a joiner between a key and its value. Each shape on its own, so
-  // each fails on its own; the whole match is hidden, key and joiner too.
-  const keyed = [
-    ["host= BEL value", `host=${BEL}build-a`, "build-a"],
-    ["a joiner inside the key", `ho${BEL}st=build-a`, "build-a"],
-    ["hostname: ZWSP value", `hostname:${ZWSP}host-b`, "host-b"],
-    ["ssh BEL host", `ssh ${BEL}host-c`, "host-c"],
-    ["ssh BEL user@host", `ssh ${BEL}alice@host-c`, "host-c"],
-    ["on BEL host failed", `on ${BEL}host-d failed`, "host-d"],
-    ["on host BEL failed", `on host-d${BEL} failed`, "host-d"],
-    ["on host fai-BEL-led", `on host-d fai${BEL}led`, "host-d"],
-  ] as const;
-  for (const [name, stderr, host] of keyed) {
-    test(`item 2: ${name} hides the host`, () => {
-      for (const text of both(stderr)) {
-        expect(text).not.toContain(host);
-        expect(text).not.toContain(BEL);
-        expect(text).toEndWith("[host]");
-      }
-    });
-  }
-
-  test("main's last secrets pass is replayed before masks remove its key", () => {
-    // Main's phaseError ran redactSecrets over text with the backticks
-    // gone, so `Bearer` met its value again. The joined `ssh` match takes
-    // `Bearer` into its own mask; the replayed pass still hides the value.
-    const bearer = ["Bearer ", "k7Lmk7", "`", "Lmk7Lmk7Lmk7Lm"].join("");
-    const stderr = `ssh alice@host-c\`${bearer}`;
-    expect(mainRedactStream(stderr)).toBe("ssh [host]Bearer [REDACTED]");
-    for (const text of both(stderr)) {
-      expect(text).not.toContain("k7Lm");
-      expect(text).not.toContain("host-c");
-    }
-  });
-
-  test("an email rule cannot take the verb `on <host> failed` needs", () => {
-    const stderr = "on build-z unreachable@host-z.example.com:/srv/x";
-    expect(mainRedactStream(stderr)).toBe("on [host] unreachable@[host]:x");
-    for (const text of both(stderr)) {
-      for (const leak of ["build-z", "example"]) expect(text).not.toContain(leak);
-      expect(text).toEndWith("on [host] unreachable@[host]:x");
-    }
-  });
-
-  test("cutting a path after a label cannot take a key word main's last secrets pass used", () => {
-    // Main left this Windows path alone (a word character before it), so
-    // `Secretdir` stayed and its last secrets pass took `Secret` as a key
-    // word. Cutting the path after `[email]` to its basename before that
-    // pass would remove the word and show the value.
-    const value = "ab12".repeat(9);
-    const stderr = `joel@example.com/C:\\Users\\bob\\Secretdir\\x.txt_~/Code/proj/inner/y.mdkey ${value}`;
-    expect(mainRedactStream(stderr)).not.toContain(value);
-    for (const text of both(stderr)) {
-      for (const leak of [value, "joel", "example"]) expect(text).not.toContain(leak);
-    }
-  });
-
-  test("a secret a joiner split, or a path a joiner broke, is hidden whole", () => {
-    // d9c1b606 hid these by removing joiners first; the rules with joiners in
-    // place do not see them, so the joined text is checked as well.
-    const cases = [
-      [`key ab12ab12ab12ab12${BEL}ab12ab12ab12ab12ab12 end`, ["ab12ab12"]],
-      ["open C:\\U`sers\\bob\\Secretdir\\x.txt", ["Users", "bob", "Secretdir"]],
-      ["open ~/Code/pro`j/inner/y.md", ["Code", "inner", "proj"]],
-      [`see '${SOFT_HYPHEN}/home/alice/Private Clie${BEL}nt/draft.ts'`, ["alice", "Private"]],
-      [`x/host-z.example.com${ZWSP}:/srv/mountdir`, ["example"]],
-    ] as const;
-    for (const [stderr, leaks] of cases) {
-      for (const text of both(stderr)) for (const leak of leaks) expect(text).not.toContain(leak);
-    }
-  });
-
-  test("a path that starts after a label keeps only its basename", () => {
-    // After `[address]` (or a secret's label), `/private-dir/file` starts a
-    // path; main saw `10.0.0.12/...`, a word character before the slash.
-    const stderr = "connect postgres://u:abcdefgh@10.0.0.12/private-dir/file now";
-    for (const text of both(stderr)) {
-      expect(text).not.toContain("private-dir");
-      expect(text).toEndWith("connect [REDACTED][address]file now");
-    }
-    const split = `${ACCESS_KEY_ID.slice(0, 6)}${BEL}${ACCESS_KEY_ID.slice(6)}//home/alice/notes.md`;
-    for (const text of both(split)) {
-      for (const leak of ["home", "alice", ACCESS_KEY_ID.slice(6)])
-        expect(text).not.toContain(leak);
-      expect(text).toEndWith("[REDACTED]notes.md");
-    }
-  });
-
-  test("a redactJoelMessage marker in the input is hidden as main hid it", () => {
-    // Main restored `<U+E000>6<U+E001>` as an unknown basename; dropping the
-    // private-use characters instead rejoined the address around the 6.
-    const stderr = `ip 192.1${PRIVATE_USE}6${String.fromCharCode(0xe001)}8.4.40${BEL}token`;
-    for (const text of both(stderr)) expect(text).not.toContain("192.168.4.40");
-  });
-
-  test("corpus: every string main's frozen pipeline hides is absent from the new output", () => {
-    // Every earlier round's cases plus this round's. For each input, the
-    // words and addresses main 85304a79 (frozen copy, its final phaseError
-    // secrets pass included) did not show must not show now. Explicit lists
-    // name what each case is about; they must be hidden by main too.
+  test("corpus: every string main's frozen pipeline hides in the window is absent from the receipt", () => {
+    // Every review round's cases. For each input, the words and addresses
+    // main 85304a79 (frozen copy, its final phaseError secrets pass included)
+    // does not show for the same tail window must not show in the receipt.
+    // Explicit lists name what each case is about; main hides them too.
     const corpus: readonly (readonly [string, readonly string[]])[] = [
       // Round 5.
       ["see '/home/Private Client/draft 9://u:abcdefgh'@tail", ["Private", "Client", "draft"]],
@@ -1153,16 +887,18 @@ describe("wiki edition build redaction, round 5", () => {
       ["host-a.example.net:/srv/x and 10.0.0.1:/var/y", ["example", "srv", "10.0.0.1", "var"]],
     ];
     for (const [line, named] of corpus) {
-      const main = seen(mainRedactStream(line)).replace(LABELS, " ");
-      const now = seen(redactFull(line)).replace(LABELS, " ");
+      const main = seen(mainRedactStream(tailForReceipt(line))).replace(LABELS, " ");
       const words = new Set(
         [...seen(line).matchAll(/[A-Za-z0-9]{3,}|\d{1,3}(?:\.\d{1,3}){3}/gu)].map((m) => m[0]),
       );
       for (const value of named) {
         expect({ line, value, main: main.includes(value) }).toEqual({ line, value, main: false });
       }
-      for (const value of [...words, ...named].filter((word) => !main.includes(word))) {
-        expect({ line, value, now: now.includes(value) }).toEqual({ line, value, now: false });
+      for (const receipt of both(line)) {
+        const now = seen(receipt.replace(/^exit 1: (?:stderr:\n)?/u, "")).replace(LABELS, " ");
+        for (const value of [...words, ...named].filter((word) => !main.includes(word))) {
+          expect({ line, value, now: now.includes(value) }).toEqual({ line, value, now: false });
+        }
       }
     }
   });
@@ -1317,7 +1053,7 @@ describe("wiki edition build", () => {
     ).toMatchObject({ ok: true, state: "exists", editionId: "fixture-edition" });
   });
 
-  test("static failure includes only the last 1,500 stderr characters", () => {
+  test("static failure shows only the end of stderr, from a token start", () => {
     const result = buildStaticFailure(
       Object.assign(new Error("Command failed"), {
         stderr: `${"x".repeat(1_700)}vite adapter failed`,
@@ -1325,8 +1061,7 @@ describe("wiki edition build", () => {
     );
     expect(result).toMatchObject({ ok: false, phase: "build-static" });
     if (result.ok) throw new Error("expected failure");
-    expect(result.error).toEndWith(`${"x".repeat(1_481)}vite adapter failed`);
-    expect(result.error).not.toContain("x".repeat(1_482));
+    expect(result.error).toBe("stderr:\nadapter failed");
   });
 
   test("failures go to Joel and the morning receipt goes to Rat King", async () => {
