@@ -110,6 +110,20 @@ function codePointCases(): { input: string; masked: boolean }[] {
   return cases;
 }
 
+// Opening and closing quotes: ASCII, then typographic pairs, where the
+// closing quote is initial or final quote punctuation (`\p{Pi}`, `\p{Pf}`)
+// and German `„` opens with a low-9 mark Unicode files as open punctuation.
+const QUOTE_PAIRS = [
+  ["'", "'"],
+  ['"', '"'],
+  ["`", "`"],
+  ["\u201C", "\u201D"],
+  ["\u2018", "\u2019"],
+  ["\u00AB", "\u00BB"],
+  ["\u2039", "\u203A"],
+  ["\u201E", "\u201C"],
+] as const;
+
 // Quoted paths with spaces next to credential URLs, as wiki-edition-build
 // receipts carry them. Built from pieces: `home` is a made-up home directory.
 const home = ["", "home", "alice"].join("/");
@@ -129,21 +143,33 @@ function wikiReceiptCorpus(): string[] {
     `x_http://u:${pw}@db/Private/dir and more`,
     `'${home}/Private Client/a b' then DB_postgres://u:${pw}@db and '/srv/Other Dir/c d'`,
   ];
-  const quotes = ["'", '"', "`"];
   const schemes = ["9", "DB_postgres", "x_mysql+ssl", "postgres", "-9", "x_http"];
-  const tails = ["@tail", "@db/Private Dir/x", "@", "/x@db", "", ":5432"];
-  for (const quote of quotes) {
+  // A dotted host and an email address right after the `[REDACTED]@` boundary.
+  const tails = [
+    "@tail",
+    "@db/Private Dir/x",
+    "@",
+    "/x@db",
+    "",
+    ":5432",
+    "@db.host-a.example.net",
+    "@db.host-a.example.net:5432/Private Dir/x",
+    "@alice@example.net",
+  ];
+  for (const [open, close] of QUOTE_PAIRS) {
     for (const scheme of schemes) {
       for (const tail of tails) {
         for (const dir of dirs) {
           for (const password of passwords) {
             const url = `${scheme}://u:${password}${tail}`;
             inputs.push(
-              `see ${quote}${home}/${dir}/draft ${url}${quote} done`,
-              `see ${quote}${home}/${dir}/draft ${url}${quote}@tail`,
-              `see ${quote}${home}/${dir}/draft${quote} ${url} done`,
-              `see ${url} ${quote}${home}/${dir}/draft${quote}`,
-              `see ${quote}~/${dir}/${url}${quote}`,
+              `see ${open}${home}/${dir}/draft ${url}${close} done`,
+              `see ${open}${home}/${dir}/draft ${url}${close}@tail`,
+              `see ${open}${home}/${dir}/draft${close} ${url} done`,
+              `see ${url} ${open}${home}/${dir}/draft${close}`,
+              `see ${open}~/${dir}/${url}${close}`,
+              `see ${open}${url}${close}@db.host-a.example.net`,
+              `see ${open}${url}${close}@alice@example.net`,
               `cd ${home}/${dir.split(" ")[0]}/${url}`,
             );
           }
@@ -282,8 +308,8 @@ function parityCorpus(): string[] {
 }
 
 const URL_RUN = /[A-Za-z0-9+.-]/u;
-const NOT_IN_USER = /[\s:/@'"`]/u;
-const NOT_IN_PASSWORD = /[\s@/'"`]/u;
+const NOT_IN_USER = /[\s:/@'"`\p{Pi}\p{Pf}\u201A\u201E]/u;
+const NOT_IN_PASSWORD = /[\s@/'"`\p{Pi}\p{Pf}\u201A\u201E]/u;
 
 /**
  * The missed-URL-credential rule written as a plain scan, to compare against:
@@ -426,37 +452,65 @@ describe("redactSecrets keeps main's output and masks only more", () => {
       "9://u:pw12 3456@h",
       "9://u:pw123@h",
       "DB_://u:pw123456@h",
+      "9://u:pw\u201D123456@h",
+      "9://u\u2019x:pw123456@h",
+      "9://u:pw\u201E123456@h",
+      "9://u\u201Ax:pw123456@h",
     ]) {
       expect(redactSecrets(input)).toBe(input);
     }
   });
 
+  test.each(QUOTE_PAIRS)(
+    "%s…%s: keeps the closing quote and borrows no @ outside the quotation",
+    (open, close) => {
+      for (const inside of ["9://u:abcdefgh", `${home}/Private Client/draft 9://u:abcdefgh`]) {
+        for (const after of ["@tail", "@db.host-a.example.net", "@alice@example.net"]) {
+          // The fleet desk's repro, in each pair: a quote-crossing match turned
+          // `see “9://u:abcdefgh”@tail` into `see “9://[REDACTED]@tail`.
+          const input = `see ${open}${inside}${close}${after}`;
+          expect(redactSecrets(input)).toBe(input);
+        }
+      }
+      // A credential whose `@` is inside the quotation is still masked there.
+      expect(redactSecrets(`see ${open}9://u:abcdefgh@h${close}@tail`)).toBe(
+        `see ${open}9://${REDACTED_SECRET}@h${close}@tail`,
+      );
+    },
+  );
+
   test("a wiki receipt line hides everything main's pipeline hid", () => {
     // wiki-edition-build runs redactSecrets, then redactJoelMessage per line.
-    // A word main's pipeline dropped (a directory, a password) stays dropped,
-    // and so does every letter-or-digit fragment of it down to 2 characters,
-    // non-ASCII included.
+    // A word main's pipeline dropped (a directory, a host, a password) stays
+    // dropped, and so does every letter-or-digit fragment of it down to 2
+    // code points, non-ASCII included: each one main's output no longer
+    // shows must be absent from ours too.
     const placeholders = /\[(?:REDACTED|address|host|path)\]/gu;
-    const words = (text: string) =>
-      new Set([
-        ...(text.match(/[\p{L}\p{N}_+.-]{2,}/gu) ?? []),
-        ...(text.match(/[\p{L}\p{N}]{2,}/gu) ?? []),
-      ]);
+    const fragments = (text: string) => {
+      const found = new Set<string>(text.match(/[\p{L}\p{N}_+.-]{2,}/gu) ?? []);
+      for (const run of text.match(/[\p{L}\p{N}]{2,}/gu) ?? []) {
+        const chars = Array.from(run);
+        for (let start = 0; start < chars.length - 1; start += 1) {
+          for (let end = start + 2; end <= chars.length; end += 1) {
+            found.add(chars.slice(start, end).join(""));
+          }
+        }
+      }
+      return found;
+    };
     let hidden = 0;
+    const shown: { input: string; fragment: string }[] = [];
     for (const input of wikiReceiptCorpus()) {
       const main = redactJoelMessage(mainRedactSecrets(input)).replace(placeholders, " ");
       const output = redactJoelMessage(redactSecrets(input)).replace(placeholders, " ");
-      for (const word of words(input)) {
-        if (main.includes(word)) continue;
+      for (const fragment of fragments(input)) {
+        if (main.includes(fragment)) continue;
         hidden += 1;
-        expect({ input, word, shown: output.includes(word) }).toEqual({
-          input,
-          word,
-          shown: false,
-        });
+        if (output.includes(fragment)) shown.push({ input, fragment });
       }
     }
-    expect(hidden).toBeGreaterThan(100);
+    expect(shown).toEqual([]);
+    expect(hidden).toBeGreaterThan(10_000);
     // The #122 repro is untouched: the closing quote still ends the path.
     const repro = `see '${home}/Private Client/draft 9://u:abcdefgh'@tail`;
     expect(redactSecrets(repro)).toBe(repro);
@@ -523,6 +577,7 @@ describe("redactSecrets runs in linear time", () => {
     ["missed-URL rule: a long password", `9://u:${line("p")}`],
     ["missed-URL rule: many short tails", line("9://u:pwpwpw/")],
     ["missed-URL rule: many scheme starts", line("_9://")],
+    ["missed-URL rule: many tails cut by typographic quotes", line("9://u:pwpwpw”@„")],
   ])("%s finishes in under 500 ms", (_name, input) => {
     const started = performance.now();
     const output = redactSecrets(input);

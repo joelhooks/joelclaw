@@ -68,11 +68,14 @@ const BEARER_PATTERN = /\b(Bearer\s+)([A-Za-z0-9._~+/-]{16,}=*)/gu;
  * keeps the same `/` segments, so `redactJoelMessage` still treats `//…` as a
  * path and `http://…` as an address, and shows nothing it hid before. User
  * and password stop at whitespace and quotes, so a match never crosses the
- * closing quote of a quoted path. Linear: a scheme-shaped run is tried once,
- * from its first character.
+ * closing quote of a quoted path. Quotes are the ASCII ones plus typographic
+ * ones: initial and final quote punctuation (`\p{Pi}`, `\p{Pf}`: “” ‘’ «» ‹›)
+ * and the low-9 openers `„` and `‚`, which Unicode files as open
+ * punctuation. Linear: a scheme-shaped run is tried once, from its first
+ * character.
  */
 const MISSED_URL_CREDENTIAL_PATTERN =
-  /(?<![A-Za-z0-9+.-])([A-Za-z0-9+.-]+:\/\/)[^\s:/@'"`]+:[^\s@/'"`]{6,}(?=@)/gu;
+  /(?<![A-Za-z0-9+.-])([A-Za-z0-9+.-]+:\/\/)[^\s:/@'"`\p{Pi}\p{Pf}\u201A\u201E]+:[^\s@/'"`\p{Pi}\p{Pf}\u201A\u201E]{6,}(?=@)/gu;
 
 function looksLikeSecretValue(value: string): boolean {
   return !value.startsWith("[REDACTED") && /[A-Za-z]/u.test(value) && /[0-9]/u.test(value);
