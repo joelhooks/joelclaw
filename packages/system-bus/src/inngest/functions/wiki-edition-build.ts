@@ -7,8 +7,22 @@ import { notifyAgent } from "../../lib/notify-agent";
 import { notifyJoel, redactJoelMessage } from "../../lib/notify-joel";
 import { emitOtelEvent } from "../../observability/emit";
 import { inngest } from "../client";
+import { redactSecrets } from "./observation-secrets";
 
 const execFile = promisify(execFileCallback);
+
+type ExecFileFn = (
+  file: string,
+  args: string[],
+  options: { cwd: string; timeout: number },
+) => Promise<{ stdout: string; stderr: string }>;
+
+// A failed phase must carry the child's own words (CLI JSON error, failing
+// build stage), not just "Command failed: …". Bounded so step output, OTEL and
+// Joel's receipt stay small.
+const OUTPUT_TAIL_CHARS = 1_500;
+const PHASE_ERROR_MAX_CHARS = 2_000;
+const FIELD_MAX_CHARS = 80;
 
 const WIKI_CWD =
   process.env.JOELCLAW_WIKI_CWD ?? join(homedir(), "Code", "joelhooks", "joelclaw-wiki");
@@ -65,7 +79,10 @@ function pickField(result: JsonRecord, state: unknown, key: string): unknown {
 }
 
 function parseEditionBuild(stdout: string): BuildEditionSuccess {
-  const parsed = JSON.parse(stdout) as unknown;
+  return editionFromJson(JSON.parse(stdout) as unknown);
+}
+
+function editionFromJson(parsed: unknown): BuildEditionSuccess {
   if (!isRecord(parsed)) {
     throw new Error("wiki edition build returned non-object JSON");
   }
@@ -93,42 +110,230 @@ function errorMessage(error: unknown): string {
   return "unknown error";
 }
 
-function failedEditionResult(parsed: BuildEditionSuccess): BuildStepResult {
-  const state = typeof parsed.state === "string" ? parsed.state : "unknown";
+function stringField(error: unknown, key: string): string {
+  return isRecord(error) && typeof error[key] === "string" ? error[key] : "";
+}
+
+/** How the child ended: exit code, signal, timeout with its limit, or a spawn error code. */
+function exitDetail(error: unknown, timeoutMs: number, elapsedMs?: number): string {
+  if (!isRecord(error)) return "";
+  const { code, signal, killed } = error;
+  if (typeof code === "string" && code.length > 0) return `error ${code}`;
+  if (typeof signal === "string" && signal.length > 0) {
+    // `killed` only says Node sent the signal. It is a timeout only when the
+    // run lasted at least our own limit (Node's timer never fires early);
+    // otherwise a signal kill.
+    const timedOut = killed === true && elapsedMs !== undefined && elapsedMs >= timeoutMs;
+    return timedOut
+      ? `timeout after ${Math.round(timeoutMs / 1000)}s (${timeoutMs}ms, ${signal})`
+      : `signal ${signal}`;
+  }
+  if (typeof code === "number") return `exit ${code}`;
+  return "";
+}
+
+// redactJoelMessage keeps only the first 1,500 characters of its input, so
+// lines are fed to it in pieces below that limit and nothing is silently cut.
+const REDACT_PIECE_CHARS = 1_400;
+
+/** One line through redactJoelMessage, split at whitespace or `/` when long. */
+function redactLine(line: string): string {
+  if (line.length <= REDACT_PIECE_CHARS) return redactJoelMessage(line);
+  const pieces: string[] = [];
+  let rest = line;
+  while (rest.length > REDACT_PIECE_CHARS) {
+    const window = rest.slice(0, REDACT_PIECE_CHARS);
+    const space = window.search(/\s(?=\S*$)/u);
+    // Prefer whitespace; else cut before a `/` so the next piece starts as a path.
+    let cut = space > 0 ? space + 1 : window.lastIndexOf("/");
+    if (cut <= 0) cut = REDACT_PIECE_CHARS;
+    pieces.push(rest.slice(0, cut));
+    rest = rest.slice(cut);
+  }
+  pieces.push(rest);
+  return pieces.map((piece) => redactJoelMessage(piece)).join("");
+}
+
+/**
+ * Full redaction of a whole text: secrets over everything, then paths, hosts
+ * and addresses line by line (none of those patterns span a newline). Run once
+ * per raw input; running redactJoelMessage twice would turn kept basenames
+ * like `wiki.ts` into `[host]`.
+ */
+function redactFull(text: string): string {
+  return redactSecrets(text).split("\n").map(redactLine).join("\n");
+}
+
+/** Tail of an already redacted text, dropping a partial first line when one is close. */
+function tailOf(redacted: string, maxChars: number): string {
+  const cleaned = redacted.trim();
+  if (cleaned.length === 0 || maxChars <= 0) return "";
+  let tail = cleaned.slice(-maxChars);
+  if (tail.length < cleaned.length) {
+    const newline = tail.indexOf("\n");
+    if (newline >= 0 && newline < 200) tail = tail.slice(newline + 1);
+  }
+  return tail.trim();
+}
+
+/** Redact the WHOLE stream first, then slice, so no cut can split a token or path. */
+function outputTail(text: string, maxChars: number): string {
+  return tailOf(redactFull(text), maxChars);
+}
+
+/**
+ * The single place a phase error is built: detail first (exit, signal,
+ * timeout) so the cap can never cut it. Every part arrives already fully
+ * redacted; the joined string gets one more secrets pass (idempotent), then
+ * the cap.
+ */
+function phaseError(exit: string, ...redactedParts: string[]): string {
+  const composed = redactSecrets(
+    [exit, ...redactedParts].filter((part) => part.trim().length > 0).join(": "),
+  );
+  return composed.length > PHASE_ERROR_MAX_CHARS
+    ? composed.slice(0, PHASE_ERROR_MAX_CHARS)
+    : composed;
+}
+
+/**
+ * The CLI with `--json` prints only its JSON object on stdout. Edition stdout
+ * is read only when the WHOLE trimmed stream is exactly one JSON object; any
+ * other stdout (a preamble, mixed lines, an array, truncated) is ignored
+ * entirely, because guessing at mixed output can surface edition source data.
+ */
+function wholeStdoutObject(stdout: string): JsonRecord | null {
+  try {
+    const value = JSON.parse(stdout.trim()) as unknown;
+    return isRecord(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Redact first, then cap, so a cut can never leave half a token. */
+function cappedField(value: string): string {
+  return redactFull(value).slice(0, FIELD_MAX_CHARS);
+}
+
+/**
+ * The CLI's failure JSON. Only an allowlist of string fields is read
+ * (state, error, editionId, phase). Nothing else from the JSON, sourceRuns
+ * and their kinds included, is copied into a failed result.
+ */
+function failedEditionResult(
+  parsed: BuildEditionSuccess,
+  streams: { stderr?: string; exit?: string } = {},
+): BuildStepResult {
+  const field = (key: "error" | "editionId" | "phase") => stringValue(parsed.result[key]);
+  // state, phase and editionId are capped so the CLI error keeps most of the budget.
+  const state = cappedField(typeof parsed.state === "string" ? parsed.state : "unknown");
+  const phase = field("phase");
+  const editionId = field("editionId");
+  const context = [
+    phase && `phase ${cappedField(phase)}`,
+    editionId && `edition ${cappedField(editionId)}`,
+  ].filter(Boolean);
+  const label = context.length > 0 ? `${state} (${context.join(", ")})` : state;
+  const jsonError = field("error");
+  const reason = jsonError
+    ? redactFull(jsonError)
+    : outputTail(streams.stderr ?? "", OUTPUT_TAIL_CHARS) || "no error text";
   return {
     ok: false,
     phase: "build-edition",
+    // state reaches OTEL metadata too, so it is redacted like the error.
     state,
-    error: redactJoelMessage(`${state}: ${stringValue(parsed.result.error) ?? "no error text"}`),
-    sourceRuns: parsed.sourceRuns
-      .filter((run) => run.status === "failed" || run.status === "blocked")
-      .map((run) => ({ status: run.status, kind: stringValue(run.kind) ?? "unknown" })),
+    error: phaseError(streams.exit ?? "", label, reason),
   };
 }
 
-function buildEditionFailure(error: unknown): BuildStepResult {
-  const stdout = isRecord(error) && typeof error.stdout === "string" ? error.stdout : null;
-  if (stdout !== null) {
-    try {
-      const parsed = parseEditionBuild(stdout);
-      return parsed.state === "exists" ? parsed : failedEditionResult(parsed);
-    } catch {
-      // Invalid stdout is not a successful build.
-    }
+function buildEditionFailure(
+  error: unknown,
+  timeoutMs: number = COMMAND_TIMEOUT_MS,
+  elapsedMs?: number,
+): BuildStepResult {
+  const stderr = stringField(error, "stderr");
+  const exit = exitDetail(error, timeoutMs, elapsedMs);
+  const json = wholeStdoutObject(stringField(error, "stdout"));
+  if (json !== null) {
+    const parsed = editionFromJson(json);
+    if (parsed.state === "exists") return parsed;
+    // The CLI's own failure JSON ({ state, error }) is the real error.
+    if (typeof json.state === "string") return failedEditionResult(parsed, { stderr, exit });
   }
-  return { ok: false, phase: "build-edition", error: redactJoelMessage(errorMessage(error)) };
+  // Every other case ignores stdout: the stderr tail, or nothing.
+  const reason = outputTail(stderr, OUTPUT_TAIL_CHARS) || "no error text";
+  return { ok: false, phase: "build-edition", error: phaseError(exit, reason) };
 }
 
-function buildStaticFailure(error: unknown): BuildStepResult {
-  const stderr =
-    isRecord(error) && typeof error.stderr === "string" ? error.stderr.slice(-600) : "";
-  return {
-    ok: false,
-    phase: "build-static",
-    error: redactJoelMessage(
-      [errorMessage(error).slice(0, 300), stderr].filter(Boolean).join("\n"),
-    ),
-  };
+function buildStaticFailure(
+  error: unknown,
+  timeoutMs: number = SITE_BUILD_TIMEOUT_MS,
+  elapsedMs?: number,
+): BuildStepResult {
+  // The failing stage (vite, graph, search index, system check) prints to
+  // either stream, so keep both tails inside one 1,500-character budget.
+  // Each whole stream is redacted before budgeting and slicing.
+  const stderr = redactFull(stringField(error, "stderr")).trim();
+  const stdout = redactFull(stringField(error, "stdout")).trim();
+  const half = OUTPUT_TAIL_CHARS / 2;
+  const stderrBudget = Math.min(stderr.length, Math.max(half, OUTPUT_TAIL_CHARS - stdout.length));
+  const stdoutBudget = OUTPUT_TAIL_CHARS - stderrBudget;
+  const stderrTail = tailOf(stderr, stderrBudget);
+  const stdoutTail = tailOf(stdout, stdoutBudget);
+  const exit = exitDetail(error, timeoutMs, elapsedMs);
+  const streams = [
+    stderrTail && `stderr:\n${stderrTail}`,
+    stdoutTail && `stdout:\n${stdoutTail}`,
+  ].filter(Boolean);
+  const reason =
+    streams.length > 0 ? streams.join("\n") : redactFull(errorMessage(error)).slice(0, 300);
+  return { ok: false, phase: "build-static", error: phaseError(exit, reason) };
+}
+
+// Tests swap this to drive real rejection shapes through the handler.
+let execFileImpl: ExecFileFn = execFile;
+
+function setExecFileForTest(exec?: ExecFileFn): void {
+  execFileImpl = exec ?? execFile;
+}
+
+async function runBuildEdition(
+  exec: ExecFileFn = execFileImpl,
+  clock: () => number = Date.now,
+): Promise<BuildStepResult> {
+  const started = clock();
+  try {
+    const { stdout, stderr } = await exec(
+      "bun",
+      ["run", "src/cli/wiki.ts", "edition", "build", "--gmail", "--json"],
+      { cwd: WIKI_CWD, timeout: COMMAND_TIMEOUT_MS },
+    );
+    const parsed = parseEditionBuild(stdout);
+    // the machine can terminate in failed/cancelled WITHOUT the process
+    // crashing — a parseable JSON payload is not success; the state is.
+    if (parsed.state === "failed" || parsed.state === "cancelled") {
+      return failedEditionResult(parsed, { stderr });
+    }
+    return parsed;
+  } catch (error) {
+    return buildEditionFailure(error, COMMAND_TIMEOUT_MS, clock() - started);
+  }
+}
+
+async function runBuildStatic(
+  built: BuildStepResult,
+  exec: ExecFileFn = execFileImpl,
+  clock: () => number = Date.now,
+): Promise<BuildStepResult> {
+  const started = clock();
+  try {
+    await exec("bun", ["run", "build"], { cwd: WIKI_CWD, timeout: SITE_BUILD_TIMEOUT_MS });
+    return built;
+  } catch (error) {
+    return buildStaticFailure(error, SITE_BUILD_TIMEOUT_MS, clock() - started);
+  }
 }
 
 function blockedSourceRuns(sourceRuns: SourceRun[]): SourceRun[] {
@@ -164,6 +369,16 @@ export const __wikiEditionBuildTestUtils = {
   buildNotification,
   buildEditionFailure,
   buildStaticFailure,
+  runBuildEdition,
+  runBuildStatic,
+  setExecFileForTest,
+  limits: {
+    COMMAND_TIMEOUT_MS,
+    SITE_BUILD_TIMEOUT_MS,
+    PHASE_ERROR_MAX_CHARS,
+    FIELD_MAX_CHARS,
+    WIKI_CWD,
+  },
 };
 
 export const wikiEditionBuild = inngest.createFunction(
@@ -175,34 +390,13 @@ export const wikiEditionBuild = inngest.createFunction(
   },
   [{ cron: "TZ=America/Los_Angeles 0 6 * * *" }, { event: "wiki/edition.build.requested" }],
   async ({ step }) => {
-    const buildEdition = await step.run("build-edition", async (): Promise<BuildStepResult> => {
-      try {
-        const { stdout } = await execFile(
-          "bun",
-          ["run", "src/cli/wiki.ts", "edition", "build", "--gmail", "--json"],
-          { cwd: WIKI_CWD, timeout: COMMAND_TIMEOUT_MS },
-        );
-        const parsed = parseEditionBuild(stdout);
-        // the machine can terminate in failed/cancelled WITHOUT the process
-        // crashing — a parseable JSON payload is not success; the state is.
-        if (parsed.state === "failed" || parsed.state === "cancelled") {
-          return failedEditionResult(parsed);
-        }
-        return parsed;
-      } catch (error) {
-        return buildEditionFailure(error);
-      }
-    });
+    const buildEdition = await step.run(
+      "build-edition",
+      (): Promise<BuildStepResult> => runBuildEdition(),
+    );
 
     const buildStatic = buildEdition.ok
-      ? await step.run("build-static", async (): Promise<BuildStepResult> => {
-          try {
-            await execFile("bun", ["run", "build"], { cwd: WIKI_CWD, timeout: SITE_BUILD_TIMEOUT_MS });
-            return buildEdition;
-          } catch (error) {
-            return buildStaticFailure(error);
-          }
-        })
+      ? await step.run("build-static", (): Promise<BuildStepResult> => runBuildStatic(buildEdition))
       : undefined;
 
     const sourceRuns = buildEdition.sourceRuns ?? [];

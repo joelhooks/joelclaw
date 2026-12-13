@@ -10,8 +10,556 @@ const {
   parseEditionBuild,
   buildEditionFailure,
   buildStaticFailure,
+  runBuildEdition,
+  runBuildStatic,
+  setExecFileForTest,
+  limits,
 } = __wikiEditionBuildTestUtils;
 afterEach(() => mock.restore());
+
+/** An execFile rejection shaped like Node/Bun's: message, code/signal/killed, streams. */
+function execRejection(fields: {
+  command?: string;
+  code?: number | string | null;
+  signal?: string | null;
+  killed?: boolean;
+  stdout?: string;
+  stderr?: string;
+}) {
+  const { command = "bun run build", ...rest } = fields;
+  return Object.assign(new Error(`Command failed: ${command}`), {
+    code: null,
+    signal: null,
+    killed: false,
+    stdout: "",
+    stderr: "",
+    ...rest,
+  });
+}
+
+function rejectingExec(error: Error) {
+  const calls: Array<{ file: string; args: string[]; cwd: string; timeout: number }> = [];
+  const exec = async (file: string, args: string[], options: { cwd: string; timeout: number }) => {
+    calls.push({ file, args, cwd: options.cwd, timeout: options.timeout });
+    throw error;
+  };
+  return { exec, calls };
+}
+
+/** A clock that reads 0 at the start and `elapsedMs` when the rejection lands. */
+function clockAfter(elapsedMs: number) {
+  let calls = 0;
+  return () => (calls++ === 0 ? 0 : elapsedMs);
+}
+
+function errorOf(result: Awaited<ReturnType<typeof runBuildEdition>>): string {
+  if (result.ok) throw new Error("expected failure");
+  return result.error;
+}
+
+// Built at runtime so no secret-shaped literal sits in source.
+const FAKE_GITHUB_TOKEN = `ghp_${"Zq9".repeat(12)}`;
+const FAKE_BEARER = `Bearer ${"k7Lm".repeat(8)}`;
+
+describe("wiki edition build keeps the real error from a rejected execFile", () => {
+  test("build-edition: CLI failure JSON on stdout gives that error, state and exit code", async () => {
+    const { exec, calls } = rejectingExec(
+      execRejection({
+        command: "bun run src/cli/wiki.ts edition build --gmail --json",
+        code: 1,
+        stdout: JSON.stringify({
+          state: "failed",
+          error: "gmail source timed out after 3 attempts",
+          sourceRuns: [{ kind: "gmail", status: "failed" }],
+        }),
+        stderr: "some noisy warning",
+      }),
+    );
+    const result = await runBuildEdition(exec);
+    expect(calls).toEqual([
+      {
+        file: "bun",
+        args: ["run", "src/cli/wiki.ts", "edition", "build", "--gmail", "--json"],
+        cwd: limits.WIKI_CWD,
+        timeout: limits.COMMAND_TIMEOUT_MS,
+      },
+    ]);
+    expect(result).toEqual({
+      ok: false,
+      phase: "build-edition",
+      state: "failed",
+      error: "exit 1: failed: gmail source timed out after 3 attempts",
+    });
+    // No sourceRuns or kinds are copied into a failed result.
+    expect(result).not.toHaveProperty("sourceRuns");
+    expect(errorOf(result)).not.toContain("Command failed");
+  });
+
+  test("build-edition: CLI JSON with an empty error falls back to the stderr tail", async () => {
+    const { exec } = rejectingExec(
+      execRejection({
+        code: 1,
+        stdout: JSON.stringify({ state: "failed", error: "" }),
+        stderr: "TypeError: cannot read properties of undefined (reading 'loops')",
+      }),
+    );
+    expect(errorOf(await runBuildEdition(exec))).toBe(
+      "exit 1: failed: TypeError: cannot read properties of undefined (reading 'loops')",
+    );
+  });
+
+  test("build-edition: only allowlisted JSON fields are read; extra private strings never leak", async () => {
+    const { exec } = rejectingExec(
+      execRejection({
+        code: 1,
+        stdout: JSON.stringify({
+          state: "failed",
+          error: "   ",
+          phase: "gmail-fetch",
+          editionId: "2026-12-12",
+          message: "private-top-level-string",
+          detail: { observations: "private-nested-content" },
+          sourceRuns: [{ kind: "gmail", status: "failed", observations: "private-run-content" }],
+        }),
+      }),
+    );
+    const error = errorOf(await runBuildEdition(exec));
+    expect(error).toBe("exit 1: failed (phase gmail-fetch, edition 2026-12-12): no error text");
+    for (const secret of [
+      "private-top-level-string",
+      "private-nested-content",
+      "private-run-content",
+    ])
+      expect(error).not.toContain(secret);
+  });
+
+  test("build-edition: any stdout that is not exactly one JSON object is ignored; stderr only", () => {
+    const json = JSON.stringify({
+      state: "failed",
+      error: "private-error-in-mixed-stdout",
+      message: "private-top-level-string",
+      sourceRuns: [{ kind: "private-kind", status: "failed", observations: "private-run" }],
+    });
+    const preamble = "[wiki] loading private-preamble-source\n";
+    const mixed = {
+      preamble: `${preamble}${json}\n`,
+      prettyAfterPreamble: `${preamble}${JSON.stringify(JSON.parse(json), null, 2)}`,
+      arrayAfterPreamble: `${preamble}[${json}]`,
+      logPrefixedObject: `info: ${json}`,
+      laterProgressObject: `${json}\n{"progress":1}`,
+      truncated: json.slice(0, -10),
+      array: `[${json}]`,
+      plainLog: "[graph] linking private-plain-log\n",
+    };
+    for (const [name, stdout] of Object.entries(mixed)) {
+      const withStderr = errorOf(
+        buildEditionFailure(execRejection({ code: 1, stdout, stderr: "wiki CLI crashed" })),
+      );
+      const withoutStderr = errorOf(buildEditionFailure(execRejection({ code: 1, stdout })));
+      expect({ name, text: withStderr }).toEqual({ name, text: "exit 1: wiki CLI crashed" });
+      expect({ name, text: withoutStderr }).toEqual({ name, text: "exit 1: no error text" });
+      for (const text of [withStderr, withoutStderr]) expect(text).not.toContain("private");
+    }
+  });
+
+  test("build-edition: state, phase and editionId are capped at 80 so the error survives", () => {
+    const result = buildEditionFailure(
+      execRejection({
+        code: 1,
+        stdout: JSON.stringify({
+          state: `failed${"s".repeat(5_000)}`,
+          phase: "p".repeat(5_000),
+          editionId: "e".repeat(5_000),
+          error: "the real short error",
+        }),
+      }),
+    );
+    if (result.ok) throw new Error("expected failure");
+    const cap = limits.FIELD_MAX_CHARS;
+    expect(result.state).toHaveLength(cap);
+    expect(result.error).toBe(
+      `exit 1: failed${"s".repeat(cap - 6)} (phase ${"p".repeat(cap)}, edition ${"e".repeat(cap)}): the real short error`,
+    );
+  });
+
+  test("build-edition: JSON without a state, or JSON-looking stdout, never falls back to its raw tail", () => {
+    const noState = JSON.stringify({ message: "private-top-level-string", ok: false });
+    expect(errorOf(buildEditionFailure(execRejection({ code: 1, stdout: noState })))).toBe(
+      "exit 1: no error text",
+    );
+    expect(
+      errorOf(
+        buildEditionFailure(
+          execRejection({ code: 1, stdout: noState, stderr: "bun: wiki CLI crashed" }),
+        ),
+      ),
+    ).toBe("exit 1: bun: wiki CLI crashed");
+    const truncated = '{"state":"failed","message":"private-top-level-string"';
+    const malformed = errorOf(buildEditionFailure(execRejection({ code: 1, stdout: truncated })));
+    expect(malformed).toBe("exit 1: no error text");
+    expect(
+      errorOf(buildEditionFailure(execRejection({ code: 1, stdout: '["private-array"]' }))),
+    ).toBe("exit 1: no error text");
+  });
+
+  test("build-edition: exit-0 failed JSON also falls back to stderr", async () => {
+    const exec = async () => ({
+      stdout: JSON.stringify({ state: "cancelled", error: null }),
+      stderr: "cancelled by operator",
+    });
+    expect(errorOf(await runBuildEdition(exec))).toBe("cancelled: cancelled by operator");
+  });
+
+  test("build-edition: stderr-only failure gives the stderr tail and exit code", async () => {
+    const { exec } = rejectingExec(
+      execRejection({
+        code: 2,
+        stderr: `${"warming caches\n".repeat(5)}error: Cannot find module 'zod' from ./src/cli/wiki.ts\n`,
+      }),
+    );
+    const error = errorOf(await runBuildEdition(exec));
+    expect(error).toStartWith("exit 2: warming caches\n");
+    // Paths keep their basename; bare dotted names read as hosts to the redactor.
+    expect(error).toEndWith("error: Cannot find module 'zod' from wiki.ts");
+    expect(error).not.toContain("Command failed");
+  });
+
+  test("build-edition: non-JSON stdout with empty stderr gives no error text", async () => {
+    const { exec } = rejectingExec(
+      execRejection({ code: 1, stdout: "starting\nboom: lockfile held by another build\n" }),
+    );
+    expect(errorOf(await runBuildEdition(exec))).toBe("exit 1: no error text");
+  });
+
+  test("build-edition: the exists path on a rejected exit is unchanged", async () => {
+    const { exec } = rejectingExec(
+      execRejection({
+        code: 1,
+        stdout: JSON.stringify({ state: "exists", editionId: "2026-12-12" }),
+        stderr: "edition already exists",
+      }),
+    );
+    expect(await runBuildEdition(exec)).toMatchObject({
+      ok: true,
+      state: "exists",
+      editionId: "2026-12-12",
+    });
+  });
+
+  test("timeouts say timeout and the limit for both phases", async () => {
+    const timedOut = execRejection({
+      killed: true,
+      signal: "SIGTERM",
+      stdout: "[graph] linking",
+      stderr: "still fetching gmail",
+    });
+    // Boundary: elapsed exactly at the limit is a timeout; one millisecond short is a signal.
+    const edition = errorOf(
+      await runBuildEdition(rejectingExec(timedOut).exec, clockAfter(limits.COMMAND_TIMEOUT_MS)),
+    );
+    expect(edition).toBe("timeout after 600s (600000ms, SIGTERM): still fetching gmail");
+    const editionShort = errorOf(
+      await runBuildEdition(
+        rejectingExec(timedOut).exec,
+        clockAfter(limits.COMMAND_TIMEOUT_MS - 1),
+      ),
+    );
+    expect(editionShort).toBe("signal SIGTERM: still fetching gmail");
+
+    const built = parseEditionBuild(JSON.stringify({ state: "built", editionId: "e" }));
+    const { exec, calls } = rejectingExec(timedOut);
+    const staticResult = await runBuildStatic(
+      built,
+      exec,
+      clockAfter(limits.SITE_BUILD_TIMEOUT_MS),
+    );
+    const staticShort = await runBuildStatic(
+      built,
+      rejectingExec(timedOut).exec,
+      clockAfter(limits.SITE_BUILD_TIMEOUT_MS - 1),
+    );
+    expect(errorOf(staticShort)).toStartWith("signal SIGTERM: stderr:\nstill fetching gmail");
+    expect(calls).toEqual([
+      {
+        file: "bun",
+        args: ["run", "build"],
+        cwd: limits.WIKI_CWD,
+        timeout: limits.SITE_BUILD_TIMEOUT_MS,
+      },
+    ]);
+    // build-static is unchanged: both stream tails stay.
+    expect(errorOf(staticResult)).toBe(
+      "timeout after 1800s (1800000ms, SIGTERM): stderr:\nstill fetching gmail\nstdout:\n[graph] linking",
+    );
+  });
+
+  test("a killing signal without a timeout and a maxBuffer overflow are named", async () => {
+    expect(errorOf(buildStaticFailure(execRejection({ signal: "SIGKILL", stderr: "oom" })))).toBe(
+      "signal SIGKILL: stderr:\noom",
+    );
+    // killed: true only means Node sent the signal; 12s into a 600s limit is not a timeout.
+    const killedEarly = execRejection({ killed: true, signal: "SIGTERM", stderr: "stopping" });
+    expect(
+      errorOf(await runBuildEdition(rejectingExec(killedEarly).exec, clockAfter(12_000))),
+    ).toBe("signal SIGTERM: stopping");
+    expect(
+      errorOf(
+        await runBuildStatic(
+          parseEditionBuild(JSON.stringify({ state: "built", editionId: "e" })),
+          rejectingExec(killedEarly).exec,
+          clockAfter(12_000),
+        ),
+      ),
+    ).toBe("signal SIGTERM: stderr:\nstopping");
+    // With no elapsed time known, killed: true is still reported as a signal kill.
+    expect(errorOf(buildEditionFailure(killedEarly))).toBe("signal SIGTERM: stopping");
+    expect(
+      errorOf(
+        buildStaticFailure(
+          execRejection({ code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER", stdout: "page 9001" }),
+        ),
+      ),
+    ).toBe("error ERR_CHILD_PROCESS_STDIO_MAXBUFFER: stdout:\npage 9001");
+  });
+
+  test("build-static: keeps both stream tails, where the failing stage prints", async () => {
+    const built = parseEditionBuild(JSON.stringify({ state: "built", editionId: "e" }));
+    const { exec } = rejectingExec(
+      execRejection({
+        code: 1,
+        stdout: "[vite] built in 41s\n[search-index] writing\n",
+        stderr: "search-index: duplicate id brain/projects/foo\n",
+      }),
+    );
+    expect(errorOf(await runBuildStatic(built, exec))).toBe(
+      "exit 1: stderr:\nsearch-index: duplicate id brain/projects/foo\nstdout:\n[vite] built in 41s\n[search-index] writing",
+    );
+  });
+
+  test("redaction strips tokens, bearer values and home paths before storing", async () => {
+    const leaky = [
+      `fetch failed with ${FAKE_BEARER}`,
+      `GITHUB_TOKEN=${FAKE_GITHUB_TOKEN}`,
+      "at /home/joel/Code/joelhooks/joelclaw-wiki/src/cli/wiki.ts:42",
+    ].join("\n");
+    const edition = errorOf(
+      await runBuildEdition(rejectingExec(execRejection({ code: 1, stderr: leaky })).exec),
+    );
+    const fromJson = errorOf(
+      buildEditionFailure(
+        execRejection({
+          code: 1,
+          stdout: JSON.stringify({ state: "failed", error: `auth ${FAKE_BEARER} rejected` }),
+        }),
+      ),
+    );
+    const staticError = errorOf(buildStaticFailure(execRejection({ code: 1, stdout: leaky })));
+    for (const text of [edition, fromJson, staticError]) {
+      expect(text).not.toContain(FAKE_GITHUB_TOKEN);
+      expect(text).not.toContain(FAKE_BEARER.slice(7));
+      expect(text).not.toContain("/home/joel");
+    }
+    expect(edition).toContain("[REDACTED]");
+    expect(edition).toContain("wiki.ts:42");
+  });
+
+  test("the whole composed error is redacted: tokens in state, code and signal", () => {
+    const inState = buildEditionFailure(
+      execRejection({
+        code: 1,
+        stdout: JSON.stringify({ state: `failed ${FAKE_GITHUB_TOKEN}`, error: "boom" }),
+      }),
+    );
+    if (inState.ok) throw new Error("expected failure");
+    expect(inState.error).toStartWith("exit 1: failed [REDACTED]: boom");
+    // state also reaches OTEL metadata, so it is redacted too.
+    expect(inState.state).toBe("failed [REDACTED]");
+
+    const inCode = errorOf(
+      buildStaticFailure(execRejection({ code: FAKE_GITHUB_TOKEN, stderr: "spawn failed" })),
+    );
+    expect(inCode).toBe("error [REDACTED]: stderr:\nspawn failed");
+
+    const inSignal = errorOf(
+      buildEditionFailure(execRejection({ signal: FAKE_BEARER, stderr: "killed" })),
+    );
+    expect(inSignal).toBe("signal Bearer [REDACTED]: killed");
+    for (const text of [inState.error, inCode, inSignal]) {
+      expect(text).not.toContain(FAKE_GITHUB_TOKEN);
+      expect(text).not.toContain(FAKE_BEARER.slice(7));
+    }
+  });
+
+  test("a home path sitting right at the tail cut is redacted before slicing", () => {
+    const path = "/home/joel/Code/client-project/src/file.ts";
+    // A raw last-1,500 cut would land inside the path, leaving "ient-project/src/file.ts".
+    const stderr = `${path} ${"y".repeat(1_475)}`;
+    expect(stderr.slice(-1_500)).toStartWith("ient-project/src/file.ts ");
+    for (const text of [
+      errorOf(buildEditionFailure(execRejection({ code: 1, stderr }))),
+      errorOf(buildStaticFailure(execRejection({ code: 1, stderr }))),
+    ]) {
+      expect(text).not.toContain("project");
+      expect(text).not.toContain("/home");
+      expect(text).toEndWith("y".repeat(40));
+    }
+  });
+
+  test("a single 1,500-character stderr line keeps its last characters", () => {
+    const line = `${"q".repeat(1_500 - "FAILED-AT-THE-END".length)}FAILED-AT-THE-END`;
+    expect(line).toHaveLength(1_500);
+    const edition = errorOf(buildEditionFailure(execRejection({ code: 1, stderr: line })));
+    expect(edition).toBe(`exit 1: ${line}`);
+    const staticError = errorOf(buildStaticFailure(execRejection({ code: 1, stderr: line })));
+    expect(staticError).toEndWith("FAILED-AT-THE-END");
+    // A 3,000-character line with a path past the old 1,500 cap: redacted, end kept.
+    const long = `${"w ".repeat(1_000)}at /home/joel/private/x.ts ${"v".repeat(900)}END`;
+    const longError = errorOf(buildEditionFailure(execRejection({ code: 1, stderr: long })));
+    expect(longError).toEndWith("END");
+    expect(longError).not.toContain("/home");
+  });
+
+  test("a secret cut by the tail boundary is still redacted", () => {
+    const stderr = `token=${FAKE_GITHUB_TOKEN} ${"y".repeat(1_480)}`;
+    const error = errorOf(buildEditionFailure(execRejection({ code: 1, stderr })));
+    expect(error).not.toContain(FAKE_GITHUB_TOKEN.slice(-12));
+  });
+
+  test("each phase error is capped at 2,000 characters and keeps the end", async () => {
+    const huge = (label: string) =>
+      `${label}-start\n${"line of build noise\n".repeat(2_000)}${label}-end`;
+    const built = parseEditionBuild(JSON.stringify({ state: "built", editionId: "e" }));
+    const staticError = errorOf(
+      await runBuildStatic(
+        built,
+        rejectingExec(execRejection({ code: 1, stdout: huge("out"), stderr: huge("err") })).exec,
+      ),
+    );
+    expect(staticError.length).toBeLessThanOrEqual(limits.PHASE_ERROR_MAX_CHARS);
+    expect(staticError).toContain("err-end");
+    expect(staticError).toEndWith("out-end");
+    expect(staticError).not.toContain("out-start");
+
+    const editionError = errorOf(
+      await runBuildEdition(rejectingExec(execRejection({ code: 1, stderr: huge("err") })).exec),
+    );
+    expect(editionError.length).toBeLessThanOrEqual(limits.PHASE_ERROR_MAX_CHARS);
+    expect(editionError).toEndWith("err-end");
+
+    const jsonError = errorOf(
+      buildEditionFailure(
+        execRejection({
+          code: 1,
+          stdout: JSON.stringify({ state: "failed", error: "z".repeat(5_000) }),
+        }),
+      ),
+    );
+    expect(jsonError.length).toBeLessThanOrEqual(limits.PHASE_ERROR_MAX_CHARS);
+    // The detail leads, so the cap can never cut it.
+    expect(jsonError).toStartWith("exit 1: failed: zzz");
+
+    const timedOutJson = errorOf(
+      await runBuildEdition(
+        rejectingExec(
+          execRejection({
+            killed: true,
+            signal: "SIGTERM",
+            stdout: JSON.stringify({ state: "failed", error: "z".repeat(5_000) }),
+          }),
+        ).exec,
+        clockAfter(limits.COMMAND_TIMEOUT_MS),
+      ),
+    );
+    expect(timedOutJson.length).toBeLessThanOrEqual(limits.PHASE_ERROR_MAX_CHARS);
+    expect(timedOutJson).toStartWith("timeout after 600s (600000ms, SIGTERM): failed: zzz");
+  });
+});
+
+describe("wiki edition build wiring through the handler", () => {
+  const handler = (wikiEditionBuild as unknown as { fn: (ctx: unknown) => Promise<unknown> }).fn;
+  const EDITION_ARGS = ["run", "src/cli/wiki.ts", "edition", "build", "--gmail", "--json"];
+
+  afterEach(() => setExecFileForTest());
+
+  /** Runs the real step bodies; execFile answers per command from `answers`. */
+  async function runHandler(answers: { edition: () => unknown; static?: () => unknown }) {
+    const commands: string[][] = [];
+    setExecFileForTest(async (_file, args) => {
+      commands.push(args);
+      const answer = args.includes("edition") ? answers.edition() : answers.static?.();
+      if (answer instanceof Error) throw answer;
+      return answer as { stdout: string; stderr: string };
+    });
+    spyOn(telemetry, "emitOtelEvent").mockResolvedValue({} as never);
+    spyOn(notification, "notifyAgent").mockResolvedValue(undefined);
+    const notifyJoel = spyOn(joel, "notifyJoel").mockResolvedValue(undefined);
+    const steps: string[] = [];
+    const ctx = {
+      step: {
+        run: async (id: string, fn: () => Promise<unknown>) => {
+          steps.push(id);
+          return fn();
+        },
+        sendEvent: async () => undefined,
+      },
+    };
+    const outcome = await handler(ctx).then(
+      (value) => ({ ok: true as const, value }),
+      (error: unknown) => ({ ok: false as const, error }),
+    );
+    return { commands, steps, notifyJoel, outcome };
+  }
+
+  test("an edition failure skips the static build and its composed error reaches Joel's receipt", async () => {
+    const run = await runHandler({
+      edition: () =>
+        execRejection({
+          code: 1,
+          stdout: JSON.stringify({ state: "failed", error: "gmail quota exceeded" }),
+        }),
+      static: () => {
+        throw new Error("static build must not run");
+      },
+    });
+    expect(run.commands).toEqual([EDITION_ARGS]);
+    expect(run.steps).not.toContain("build-static");
+    expect(run.outcome.ok).toBe(false);
+    expect(run.notifyJoel).toHaveBeenCalledTimes(1);
+    expect(run.notifyJoel.mock.calls[0]?.[0].message).toContain(
+      "failed: build-edition: exit 1: failed: gmail quota exceeded",
+    );
+  });
+
+  test("exists on a rejected exit still runs the static build", async () => {
+    const run = await runHandler({
+      edition: () =>
+        execRejection({
+          code: 1,
+          stdout: JSON.stringify({ state: "exists", editionId: "fixture-edition" }),
+        }),
+      static: () => ({ stdout: "built", stderr: "" }),
+    });
+    expect(run.commands).toEqual([EDITION_ARGS, ["run", "build"]]);
+    expect(run.steps).toContain("build-static");
+    expect(run.outcome).toMatchObject({ ok: true, value: { status: "built" } });
+    expect(run.notifyJoel).not.toHaveBeenCalled();
+  });
+
+  test("a static failure's composed error reaches Joel's receipt", async () => {
+    const run = await runHandler({
+      edition: () => ({
+        stdout: JSON.stringify({ state: "built", editionId: "fixture-edition" }),
+        stderr: "",
+      }),
+      static: () => execRejection({ code: 1, stderr: "search-index: duplicate id foo" }),
+    });
+    expect(run.commands).toEqual([EDITION_ARGS, ["run", "build"]]);
+    expect(run.outcome.ok).toBe(false);
+    expect(run.notifyJoel.mock.calls[0]?.[0].message).toContain(
+      "failed: build-static: exit 1: stderr:\nsearch-index: duplicate id foo",
+    );
+  });
+});
 
 describe("wiki edition build", () => {
   test("parses edition state and blocked source runs", () => {
@@ -36,7 +584,7 @@ describe("wiki edition build", () => {
   });
 
   for (const state of ["failed", "cancelled"]) {
-    test(`preserves ${state} stdout state, error and source kinds without observations`, () => {
+    test(`preserves ${state} stdout state and error; copies no source runs or kinds`, () => {
       const result = buildEditionFailure({
         stdout: JSON.stringify({
           state,
@@ -53,15 +601,12 @@ describe("wiki edition build", () => {
         phase: "build-edition",
         state,
         error: `${state}: fixture error`,
-        sourceRuns: [
-          { kind: "mail", status: "failed" },
-          { kind: "notes", status: "blocked" },
-        ],
       });
-      const text = buildNotification({ buildEdition: result, blockedCount: 1 });
+      const text = buildNotification({ buildEdition: result, blockedCount: 0 });
       expect(text).toContain(`${state}: fixture error`);
-      expect(text).toContain("failed: mail, blocked: notes");
-      expect(text).not.toContain("private-fixture-content");
+      expect(text).not.toContain("source run kinds");
+      for (const leaked of ["mail", "notes", "private-fixture-content"])
+        expect(text).not.toContain(leaked);
     });
   }
 
@@ -79,16 +624,16 @@ describe("wiki edition build", () => {
     ).toMatchObject({ ok: true, state: "exists", editionId: "fixture-edition" });
   });
 
-  test("static failure includes only the last 600 stderr characters", () => {
+  test("static failure includes only the last 1,500 stderr characters", () => {
     const result = buildStaticFailure(
       Object.assign(new Error("Command failed"), {
-        stderr: `${"x".repeat(700)}vite adapter failed`,
+        stderr: `${"x".repeat(1_700)}vite adapter failed`,
       }),
     );
     expect(result).toMatchObject({ ok: false, phase: "build-static" });
     if (result.ok) throw new Error("expected failure");
-    expect(result.error).toEndWith(`${"x".repeat(581)}vite adapter failed`);
-    expect(result.error).not.toContain("x".repeat(601));
+    expect(result.error).toEndWith(`${"x".repeat(1_481)}vite adapter failed`);
+    expect(result.error).not.toContain("x".repeat(1_482));
   });
 
   test("failures go to Joel and the morning receipt goes to Rat King", async () => {
@@ -129,19 +674,17 @@ describe("wiki edition build", () => {
       };
       if (failure) await expect(handler(ctx)).rejects.toThrow("failed: fixture error");
       else await expect(handler(ctx)).resolves.toMatchObject({ status: "blocked" });
+      // A failed edition copies no source runs, so its receipt counts none.
       expect(notifyJoel).toHaveBeenLastCalledWith({
         kind: "needs_joel",
         source: "wiki-edition-build",
-        message: expect.stringContaining("blocked source runs: 1"),
+        message: expect.stringContaining(`blocked source runs: ${failure ? 0 : 1}`),
       });
-      if (failure)
-        expect(notifyJoel).toHaveBeenLastCalledWith(
-          expect.objectContaining({
-            message: expect.stringMatching(
-              /failed: fixture error[\s\S]*failed: mail|blocked: mail/,
-            ),
-          }),
-        );
+      if (failure) {
+        const message = notifyJoel.mock.calls.at(-1)?.[0].message ?? "";
+        expect(message).toContain("failed: build-edition: failed: fixture error");
+        expect(message).not.toContain("mail");
+      }
       expect(steps).toContain("notify-wiki-edition-build-receipt");
       if (failure) {
         expect(sends).toEqual([]);
@@ -151,7 +694,7 @@ describe("wiki edition build", () => {
             error: "build-edition: failed: fixture error",
             metadata: expect.objectContaining({
               buildState: "failed",
-              failedSourceRunKinds: [{ status: "blocked", kind: "mail" }],
+              failedSourceRunKinds: [],
             }),
           }),
         );
