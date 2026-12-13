@@ -217,17 +217,18 @@ function cappedField(value: string): string {
 }
 
 /**
- * The CLI's failure JSON. Only an allowlist of string fields is read
- * (state, error, editionId, phase). Nothing else from the JSON, sourceRuns
- * and their kinds included, is copied into a failed result.
+ * The CLI's failure JSON, read straight from the raw object before any success
+ * parsing. Only an allowlist of string fields is read (state, error,
+ * editionId, phase). Nothing else from the JSON, sourceRuns and their kinds
+ * included, is read or copied into a failed result.
  */
 function failedEditionResult(
-  parsed: BuildEditionSuccess,
+  json: JsonRecord,
   streams: { stderr?: string; exit?: string } = {},
 ): BuildStepResult {
-  const field = (key: "error" | "editionId" | "phase") => stringValue(parsed.result[key]);
+  const field = (key: "error" | "editionId" | "phase") => stringValue(json[key]);
   // state, phase and editionId are capped so the CLI error keeps most of the budget.
-  const state = cappedField(typeof parsed.state === "string" ? parsed.state : "unknown");
+  const state = cappedField(typeof json.state === "string" ? json.state : "unknown");
   const phase = field("phase");
   const editionId = field("editionId");
   const context = [
@@ -257,10 +258,9 @@ function buildEditionFailure(
   const exit = exitDetail(error, timeoutMs, elapsedMs);
   const json = wholeStdoutObject(stringField(error, "stdout"));
   if (json !== null) {
-    const parsed = editionFromJson(json);
-    if (parsed.state === "exists") return parsed;
+    if (json.state === "exists") return editionFromJson(json);
     // The CLI's own failure JSON ({ state, error }) is the real error.
-    if (typeof json.state === "string") return failedEditionResult(parsed, { stderr, exit });
+    if (typeof json.state === "string") return failedEditionResult(json, { stderr, exit });
   }
   // Every other case ignores stdout: the stderr tail, or nothing.
   const reason = outputTail(stderr, OUTPUT_TAIL_CHARS) || "no error text";
@@ -292,6 +292,9 @@ function buildStaticFailure(
   return { ok: false, phase: "build-static", error: phaseError(exit, reason) };
 }
 
+// Elapsed time for timeout-vs-signal must not move with wall-clock changes.
+const monotonicNow = (): number => performance.now();
+
 // Tests swap this to drive real rejection shapes through the handler.
 let execFileImpl: ExecFileFn = execFile;
 
@@ -301,7 +304,7 @@ function setExecFileForTest(exec?: ExecFileFn): void {
 
 async function runBuildEdition(
   exec: ExecFileFn = execFileImpl,
-  clock: () => number = Date.now,
+  clock: () => number = monotonicNow,
 ): Promise<BuildStepResult> {
   const started = clock();
   try {
@@ -310,13 +313,22 @@ async function runBuildEdition(
       ["run", "src/cli/wiki.ts", "edition", "build", "--gmail", "--json"],
       { cwd: WIKI_CWD, timeout: COMMAND_TIMEOUT_MS },
     );
-    const parsed = parseEditionBuild(stdout);
+    const json = wholeStdoutObject(stdout);
+    // Exit 0 without the CLI's one JSON object is a failure; stdout is never used.
+    if (json === null) {
+      const reason = outputTail(stderr, OUTPUT_TAIL_CHARS) || "no error text";
+      return {
+        ok: false,
+        phase: "build-edition",
+        error: phaseError("", "stdout was not one JSON object", reason),
+      };
+    }
     // the machine can terminate in failed/cancelled WITHOUT the process
     // crashing — a parseable JSON payload is not success; the state is.
-    if (parsed.state === "failed" || parsed.state === "cancelled") {
-      return failedEditionResult(parsed, { stderr });
+    if (json.state === "failed" || json.state === "cancelled") {
+      return failedEditionResult(json, { stderr });
     }
-    return parsed;
+    return editionFromJson(json);
   } catch (error) {
     return buildEditionFailure(error, COMMAND_TIMEOUT_MS, clock() - started);
   }
@@ -325,7 +337,7 @@ async function runBuildEdition(
 async function runBuildStatic(
   built: BuildStepResult,
   exec: ExecFileFn = execFileImpl,
-  clock: () => number = Date.now,
+  clock: () => number = monotonicNow,
 ): Promise<BuildStepResult> {
   const started = clock();
   try {
