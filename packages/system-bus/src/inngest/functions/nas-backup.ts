@@ -1523,15 +1523,23 @@ export async function exportOtelEvents(
   }
 
   const writer = createWriteStream(outputPath, { flags: "w" });
-  // Listen for a writer error from the start, so one raised while a page is
-  // being fetched is caught instead of crashing the worker.
+  // Attach every listener at creation so no writer event is missed: an error
+  // raised while a page is being fetched, or one raised while closing.
   let writeError: unknown;
+  writer.on("error", (error: unknown) => {
+    writeError ??= error;
+  });
   const flushed = new Promise<void>((resolve, reject) => {
     writer.once("finish", resolve);
     writer.once("error", reject);
   });
-  flushed.catch((error: unknown) => {
-    writeError = error;
+  flushed.catch(() => {
+    // Recorded in writeError; awaited below on the success path.
+  });
+  // "close" fires only after the async open has settled and the descriptor is
+  // released, so removing the file after it can't race a late open.
+  const closed = new Promise<void>((resolve) => {
+    writer.once("close", () => resolve());
   });
   let completed = false;
   try {
@@ -1548,11 +1556,16 @@ export async function exportOtelEvents(
     }
     writer.end();
     await flushed;
+    await closed;
+    // A failed close means the archive may be incomplete; the rotation must not
+    // go on to delete the source events.
+    if (writeError) throw writeError;
     completed = true;
   } finally {
-    // Any path that did not flush the whole export removes the partial archive.
+    // Any path that did not flush and close the whole export removes the partial archive.
     if (!completed) {
       writer.destroy();
+      await closed;
       await rm(outputPath, { force: true });
     }
   }

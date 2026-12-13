@@ -259,34 +259,73 @@ describe("OTEL export", () => {
       }),
       { status: 200 },
     );
+  const emptyPage = () => new Response(JSON.stringify({ hits: [] }), { status: 200 });
   const missing = () => new Response('{"message":"Collection not found"}', { status: 404 });
 
-  test("a missing collection on the first page writes nothing and returns null", async () => {
+  // Wrap the real createWriteStream so each test can wait for every archive
+  // stream to close (its async open has finished either way) before asserting.
+  const captureStreams = (hook?: (stream: fs.WriteStream) => void) => {
+    const realCreate = fs.createWriteStream;
+    const closed: Array<Promise<void>> = [];
+    spyOn(fs, "createWriteStream").mockImplementation(((path: string, options: unknown) => {
+      const stream = realCreate(path, options as never);
+      closed.push(new Promise<void>((resolve) => stream.once("close", () => resolve())));
+      hook?.(stream);
+      return stream;
+    }) as never);
+    return {
+      count: () => closed.length,
+      settled: () => Promise.all(closed),
+    };
+  };
+  const runExport = (responses: Response[], outputPath: string) =>
+    withFetch(responses, () =>
+      exportOtelEvents(0, outputPath).then(
+        (value) => ({ value, error: undefined as unknown }),
+        (error: unknown) => ({ value: undefined, error }),
+      ),
+    );
+  const withDir = async (run: (outputPath: string) => Promise<void>) => {
     const dir = await mkdtemp(join(tmpdir(), "otel-export-"));
-    const outputPath = join(dir, "otel.jsonl");
     try {
-      expect(await withFetch([missing()], () => exportOtelEvents(0, outputPath))).toBeNull();
-      expect(existsSync(outputPath)).toBe(false);
+      await run(join(dir, "otel.jsonl"));
     } finally {
+      mock.restore();
       await rm(dir, { recursive: true, force: true });
     }
+  };
+
+  test("a missing collection on the first page opens nothing and returns null", async () => {
+    await withDir(async (outputPath) => {
+      const streams = captureStreams();
+      const { value, error } = await runExport([missing()], outputPath);
+      expect(error).toBeUndefined();
+      expect(value).toBeNull();
+      expect(streams.count()).toBe(0);
+      expect(existsSync(outputPath)).toBe(false);
+    });
+  });
+
+  test("a complete export closes the archive and keeps it", async () => {
+    await withDir(async (outputPath) => {
+      const streams = captureStreams();
+      const { value, error } = await runExport([fullPage(), emptyPage()], outputPath);
+      await streams.settled();
+      expect(error).toBeUndefined();
+      expect(value).toBe(250);
+      expect(existsSync(outputPath)).toBe(true);
+    });
   });
 
   test("a failure after page 1 throws and removes the partial archive", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "otel-export-"));
-    const outputPath = join(dir, "otel.jsonl");
-    try {
-      const outcome = await withFetch([fullPage(), missing()], () =>
-        exportOtelEvents(0, outputPath).then(
-          () => undefined,
-          (error: unknown) => error,
-        ),
-      );
-      expect(String((outcome as Error).message)).toContain("(404)");
+    await withDir(async (outputPath) => {
+      const streams = captureStreams();
+      const { error } = await runExport([fullPage(), missing()], outputPath);
+      await streams.settled();
+      expect(String((error as Error).message)).toContain("(404)");
+      expect(streams.count()).toBe(1);
       expect(existsSync(outputPath)).toBe(false);
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
+    });
   });
 
   test("matches only the export's own 404 status prefix", () => {
@@ -305,37 +344,66 @@ describe("OTEL export", () => {
   });
 
   test("a writer error after data was written removes the partial archive", async () => {
-    const dir = await mkdtemp(join(tmpdir(), "otel-export-"));
-    const outputPath = join(dir, "otel.jsonl");
-    const realCreate = fs.createWriteStream;
-    let written = 0;
-    spyOn(fs, "createWriteStream").mockImplementation(((path: string, options: unknown) => {
-      const stream = realCreate(path, options as never);
-      const realWrite = stream.write.bind(stream);
-      stream.write = ((chunk: unknown, ...rest: unknown[]) => {
-        written += 1;
-        const accepted = (realWrite as (...args: unknown[]) => boolean)(chunk, ...rest);
-        // Fail the disk once data is on its way, while the next page is being fetched.
-        if (written === 10) process.nextTick(() => stream.destroy(new Error("ENOSPC: simulated")));
-        return accepted;
-      }) as typeof stream.write;
-      return stream;
-    }) as never);
-    try {
-      const outcome = await withFetch(
-        [fullPage(), new Response(JSON.stringify({ hits: [] }), { status: 200 })],
-        () =>
-          exportOtelEvents(0, outputPath).then(
-            () => undefined,
-            (error: unknown) => error,
-          ),
-      );
+    await withDir(async (outputPath) => {
+      let written = 0;
+      const streams = captureStreams((stream) => {
+        const realWrite = stream.write.bind(stream);
+        stream.write = ((chunk: unknown, ...rest: unknown[]) => {
+          written += 1;
+          const accepted = (realWrite as (...args: unknown[]) => boolean)(chunk, ...rest);
+          // Fail the disk once data is on its way, while the next page is being fetched.
+          if (written === 10) {
+            process.nextTick(() => stream.destroy(new Error("ENOSPC: simulated")));
+          }
+          return accepted;
+        }) as typeof stream.write;
+      });
+      const { error } = await runExport([fullPage(), emptyPage()], outputPath);
+      await streams.settled();
       expect(written).toBeGreaterThan(10);
-      expect(String((outcome as Error).message)).toContain("ENOSPC");
+      expect(String((error as Error).message)).toContain("ENOSPC");
       expect(existsSync(outputPath)).toBe(false);
-    } finally {
-      mock.restore();
-      await rm(dir, { recursive: true, force: true });
-    }
+    });
+  });
+
+  test("an error while closing a fully written archive throws and removes it", async () => {
+    await withDir(async (outputPath) => {
+      const streams = captureStreams((stream) => {
+        const target = stream as unknown as {
+          _destroy: (error: Error | null, callback: (error?: Error | null) => void) => void;
+        };
+        const realDestroy = target._destroy.bind(stream);
+        // The data flushes ("finish"), then closing the file descriptor fails.
+        target._destroy = (error, callback) =>
+          realDestroy(error, (closeError) =>
+            callback(closeError ?? error ?? new Error("EIO: simulated close failure")),
+          );
+      });
+      const { value, error } = await runExport([fullPage(), emptyPage()], outputPath);
+      await streams.settled();
+      expect(value).toBeUndefined();
+      expect(String((error as Error).message)).toContain("EIO");
+      expect(existsSync(outputPath)).toBe(false);
+    });
+  });
+
+  test("a failure while the archive is still opening removes it once the open lands", async () => {
+    await withDir(async (outputPath) => {
+      const streams = captureStreams((stream) => {
+        const target = stream as unknown as {
+          _construct: (callback: (error?: Error | null) => void) => void;
+        };
+        const realConstruct = target._construct.bind(stream);
+        // Hold the open back, as a slow disk does on macOS, so the page-2 failure and
+        // its cleanup run before the file exists.
+        target._construct = (callback) => {
+          setTimeout(() => realConstruct(callback), 50);
+        };
+      });
+      const { error } = await runExport([fullPage(), missing()], outputPath);
+      await streams.settled();
+      expect(String((error as Error).message)).toContain("(404)");
+      expect(existsSync(outputPath)).toBe(false);
+    });
   });
 });
