@@ -80,11 +80,48 @@ const login = ["admin", password].join(":");
 const jwtParts = { header: `eyJ${alnum(12)}`, payload: `eyJ${alnum(20)}`, signature: alnum(16) };
 const jwt = [jwtParts.header, jwtParts.payload, jwtParts.signature].join(".");
 
+// Non-ASCII characters: `{6,}` under /u counts code points, so an astral
+// character is one character of a password, not two.
+const ASTRAL = "\u{1D4B3}";
+const BMP = "\u00E9";
+
+/** User and password lengths at 5 and 6 code points, with astral and BMP non-ASCII inside. */
+function codePointCases(): { input: string; masked: boolean }[] {
+  const passwords = [
+    [`abcd${ASTRAL}`, false],
+    [`abcde${ASTRAL}`, true],
+    [`${BMP}${ASTRAL}${BMP}${ASTRAL}${BMP}`, false],
+    [`${BMP}${ASTRAL}${BMP}${ASTRAL}${BMP}${ASTRAL}`, true],
+    [BMP.repeat(5), false],
+    [BMP.repeat(6), true],
+    [ASTRAL.repeat(3), false],
+    [ASTRAL.repeat(5), false],
+    [ASTRAL.repeat(6), true],
+  ] as const;
+  const users = ["u", BMP, ASTRAL, `u${ASTRAL}${BMP}`];
+  const cases: { input: string; masked: boolean }[] = [];
+  for (const scheme of ["9", "DB_postgres", "postgres", "x_9"]) {
+    for (const user of users) {
+      for (const [password, masked] of passwords) {
+        cases.push({ input: `${scheme}://${user}:${password}@h`, masked });
+      }
+    }
+  }
+  return cases;
+}
+
 // Quoted paths with spaces next to credential URLs, as wiki-edition-build
 // receipts carry them. Built from pieces: `home` is a made-up home directory.
 const home = ["", "home", "alice"].join("/");
 function wikiReceiptCorpus(): string[] {
-  const pw = alnum(10);
+  const passwords = [alnum(10), `ab${ASTRAL}cd${BMP}f`];
+  const dirs = [
+    "Private Client",
+    "Cl\u00EFent \u00DCnterlagen",
+    "\u6570\u636E \u76EE\u5F55",
+    `${ASTRAL}\u{1D4B4} notes`,
+  ];
+  const pw = passwords[0];
   const inputs = [
     // The #122 repro: a widened rule swallowed the closing quote here.
     `see '${home}/Private Client/draft 9://u:abcdefgh'@tail`,
@@ -98,15 +135,19 @@ function wikiReceiptCorpus(): string[] {
   for (const quote of quotes) {
     for (const scheme of schemes) {
       for (const tail of tails) {
-        const url = `${scheme}://u:${pw}${tail}`;
-        inputs.push(
-          `see ${quote}${home}/Private Client/draft ${url}${quote} done`,
-          `see ${quote}${home}/Private Client/draft ${url}${quote}@tail`,
-          `see ${quote}${home}/Private Client/draft${quote} ${url} done`,
-          `see ${url} ${quote}${home}/Private Client/draft${quote}`,
-          `see ${quote}~/Private Client/${url}${quote}`,
-          `cd ${home}/Private/${url}`,
-        );
+        for (const dir of dirs) {
+          for (const password of passwords) {
+            const url = `${scheme}://u:${password}${tail}`;
+            inputs.push(
+              `see ${quote}${home}/${dir}/draft ${url}${quote} done`,
+              `see ${quote}${home}/${dir}/draft ${url}${quote}@tail`,
+              `see ${quote}${home}/${dir}/draft${quote} ${url} done`,
+              `see ${url} ${quote}${home}/${dir}/draft${quote}`,
+              `see ${quote}~/${dir}/${url}${quote}`,
+              `cd ${home}/${dir.split(" ")[0]}/${url}`,
+            );
+          }
+        }
       }
     }
   }
@@ -183,6 +224,7 @@ function parityCorpus(): string[] {
     `]9://u:${password}@h ${REDACTED_SECRET}x_9://${REDACTED_SECRET}@h`,
     ...wikiReceiptCorpus(),
     ...unicodeBoundaryCorpus(),
+    ...codePointCases().map(({ input }) => input),
     ...[2, 3, 4, 5, 6, 7].map(eyJSegments),
     ...[2, 3, 4, 5, 6, 7].map((count) => `x-${eyJSegments(count)}.`),
   ];
@@ -246,8 +288,9 @@ const NOT_IN_PASSWORD = /[\s@/'"`]/u;
 /**
  * The missed-URL-credential rule written as a plain scan, to compare against:
  * from the start of each [A-Za-z0-9+.-] run, `://`, a user, `:`, a password
- * of 6 or more characters, then `@`. User and password hold no whitespace,
- * quote, `/` or `@` (nor `:` in the user); they become [REDACTED].
+ * of 6 or more code points (as `{6,}` counts under /u), then `@`. User and
+ * password hold no whitespace, quote, `/` or `@` (nor `:` in the user); they
+ * become [REDACTED].
  */
 function maskMissedUrlCredentialsSpec(text: string): string {
   let out = "";
@@ -272,7 +315,7 @@ function maskMissedUrlCredentialsSpec(text: string): string {
       text.startsWith("://", runEnd) &&
       userEnd > userStart &&
       text[userEnd] === ":" &&
-      passwordEnd - userEnd - 1 >= 6 &&
+      Array.from(text.slice(userEnd + 1, passwordEnd)).length >= 6 &&
       text[passwordEnd] === "@";
     out += matched ? `${text.slice(at, userStart)}${REDACTED_SECRET}` : text.slice(at, runEnd);
     at = matched ? passwordEnd : runEnd;
@@ -361,6 +404,19 @@ describe("redactSecrets keeps main's output and masks only more", () => {
     }
   });
 
+  test("counts user and password length in code points, as the regex does", () => {
+    for (const { input, masked } of codePointCases()) {
+      const output = redactSecrets(input);
+      expect({ input, output }).toEqual({
+        input,
+        output: maskMissedUrlCredentialsSpec(mainRedactSecrets(input)),
+      });
+      expect({ input, masked: output !== input }).toEqual({ input, masked });
+      // Letter-led schemes are main's rule: the same count, on main itself.
+      if (input.startsWith("postgres")) expect(output).toBe(mainRedactSecrets(input));
+    }
+  });
+
   test("never matches across a quote, whitespace or a short password", () => {
     for (const input of [
       "9://u:pw'123456@h",
@@ -377,9 +433,15 @@ describe("redactSecrets keeps main's output and masks only more", () => {
 
   test("a wiki receipt line hides everything main's pipeline hid", () => {
     // wiki-edition-build runs redactSecrets, then redactJoelMessage per line.
-    // A word main's pipeline dropped (a directory, a password) stays dropped.
+    // A word main's pipeline dropped (a directory, a password) stays dropped,
+    // and so does every letter-or-digit fragment of it down to 2 characters,
+    // non-ASCII included.
     const placeholders = /\[(?:REDACTED|address|host|path)\]/gu;
-    const words = (text: string) => new Set(text.match(/[A-Za-z0-9_+.-]{3,}/gu) ?? []);
+    const words = (text: string) =>
+      new Set([
+        ...(text.match(/[\p{L}\p{N}_+.-]{2,}/gu) ?? []),
+        ...(text.match(/[\p{L}\p{N}]{2,}/gu) ?? []),
+      ]);
     let hidden = 0;
     for (const input of wikiReceiptCorpus()) {
       const main = redactJoelMessage(mainRedactSecrets(input)).replace(placeholders, " ");
