@@ -124,9 +124,9 @@ function exitDetail(error: unknown, timeoutMs: number): string {
 }
 
 /**
- * Redacted tail of one output stream. Secrets are stripped from the whole
- * stream before slicing, so a cut can never leave half a token behind; paths,
- * hosts and addresses go through the Joel-message redactor after slicing.
+ * Tail of one output stream. Secrets are stripped from the WHOLE stream before
+ * slicing, so a cut can never leave half a token behind. The composed phase
+ * error is redacted again as a whole in `phaseError`.
  */
 function outputTail(text: string, maxChars: number): string {
   const cleaned = redactSecrets(text).trim();
@@ -137,27 +137,69 @@ function outputTail(text: string, maxChars: number): string {
     const newline = tail.indexOf("\n");
     if (newline >= 0 && newline < 200) tail = tail.slice(newline + 1);
   }
-  return redactJoelMessage(tail).trim();
+  return tail.trim();
 }
 
-function capPhaseError(text: string): string {
-  return text.length > PHASE_ERROR_MAX_CHARS ? text.slice(0, PHASE_ERROR_MAX_CHARS) : text;
+/**
+ * Redact a complete string once: secrets over the whole text, then paths,
+ * hosts and addresses line by line. redactJoelMessage caps its input at 1,500
+ * characters from the front, so it runs per line to keep the end of a tail
+ * (where the failure is) instead of dropping it. None of its patterns span a
+ * newline, so per-line is the same redaction.
+ */
+function redactComposed(text: string): string {
+  return redactSecrets(text)
+    .split("\n")
+    .map((line) => redactJoelMessage(line))
+    .join("\n");
+}
+
+/**
+ * The single place a phase error is built: detail first (exit, signal,
+ * timeout) so the cap can never cut it, all parts joined, the whole string
+ * redacted, then capped.
+ */
+function phaseError(exit: string, ...parts: string[]): string {
+  const composed = [exit, ...parts].filter((part) => part.trim().length > 0).join(": ");
+  const redacted = redactComposed(composed);
+  return redacted.length > PHASE_ERROR_MAX_CHARS
+    ? redacted.slice(0, PHASE_ERROR_MAX_CHARS)
+    : redacted;
+}
+
+function isScalar(value: unknown): boolean {
+  return value === null || ["string", "number", "boolean"].includes(typeof value);
+}
+
+/**
+ * The stdout fallback when the CLI's JSON has no usable error. The JSON's
+ * sourceRuns and nested objects can carry observation content (private mail),
+ * so only top-level scalar fields are kept, re-serialised, then tailed.
+ */
+function jsonStdoutTail(result: JsonRecord): string {
+  const scalars = Object.fromEntries(
+    Object.entries(result).filter(([key, value]) => key !== "sourceRuns" && isScalar(value)),
+  );
+  const keys = Object.keys(scalars).filter((key) => key !== "state" && key !== "error");
+  return keys.length > 0 ? outputTail(JSON.stringify(scalars), OUTPUT_TAIL_CHARS) : "";
 }
 
 function failedEditionResult(
   parsed: BuildEditionSuccess,
-  fallback = "",
-  exit = "",
+  streams: { stderr?: string; exit?: string } = {},
 ): BuildStepResult {
-  const state = typeof parsed.state === "string" ? parsed.state : "unknown";
-  const reason = stringValue(parsed.result.error)
-    ? redactJoelMessage(redactSecrets(String(parsed.result.error)))
-    : fallback || "no error text";
+  const rawState = typeof parsed.state === "string" ? parsed.state : "unknown";
+  const reason =
+    stringValue(parsed.result.error) ??
+    (outputTail(streams.stderr ?? "", OUTPUT_TAIL_CHARS) ||
+      jsonStdoutTail(parsed.result) ||
+      "no error text");
   return {
     ok: false,
     phase: "build-edition",
-    state,
-    error: capPhaseError(`${state}: ${reason}${exit ? ` (${exit})` : ""}`),
+    // state reaches OTEL metadata too, so it is redacted like the error.
+    state: redactComposed(rawState).slice(0, 200),
+    error: phaseError(streams.exit ?? "", rawState, reason),
     sourceRuns: parsed.sourceRuns
       .filter((run) => run.status === "failed" || run.status === "blocked")
       .map((run) => ({ status: run.status, kind: stringValue(run.kind) ?? "unknown" })),
@@ -177,7 +219,7 @@ function buildEditionFailure(
       if (parsed.state === "exists") return parsed;
       // The CLI's own failure JSON ({ state, error }) is the real error.
       if (typeof parsed.result.state === "string") {
-        return failedEditionResult(parsed, outputTail(stderr, OUTPUT_TAIL_CHARS), exit);
+        return failedEditionResult(parsed, { stderr, exit });
       }
     } catch {
       // Not the CLI's JSON; fall through to the stream tails. Invalid stdout is
@@ -187,12 +229,8 @@ function buildEditionFailure(
   const tail =
     outputTail(stderr, OUTPUT_TAIL_CHARS) ||
     outputTail(stdout, OUTPUT_TAIL_CHARS) ||
-    redactJoelMessage(redactSecrets(errorMessage(error)));
-  return {
-    ok: false,
-    phase: "build-edition",
-    error: capPhaseError([exit, tail].filter(Boolean).join("\n")),
-  };
+    errorMessage(error);
+  return { ok: false, phase: "build-edition", error: phaseError(exit, tail) };
 }
 
 function buildStaticFailure(
@@ -203,6 +241,7 @@ function buildStaticFailure(
   // either stream, so keep both tails inside one 1,500-character budget.
   const stderr = redactSecrets(stringField(error, "stderr")).trim();
   const stdout = redactSecrets(stringField(error, "stdout")).trim();
+  // Budgets come from secret-redacted lengths; phaseError redacts the result again.
   const half = OUTPUT_TAIL_CHARS / 2;
   const stderrBudget = Math.min(stderr.length, Math.max(half, OUTPUT_TAIL_CHARS - stdout.length));
   const stdoutBudget = OUTPUT_TAIL_CHARS - stderrBudget;
@@ -213,20 +252,13 @@ function buildStaticFailure(
     stderrTail && `stderr:\n${stderrTail}`,
     stdoutTail && `stdout:\n${stdoutTail}`,
   ].filter(Boolean);
-  const lines =
-    streams.length > 0
-      ? [exit, ...streams]
-      : [exit, redactJoelMessage(redactSecrets(errorMessage(error))).slice(0, 300)];
-  return {
-    ok: false,
-    phase: "build-static",
-    error: capPhaseError(lines.filter(Boolean).join("\n")),
-  };
+  const reason = streams.length > 0 ? streams.join("\n") : errorMessage(error).slice(0, 300);
+  return { ok: false, phase: "build-static", error: phaseError(exit, reason) };
 }
 
 async function runBuildEdition(exec: ExecFileFn = execFile): Promise<BuildStepResult> {
   try {
-    const { stdout } = await exec(
+    const { stdout, stderr } = await exec(
       "bun",
       ["run", "src/cli/wiki.ts", "edition", "build", "--gmail", "--json"],
       { cwd: WIKI_CWD, timeout: COMMAND_TIMEOUT_MS },
@@ -235,7 +267,7 @@ async function runBuildEdition(exec: ExecFileFn = execFile): Promise<BuildStepRe
     // the machine can terminate in failed/cancelled WITHOUT the process
     // crashing — a parseable JSON payload is not success; the state is.
     if (parsed.state === "failed" || parsed.state === "cancelled") {
-      return failedEditionResult(parsed);
+      return failedEditionResult(parsed, { stderr });
     }
     return parsed;
   } catch (error) {
@@ -290,7 +322,7 @@ export const __wikiEditionBuildTestUtils = {
   buildStaticFailure,
   runBuildEdition,
   runBuildStatic,
-  limits: { COMMAND_TIMEOUT_MS, SITE_BUILD_TIMEOUT_MS, PHASE_ERROR_MAX_CHARS },
+  limits: { COMMAND_TIMEOUT_MS, SITE_BUILD_TIMEOUT_MS, PHASE_ERROR_MAX_CHARS, WIKI_CWD },
 };
 
 export const wikiEditionBuild = inngest.createFunction(
