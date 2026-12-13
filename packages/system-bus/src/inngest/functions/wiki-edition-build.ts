@@ -152,11 +152,16 @@ const HOST_KEYWORD = /\b(host(?:name)?[=: ]+|ssh\s+)(?:[\w.-]+@)?[\w.-]+/giu;
 const HOST_FAILED = /\bon\s+[\w.-]+\s+(failed|unreachable|refused)\b/giu;
 const HOST_BEFORE_PATH = /(?<![\w.-])[\w.-]+:(?=\uE002)/gu;
 const TRAILING_PUNCTUATION = ".,;:!?)]";
-// Basename markers: private-use code points, stripped from the input first.
+// Basename markers: private-use code points. Every private-use character is
+// removed from the input before any rule runs (JOINERS), so only ours remain.
 const MARK_OPEN = "\uE002";
 const MARK_CLOSE = "\uE003";
-const MARKERS = /[\uE002\uE003]/gu;
 const MARKED = /\uE002(\d+)\uE003/gu;
+// Characters that can sit inside a value and hide it from the rules: control
+// (Cc) and format (Cf: zero-width space, BOM, soft hyphen) characters,
+// private-use code points (our markers and redactJoelMessage's U+E000/E001),
+// and backticks. Newlines and tabs are kept by the replacer.
+const JOINERS = /[`\p{Cc}\p{Cf}\p{Co}]/gu;
 
 /**
  * IPv6 test without importing node:net: redactJoelMessage turns a lone IP
@@ -186,7 +191,12 @@ function redactBasename(basename: string): string {
   return redactAddresses(redactSecrets(basename));
 }
 
-/** One whole line: URLs and paths to basenames, then addresses and hosts. */
+/**
+ * One whole line: URLs and paths to basenames, then addresses and hosts.
+ * Nothing is stripped afterwards. Restoring a basename is the one late join,
+ * so the email and IP rules run once more over the finished line: a quoted
+ * path cannot rebuild `10.0.0.12` around itself.
+ */
 function redactLine(line: string): string {
   const basenames: string[] = [];
   const mark = (path: string): string => {
@@ -199,9 +209,8 @@ function redactLine(line: string): string {
     basenames.push(parts.at(-1) ?? "[path]");
     return `${MARK_OPEN}${basenames.length - 1}${MARK_CLOSE}${punctuation}`;
   };
-  return redactAddresses(
+  const restored = redactAddresses(
     line
-      .replace(MARKERS, "")
       .replace(URL_ADDRESS, "[address]")
       .replace(QUOTED_PATH, (_, _quote: string, path: string) => mark(path))
       .replace(BARE_PATH, mark),
@@ -210,23 +219,17 @@ function redactLine(line: string): string {
     .replace(HOST_KEYWORD, "$1[host]")
     .replace(HOST_FAILED, "on [host] $1")
     .replace(HOST_BEFORE_PATH, "[host]:")
-    .replace(MARKED, (_, index: string) => redactBasename(basenames[Number(index)] ?? "[path]"))
-    .replace(/`/gu, "");
+    .replace(MARKED, (_, index: string) => redactBasename(basenames[Number(index)] ?? "[path]"));
+  return redactAddresses(restored);
 }
 
 /**
- * Control characters go first, before any rule runs: removed afterwards, a
- * BEL inside `10.0.\u00070.12` would hide the address from every rule and
- * then rejoin it. Newlines and tabs stay.
+ * Joiners go first, before secrets and every rule: removed afterwards, a BEL,
+ * backtick or marker inside `10.0.0.12` would hide the address from every
+ * rule and then rejoin it. Removed here, the rules see the joined value.
  */
-function dropControlChars(text: string): string {
-  return text
-    .split("")
-    .filter((char) => {
-      const code = char.charCodeAt(0);
-      return char === "\n" || char === "\t" || (code >= 32 && code !== 127);
-    })
-    .join("");
+function dropJoiners(text: string): string {
+  return text.replace(JOINERS, (char) => (char === "\n" || char === "\t" ? char : ""));
 }
 
 /**
@@ -236,7 +239,7 @@ function dropControlChars(text: string): string {
  * like `wiki.ts` into `[host]`.
  */
 function redactFull(text: string): string {
-  return redactSecrets(dropControlChars(text)).split("\n").map(redactLine).join("\n");
+  return redactSecrets(dropJoiners(text)).split("\n").map(redactLine).join("\n");
 }
 
 /** Tail of an already redacted text, dropping a partial first line when one is close. */

@@ -771,6 +771,62 @@ describe("wiki edition build redaction, blind review round 2", () => {
   });
 });
 
+describe("wiki edition build redaction, round 3", () => {
+  const { redactFull } = __wikiEditionBuildTestUtils;
+  const joiners = {
+    backtick: "`",
+    "U+E000": String.fromCharCode(0xe000),
+    "U+E001": String.fromCharCode(0xe001),
+    "zero-width space": String.fromCharCode(0x200b),
+  };
+
+  // One test per character and address shape, so each fails on its own.
+  const shapes = [
+    [
+      "email local part",
+      (j: string) => `mail joel${j}@example.com bounced`,
+      "mail [email] bounced",
+    ],
+    ["email domain", (j: string) => `mail joel@exa${j}mple.com bounced`, "mail [email] bounced"],
+    ["IPv4", (j: string) => `connect 10.0${j}.0.12 refused`, "connect [address] refused"],
+    [
+      "IPv4 with port",
+      (j: string) => `connect 10.0.0${j}.12:5432 refused`,
+      "connect [address]:5432 refused",
+    ],
+  ] as const;
+  for (const [name, joiner] of Object.entries(joiners)) {
+    for (const [shape, line, expected] of shapes) {
+      test(`a ${name} inside an ${shape} cannot hide it`, () => {
+        const stderr = line(joiner);
+        expect(redactFull(stderr)).toBe(expected);
+        expect(errorOf(buildEditionFailure(execRejection({ code: 1, stderr })))).toBe(
+          `exit 1: ${expected}`,
+        );
+        expect(errorOf(buildStaticFailure(execRejection({ code: 1, stderr })))).toBe(
+          `exit 1: stderr:\n${expected}`,
+        );
+      });
+    }
+  }
+
+  test("restoring a basename cannot rebuild an address around it", () => {
+    // The quoted path's basename is `0`; put back between `10.` and `.0.12`
+    // after the rules ran, it used to rebuild the address.
+    expect(redactFull("connect 10.'/a/0'.0.12 refused")).toBe("connect [address] refused");
+    expect(redactFull("mail joel'/a/x'@example.com")).not.toContain("example.com");
+  });
+
+  test("our own markers and backtick-quoted paths stay handled", () => {
+    // Regression guards; these already held before this round.
+    for (const marker of [String.fromCharCode(0xe002), String.fromCharCode(0xe003)]) {
+      expect(redactFull(`connect 10.0${marker}.0.12 refused`)).toBe("connect [address] refused");
+      expect(redactFull(`${marker}0${marker} /home/alice/a/b.ts`)).toBe("0 b.ts");
+    }
+    expect(redactFull("see `/home/alice/x/y.ts` for details")).toBe("see y.ts for details");
+  });
+});
+
 describe("wiki edition build wiring through the handler", () => {
   const handler = (wikiEditionBuild as unknown as { fn: (ctx: unknown) => Promise<unknown> }).fn;
   const EDITION_ARGS = ["run", "src/cli/wiki.ts", "edition", "build", "--gmail", "--json"];
