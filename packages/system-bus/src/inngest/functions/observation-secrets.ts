@@ -5,15 +5,22 @@ const SECRET_KEYWORD =
 
 const SECRET = REDACTED_SECRET;
 
-// Each pattern with its replacement, applied in order.
-const SHAPED_SECRET_PATTERNS: readonly (readonly [RegExp, string])[] = [
-  [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/gu, SECRET],
-  [/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/gu, SECRET],
-  [/\bgithub_pat_[A-Za-z0-9_]{20,}\b/gu, SECRET],
-  [/\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}/gu, SECRET],
-  [/\bxox[abprs]-[A-Za-z0-9-]{10,}/gu, SECRET],
-  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/gu, SECRET],
-  [/\bsignkey-(?:prod|test|branch)-[0-9a-f]{16,}\b/gu, SECRET],
+/** One replace step: a global pattern and what each match (with its groups) becomes. */
+export type SecretRule = readonly [RegExp, (groups: ArrayLike<string | undefined>) => string];
+
+const label = (): string => SECRET;
+const keepFirstGroup = (groups: ArrayLike<string | undefined>): string =>
+  `${groups[1] ?? ""}${SECRET}`;
+
+// Shaped secrets before the URL credential rule, applied in order.
+const SHAPED_SECRET_RULES: readonly SecretRule[] = [
+  [/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/gu, label],
+  [/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/gu, label],
+  [/\bgithub_pat_[A-Za-z0-9_]{20,}\b/gu, label],
+  [/\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}/gu, label],
+  [/\bxox[abprs]-[A-Za-z0-9-]{10,}/gu, label],
+  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/gu, label],
+  [/\bsignkey-(?:prod|test|branch)-[0-9a-f]{16,}\b/gu, label],
   // A JWT (eyJ<header>.eyJ<payload>.<signature>) starts at a word boundary:
   // the start of an [A-Za-z0-9_-] run, or just after a `-` inside one. Trying
   // each `-eyJ` start separately rescanned the run from every one (a 1 MB
@@ -24,15 +31,33 @@ const SHAPED_SECRET_PATTERNS: readonly (readonly [RegExp, string])[] = [
   // What is matched and replaced is unchanged.
   [
     /(?<![A-Za-z0-9_-])(?=[A-Za-z0-9_-]*\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8})((?:[A-Za-z0-9_-]*?-)??)eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/gu,
-    `$1${SECRET}`,
+    keepFirstGroup,
   ],
-  // Credentials in a URL (scheme://user:pass@). The scheme run is matched
-  // from its first character only, so a long run of dots or dashes is
-  // scanned once, not once per position (a 1 MB `ab.ab.…` line took ~47 s).
-  // From the run start it covers every span the old `\b[A-Za-z]` start did
-  // (`--db-postgres://`, `9.postgres://`) and also `DB_postgres://`.
-  [/(?<![A-Za-z0-9+.-])[A-Za-z0-9+.-]*:\/\/[^\s:/@]+:[^\s@/]{6,}@/gu, SECRET],
 ];
+
+// Credentials in a URL (scheme://user:pass@). Both forms match a scheme run
+// from its first character only, so a long run of dots or dashes is scanned
+// once, not once per position (a 1 MB `ab.ab.…` line took ~47 s with the old
+// unanchored `\b[A-Za-z]` start).
+const URL_CREDENTIAL_TAIL = String.raw`:\/\/[^\s:/@]+:[^\s@/]{6,}@`;
+
+// From the run start: every span the old `\b[A-Za-z]` start matched, widened
+// to the run start (`--db-postgres://`, `9.postgres://`), plus starts the old
+// rule missed (`DB_postgres://`, `9://`).
+const URL_CREDENTIAL_AT_RUN = new RegExp(
+  String.raw`(?<![A-Za-z0-9+.-])[A-Za-z0-9+.-]*${URL_CREDENTIAL_TAIL}`,
+  "gu",
+);
+
+// The old rule's exact matches and replacement, in linear time: the
+// lookahead checks once per run that a credential follows, then the lazy
+// prefix finds the old rule's leftmost start, a letter at a word boundary
+// (the run start when not after `_`, or just after a `+`, `.` or `-`), and
+// keeps the text in front of it.
+const URL_CREDENTIAL_AT_WORD = new RegExp(
+  String.raw`(?<![A-Za-z0-9+.-])(?=[A-Za-z0-9+.-]*${URL_CREDENTIAL_TAIL})((?<!_)|[A-Za-z0-9+.-]*?[+.-])[A-Za-z][A-Za-z0-9+.-]*${URL_CREDENTIAL_TAIL}`,
+  "gu",
+);
 
 const ASSIGNED_SECRET_PATTERN = new RegExp(
   `(${SECRET_KEYWORD}[A-Za-z0-9_-]*["']?\\s*(?:[:=]|=>)\\s*["']?)([^\\s"',;]{12,})`,
@@ -50,15 +75,42 @@ function looksLikeSecretValue(value: string): boolean {
   return !value.startsWith("[REDACTED") && /[A-Za-z]/u.test(value) && /[0-9]/u.test(value);
 }
 
-export function redactSecrets(text: string): string {
+function secretRules(urlCredential: SecretRule): readonly SecretRule[] {
+  return [
+    ...SHAPED_SECRET_RULES,
+    urlCredential,
+    [BEARER_PATTERN, keepFirstGroup],
+    [
+      ASSIGNED_SECRET_PATTERN,
+      (groups) => {
+        const value = groups[2] ?? "";
+        return looksLikeSecretValue(value) ? `${groups[1] ?? ""}${SECRET}` : (groups[0] ?? "");
+      },
+    ],
+    [NEARBY_SECRET_PATTERN, keepFirstGroup],
+  ];
+}
+
+/** The rules redactSecrets applies, in order. */
+export const SECRET_RULES = secretRules([URL_CREDENTIAL_AT_RUN, label]);
+
+/**
+ * The same rules with the URL credential rule's older word-start form, which
+ * matches fewer starts and keeps the text before the scheme's first letter.
+ * Its output is what later rules (paths, hosts) were written against;
+ * wiki-edition-build runs those over it and hides SECRET_RULES' extra spans
+ * afterwards, so the wider rule cannot change what the later rules see.
+ */
+export const WORD_START_SECRET_RULES = secretRules([URL_CREDENTIAL_AT_WORD, keepFirstGroup]);
+
+export function applySecretRules(text: string, rules: readonly SecretRule[]): string {
   let redacted = text;
-  for (const [pattern, replacement] of SHAPED_SECRET_PATTERNS) {
-    redacted = redacted.replace(pattern, replacement);
+  for (const [pattern, replace] of rules) {
+    redacted = redacted.replace(pattern, (...groups: string[]) => replace(groups));
   }
-  redacted = redacted.replace(BEARER_PATTERN, `$1${REDACTED_SECRET}`);
-  redacted = redacted.replace(ASSIGNED_SECRET_PATTERN, (match, prefix: string, value: string) =>
-    looksLikeSecretValue(value) ? `${prefix}${REDACTED_SECRET}` : match,
-  );
-  redacted = redacted.replace(NEARBY_SECRET_PATTERN, `$1${REDACTED_SECRET}`);
   return redacted;
+}
+
+export function redactSecrets(text: string): string {
+  return applySecretRules(text, SECRET_RULES);
 }

@@ -2,8 +2,12 @@ import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import * as notification from "../../lib/notify-agent";
 import * as joel from "../../lib/notify-joel";
 import * as telemetry from "../../observability/emit";
-import { redactSecrets } from "./observation-secrets";
 import { __wikiEditionBuildTestUtils, wikiEditionBuild } from "./wiki-edition-build";
+import {
+  mainRedactJoelMessage,
+  mainRedactSecrets,
+  mainRedactStream,
+} from "./wiki-redaction-main.fixture";
 
 const {
   blockedSourceRuns,
@@ -680,8 +684,9 @@ describe("wiki edition build redaction, blind review round 1", () => {
     expect(tail).not.toContain("/home");
   });
 
-  test("the one-pass redactor matches redactJoelMessage on short lines", () => {
-    // Guards drift: these patterns are copied from lib/notify-joel.ts.
+  test("the one-pass redactor matches main's frozen pipeline on short lines", () => {
+    // Guards drift against main 85304a79's own redactSecrets and
+    // redactJoelMessage (a frozen copy), not the candidate's redactSecrets.
     const fixtures = [
       "at /home/alice/Code/joelclaw-wiki/src/cli/wiki.ts:42",
       "open 'C:\\Users\\joel\\x.txt' failed",
@@ -698,11 +703,15 @@ describe("wiki edition build redaction, blind review round 1", () => {
       "brain/projects/foo.svx (from wiki.ts) vite built in 41s",
       "tail /var/log/host-a.example.net.log failed!!",
     ];
-    for (const line of fixtures)
+    for (const line of fixtures) {
+      // The frozen copy still matches the live redactJoelMessage, which this
+      // branch leaves unchanged.
+      expect(mainRedactJoelMessage(line)).toBe(joel.redactJoelMessage(line));
       expect({ line, out: redactFull(line) }).toEqual({
         line,
-        out: joel.redactJoelMessage(redactSecrets(line)),
+        out: mainRedactJoelMessage(mainRedactSecrets(line)),
       });
+    }
   });
 
   test("a 1 MB line redacts in linear time", () => {
@@ -829,15 +838,12 @@ describe("wiki edition build redaction, round 3", () => {
 
 describe("wiki edition build redaction, round 4", () => {
   const { redactFull } = __wikiEditionBuildTestUtils;
-  /** Main 85304a79's redaction of one short line: redactSecrets, then redactJoelMessage. */
-  const mainRedact = (line: string) => joel.redactJoelMessage(redactSecrets(line));
-  /** Main leaves format and private-use characters in; compare what a reader sees. */
-  const visible = (text: string) => text.replace(/[\p{Cf}\p{Co}]/gu, "");
+  /** Main 85304a79's redaction of one short line (frozen copy): redactSecrets, then redactJoelMessage. */
+  const mainRedact = (line: string) => mainRedactJoelMessage(mainRedactSecrets(line));
   // Built from pieces so no key shape sits in source.
   const ACCESS_KEY_ID = ["AK", "IA", "QZ7MP2LX", "9TK4WB8R"].join("");
   const LONG_ZONE = "eth".repeat(40);
   const BEL = String.fromCharCode(7);
-  const PRIVATE_USE = String.fromCharCode(0xe000);
   const both = (stderr: string) => [
     redactFull(stderr),
     errorOf(buildEditionFailure(execRejection({ code: 1, stderr }))),
@@ -900,22 +906,201 @@ describe("wiki edition build redaction, round 4", () => {
     }
   });
 
-  test("a bare path through a quoted path's marker restores both basenames", () => {
-    expect(redactFull("./x/y.ts'/home/alice/p q/r.ts'tail")).toBe("y.tsr.tstail");
-    expect(redactFull(`./x/y.ts'/home/alice/p q/r.ts'tail${BEL}`)).toBe("y.tsr.tstail");
+  test("a bare path through a quoted path's marker keeps the inner basename hidden, as main did", () => {
+    // Main restored markers in one pass, so the inner `r.ts` never came back.
+    const line = "./x/y.ts'/home/alice/p q/r.ts'tail";
+    expect(mainRedactStream(line)).not.toContain("r.ts");
+    expect(redactFull(line)).toBe("y.ts[path]tail");
+    expect(redactFull(`${line}${BEL}`)).toBe("y.ts[path]tail");
+  });
+});
+
+describe("wiki edition build redaction, round 5", () => {
+  const { redactFull } = __wikiEditionBuildTestUtils;
+  const BEL = String.fromCharCode(7);
+  const NUL = String.fromCharCode(0);
+  const ZWSP = String.fromCharCode(0x200b);
+  const SOFT_HYPHEN = String.fromCharCode(0xad);
+  const PRIVATE_USE = String.fromCharCode(0xe000);
+  // Built from pieces so no key shape sits in source.
+  const ACCESS_KEY_ID = ["AK", "IA", "QZ7MP2LX", "9TK4WB8R"].join("");
+  const LONG_ZONE = "eth".repeat(40);
+  const both = (stderr: string) => [
+    redactFull(stderr),
+    errorOf(buildEditionFailure(execRejection({ code: 1, stderr }))),
+    errorOf(buildStaticFailure(execRejection({ code: 1, stderr }))),
+  ];
+  /** What a reader sees: joiners and control characters gone. */
+  const seen = (text: string) => text.replace(/[\p{Cc}\p{Cf}\p{Co}`]/gu, "");
+  const LABELS = /\[(?:REDACTED|address|host|email|path)\]/gu;
+
+  test("item 1: a URL credential cannot take a path's closing quote", () => {
+    // The wider credential rule (any run start, here `9://`) used to run
+    // before the path rules and swallow the closing `'`, so the quoted path
+    // fell apart and showed `Private Client`. The path rules now see main's
+    // secrets output; the wider rule's span is hidden after them.
+    const stderr = "see '/home/Private Client/draft 9://u:abcdefgh'@tail";
+    expect(mainRedactStream(stderr)).toBe("see u:abcdefgh@tail");
+    for (const text of both(stderr)) {
+      for (const leak of ["/home", "Private", "Client", "draft", "abcdefgh"])
+        expect(text).not.toContain(leak);
+      expect(text).toEndWith("see [REDACTED]tail");
+    }
   });
 
-  test("property: every string main redacts is absent from the new output", () => {
+  test("item 1: the wider credential rule cannot change what the URL, path or key rules see", () => {
+    const cases = [
+      // `x_https`: main's URL rule hid the whole URL; replacing the
+      // credential first took its scheme and left `private-dir` showing.
+      ["x_https://u:secret1@example.com/private-dir/file", ["private", "example", "secret1"]],
+      // `password=` took the whole value on main; a credential label in
+      // front of it is not a secret value, so `hostx` showed.
+      ["password=9://u:abcdefgh@hostx", ["hostx", "abcdefgh"]],
+    ] as const;
+    for (const [stderr, leaks] of cases) {
+      for (const leak of leaks) expect(seen(mainRedactStream(stderr))).not.toContain(leak);
+      for (const text of both(stderr)) for (const leak of leaks) expect(text).not.toContain(leak);
+    }
+  });
+
+  test("item 1: the wider rule still hides credentials main's rule missed", () => {
+    for (const stderr of [
+      "connect DB_postgres://dbuser:abcdefgh@host-a/app failed",
+      "connect 9://dbuser:pa'ssword9@host-a failed",
+    ]) {
+      for (const text of both(stderr)) {
+        expect(text).not.toContain("dbuser");
+        expect(text).not.toContain("ssword9");
+        expect(text).not.toContain("abcdefgh");
+      }
+    }
+  });
+
+  // Item 2: a joiner between a key and its value. Each shape on its own, so
+  // each fails on its own; the whole match is hidden, key and joiner too.
+  const keyed = [
+    ["host= BEL value", `host=${BEL}build-a`, "build-a"],
+    ["a joiner inside the key", `ho${BEL}st=build-a`, "build-a"],
+    ["hostname: ZWSP value", `hostname:${ZWSP}host-b`, "host-b"],
+    ["ssh BEL host", `ssh ${BEL}host-c`, "host-c"],
+    ["ssh BEL user@host", `ssh ${BEL}alice@host-c`, "host-c"],
+    ["on BEL host failed", `on ${BEL}host-d failed`, "host-d"],
+    ["on host BEL failed", `on host-d${BEL} failed`, "host-d"],
+    ["on host fai-BEL-led", `on host-d fai${BEL}led`, "host-d"],
+  ] as const;
+  for (const [name, stderr, host] of keyed) {
+    test(`item 2: ${name} hides the host`, () => {
+      for (const text of both(stderr)) {
+        expect(text).not.toContain(host);
+        expect(text).not.toContain(BEL);
+        expect(text).toEndWith("[host]");
+      }
+    });
+  }
+
+  test("main's last secrets pass is replayed before masks remove its key", () => {
+    // Main's phaseError ran redactSecrets over text with the backticks
+    // gone, so `Bearer` met its value again. The joined `ssh` match takes
+    // `Bearer` into its own mask; the replayed pass still hides the value.
+    const bearer = ["Bearer ", "k7Lmk7", "`", "Lmk7Lmk7Lmk7Lm"].join("");
+    const stderr = `ssh alice@host-c\`${bearer}`;
+    expect(mainRedactStream(stderr)).toBe("ssh [host]Bearer [REDACTED]");
+    for (const text of both(stderr)) {
+      expect(text).not.toContain("k7Lm");
+      expect(text).not.toContain("host-c");
+    }
+  });
+
+  test("an email rule cannot take the verb `on <host> failed` needs", () => {
+    const stderr = "on build-z unreachable@host-z.example.com:/srv/x";
+    expect(mainRedactStream(stderr)).toBe("on [host] unreachable@[host]:x");
+    for (const text of both(stderr)) {
+      for (const leak of ["build-z", "example"]) expect(text).not.toContain(leak);
+      expect(text).toEndWith("on [host] unreachable@[host]:x");
+    }
+  });
+
+  test("cutting a path after a label cannot take a key word main's last secrets pass used", () => {
+    // Main left this Windows path alone (a word character before it), so
+    // `Secretdir` stayed and its last secrets pass took `Secret` as a key
+    // word. Cutting the path after `[email]` to its basename before that
+    // pass would remove the word and show the value.
+    const value = "ab12".repeat(9);
+    const stderr = `joel@example.com/C:\\Users\\bob\\Secretdir\\x.txt_~/Code/proj/inner/y.mdkey ${value}`;
+    expect(mainRedactStream(stderr)).not.toContain(value);
+    for (const text of both(stderr)) {
+      for (const leak of [value, "joel", "example"]) expect(text).not.toContain(leak);
+    }
+  });
+
+  test("a secret a joiner split, or a path a joiner broke, is hidden whole", () => {
+    // d9c1b606 hid these by removing joiners first; the rules with joiners in
+    // place do not see them, so the joined text is checked as well.
+    const cases = [
+      [`key ab12ab12ab12ab12${BEL}ab12ab12ab12ab12ab12 end`, ["ab12ab12"]],
+      ["open C:\\U`sers\\bob\\Secretdir\\x.txt", ["Users", "bob", "Secretdir"]],
+      ["open ~/Code/pro`j/inner/y.md", ["Code", "inner", "proj"]],
+      [`see '${SOFT_HYPHEN}/home/alice/Private Clie${BEL}nt/draft.ts'`, ["alice", "Private"]],
+      [`x/host-z.example.com${ZWSP}:/srv/mountdir`, ["example"]],
+    ] as const;
+    for (const [stderr, leaks] of cases) {
+      for (const text of both(stderr)) for (const leak of leaks) expect(text).not.toContain(leak);
+    }
+  });
+
+  test("a path that starts after a label keeps only its basename", () => {
+    // After `[address]` (or a secret's label), `/private-dir/file` starts a
+    // path; main saw `10.0.0.12/...`, a word character before the slash.
+    const stderr = "connect postgres://u:abcdefgh@10.0.0.12/private-dir/file now";
+    for (const text of both(stderr)) {
+      expect(text).not.toContain("private-dir");
+      expect(text).toEndWith("connect [REDACTED][address]file now");
+    }
+    const split = `${ACCESS_KEY_ID.slice(0, 6)}${BEL}${ACCESS_KEY_ID.slice(6)}//home/alice/notes.md`;
+    for (const text of both(split)) {
+      for (const leak of ["home", "alice", ACCESS_KEY_ID.slice(6)])
+        expect(text).not.toContain(leak);
+      expect(text).toEndWith("[REDACTED]notes.md");
+    }
+  });
+
+  test("a redactJoelMessage marker in the input is hidden as main hid it", () => {
+    // Main restored `<U+E000>6<U+E001>` as an unknown basename; dropping the
+    // private-use characters instead rejoined the address around the 6.
+    const stderr = `ip 192.1${PRIVATE_USE}6${String.fromCharCode(0xe001)}8.4.40${BEL}token`;
+    for (const text of both(stderr)) expect(text).not.toContain("192.168.4.40");
+  });
+
+  test("corpus: every string main's frozen pipeline hides is absent from the new output", () => {
+    // Every earlier round's cases plus this round's. For each input, the
+    // words and addresses main 85304a79 (frozen copy, its final phaseError
+    // secrets pass included) did not show must not show now. Explicit lists
+    // name what each case is about; they must be hidden by main too.
     const corpus: readonly (readonly [string, readonly string[]])[] = [
-      ["see `/home/alice/Private Client/draft.ts` now", ["/home", "alice", "Private", "Client"]],
-      ["(`/home/alice/Private Client/draft.ts`)", ["/home", "alice", "Private", "Client"]],
+      // Round 5.
+      ["see '/home/Private Client/draft 9://u:abcdefgh'@tail", ["Private", "Client", "draft"]],
+      ["x_https://u:secret1@example.com/private-dir/file", ["private", "secret1"]],
+      ["password=9://u:abcdefgh@hostx", ["hostx"]],
+      [`host=${BEL}build-a and ssh ${BEL}host-c and on ${BEL}host-d failed`, []],
+      [`ssh alice@host-c\`Bearer k7Lmk7\`Lmk7Lmk7Lmk7Lm`, ["k7Lm"]],
+      ["on build-z unreachable@host-z.example.com:/srv/x", ["build", "example"]],
+      ["./x/y.ts'/home/alice/p q/r.ts'tail", ["home", "alice"]],
+      [`ghp_Zq9${NUL}Zq9Zq9Zq9Zq9Zq9Zq9${PRIVATE_USE}Zq9_ssh alice@node-west`, ["Zq9Zq9"]],
+      [`key ab12ab12ab12ab12${NUL}ab12ab12ab12ab12ab12 end`, ["ab12ab12"]],
+      [
+        `a\`pi_key: ${ACCESS_KEY_ID}postg${NUL}res://dbuser:pw7tick77@host-a/private-dir/f`,
+        ["private"],
+      ],
+      // Round 4.
+      ["see `/home/alice/Private Client/draft.ts` now", ["home", "alice", "Private", "Client"]],
+      ["(`/home/alice/Private Client/draft.ts`)", ["home", "alice", "Private", "Client"]],
       [`id ${ACCESS_KEY_ID}\`x`, [ACCESS_KEY_ID]],
       [`id ${ACCESS_KEY_ID}${BEL}x and ${ACCESS_KEY_ID}`, [ACCESS_KEY_ID]],
       [`listen [fe80::1%${LONG_ZONE}]:80`, ["fe80", LONG_ZONE]],
       [`listen fe80::1%${LONG_ZONE} now`, ["fe80", LONG_ZONE]],
       [
         `id ${ACCESS_KEY_ID.slice(0, 10)}'/tmp/${ACCESS_KEY_ID.slice(10, 14)}'${ACCESS_KEY_ID.slice(14)} x`,
-        ["/tmp"],
+        ["tmp"],
       ],
       [
         `auth x-${["eyJ" + "a1".repeat(6), "eyJ" + "b2".repeat(8), "c3".repeat(8)].join(".")}`,
@@ -923,23 +1108,60 @@ describe("wiki edition build redaction, round 4", () => {
       ],
       ["a`10.0.0.12 and 10.0.0.12`a", ["10.0.0.12"]],
       [`a${BEL}10.0.0.12${BEL}5 and 10.0.0.12${PRIVATE_USE}b`, ["10.0.0.12"]],
-      [`x${BEL}/home/alice/q.ts and x\`/srv/data/r.ts`, ["/home", "alice", "/srv", "data"]],
-      ["x`host=build-a and x`ssh alice@host-c", ["build-a", "alice", "host-c"]],
+      [`x${BEL}/home/alice/q.ts and x\`/srv/data/r.ts`, ["home", "alice", "srv", "data"]],
+      ["x`host=build-a and x`ssh alice@host-c", ["build", "alice"]],
       [`ip fe80::1%eth0${BEL}C:\\Users\\bob\\x.txt`, ["Users", "bob", "fe80"]],
-      [`=host-a:${PRIVATE_USE}::1`, ["host-a", "::1"]],
-      ["./x/y.ts'/home/alice/p q/r.ts'tail", ["/home", "alice"]],
-      ["mail joel@example.com and `joel@example.com`", ["example.com"]],
+      [`=host-a:${PRIVATE_USE}::1`, ["host"]],
+      ["mail joel@example.com and `joel@example.com`", ["example"]],
       ["open 'C:\\Users\\bob\\x.txt' failed", ["Users", "bob"]],
-      ["fetch https://host-b.example.org/a?b=c` failed", ["host-b", "example.org"]],
-      ["on host-d failed; host-a.example.net:/srv/x", ["host-d", "host-a", "example.net", "/srv"]],
-      [`connect 10.0.0.12${BEL}:5432 via [2001:db8::7]${BEL}`, ["10.0.0.12", "2001:db8::7"]],
+      ["fetch https://host-b.example.org/a?b=c` failed", ["example"]],
+      ["on host-d failed; host-a.example.net:/srv/x", ["example", "srv"]],
+      [`connect 10.0.0.12${BEL}:5432 via [2001:db8::7]${BEL}`, ["10.0.0.12", "2001"]],
+      [`ip fe80::1%eth0${BEL}C:\\Users\\bob\\x.txt`, ["Users", "bob"]],
+      // Round 3.
+      ...["`", PRIVATE_USE, String.fromCharCode(0xe001), ZWSP].flatMap(
+        (j) =>
+          [
+            [`mail joel${j}@example.com bounced`, []],
+            [`mail joel@exa${j}mple.com bounced`, []],
+            [`connect 10.0${j}.0.12 refused`, []],
+            [`connect 10.0.0${j}.12:5432 refused`, []],
+          ] as const,
+      ),
+      ["connect 10.'/a/0'.0.12 refused", []],
+      ["mail joel'/a/x'@example.com", ["example"]],
+      ["see `/home/alice/x/y.ts` for details", ["home", "alice"]],
+      // Round 2.
+      [`connect 10.0.${BEL}0.12:5432 refused`, []],
+      [`mail joel@exa${BEL}mple.com bounced`, []],
+      [`open /home/alice/joel@exa${BEL}mple.com-${BEL}1.log`, ["home", "alice"]],
+      ["see /home/alice/c/wiki.ts:42!).", ["home", "alice"]],
+      ["tail /var/log/host-a.example.net.log failed", ["var"]],
+      // Round 1.
+      [`open failed: /home/alice/secret/joel@example.com-${FAKE_GITHUB_TOKEN}.log`, ["secret"]],
+      ["rotate failed: /var/log/hosts/10.0.0.7.log", ["hosts"]],
+      [`${"w".repeat(1_388)}=joel@example.com;end`, ["example"]],
+      [`${"w".repeat(1_394)}=10.20.30.40;end`, []],
+      [`${"w".repeat(1_395)} ssh host-a end`, []],
+      ["at /home/alice/Code/joelclaw-wiki/src/cli/wiki.ts:42", ["alice", "joelclaw"]],
+      ["open 'C:\\Users\\joel\\x.txt' failed", ["Users", "joel"]],
+      ["see ~/Code/x/y.md, then ./a/b.ts and ../c/d.ts.", ["Code"]],
+      ['"/srv/with space/file.txt" missing', ["srv", "with", "space"]],
+      ["listen [fe80::1%eth0]:80 and ::1 and 2001:db8::7", ["fe80", "eth0", "2001"]],
+      ["host=host-a hostname: host-b ssh alice@host-c", ["alice"]],
+      ["on host-d failed; on host-e unreachable", []],
+      ["host-a.example.net:/srv/x and 10.0.0.1:/var/y", ["example", "srv", "10.0.0.1", "var"]],
     ];
-    for (const [line, hidden] of corpus) {
-      const main = visible(mainRedact(line));
-      const now = redactFull(line);
-      for (const value of hidden) {
-        // The corpus lists only strings main redacts.
+    for (const [line, named] of corpus) {
+      const main = seen(mainRedactStream(line)).replace(LABELS, " ");
+      const now = seen(redactFull(line)).replace(LABELS, " ");
+      const words = new Set(
+        [...seen(line).matchAll(/[A-Za-z0-9]{3,}|\d{1,3}(?:\.\d{1,3}){3}/gu)].map((m) => m[0]),
+      );
+      for (const value of named) {
         expect({ line, value, main: main.includes(value) }).toEqual({ line, value, main: false });
+      }
+      for (const value of [...words, ...named].filter((word) => !main.includes(word))) {
         expect({ line, value, now: now.includes(value) }).toEqual({ line, value, now: false });
       }
     }

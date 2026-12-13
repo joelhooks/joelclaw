@@ -1,9 +1,16 @@
 import { describe, expect, test } from "bun:test";
-import { REDACTED_SECRET, redactSecrets } from "./observation-secrets";
+import {
+  applySecretRules,
+  REDACTED_SECRET,
+  redactSecrets,
+  WORD_START_SECRET_RULES,
+} from "./observation-secrets";
 import { sanitizeObservationText, sanitizeObservationTranscript } from "./observation-sanitize";
 import { normalizeObservations } from "./observe-session-noted";
+import { mainRedactSecrets } from "./wiki-redaction-main.fixture";
 
-const run = (seed: string, length: number) => seed.repeat(Math.ceil(length / seed.length)).slice(0, length);
+const run = (seed: string, length: number) =>
+  seed.repeat(Math.ceil(length / seed.length)).slice(0, length);
 const hex = (length: number) => run("9f3a0c7be21d4856", length);
 const alnum = (length: number) => run("Q7mZp2Lx9Tk4Wb8R", length);
 
@@ -46,7 +53,12 @@ describe("redactSecrets", () => {
   });
 
   test("masks a PEM private key across lines", () => {
-    const pem = [["-----BEGIN", "OPENSSH", "PRIVATE", "KEY-----"].join(" "), alnum(70), alnum(70), ["-----END", "OPENSSH", "PRIVATE", "KEY-----"].join(" ")].join("\n");
+    const pem = [
+      ["-----BEGIN", "OPENSSH", "PRIVATE", "KEY-----"].join(" "),
+      alnum(70),
+      alnum(70),
+      ["-----END", "OPENSSH", "PRIVATE", "KEY-----"].join(" "),
+    ].join("\n");
     expect(redactSecrets(`key:\n${pem}\ndone`)).toBe(`key:\n${REDACTED_SECRET}\ndone`);
   });
 
@@ -79,6 +91,53 @@ describe("redactSecrets", () => {
     }
     // A URL with no password stays.
     expect(redactSecrets("see https://example.com/a.b-c")).toBe("see https://example.com/a.b-c");
+  });
+
+  test("the word-start rules match main's redactSecrets exactly", () => {
+    // wiki-edition-build runs its path rules over this output, so it must be
+    // what main 85304a79 produced (frozen copy), credential starts included.
+    const login = ["admin", alnum(14)].join(":");
+    const pieces = [
+      "",
+      "a",
+      "Z9",
+      "9",
+      "_",
+      "x_",
+      "+",
+      ".",
+      "-",
+      "--",
+      "9.",
+      "é",
+      "'",
+      " ",
+      "token=",
+    ];
+    const schemes = ["postgres", "9", "db+pg", "x.y", ""];
+    for (const before of pieces) {
+      for (const scheme of schemes) {
+        for (const after of ["@db:5432/app", "'@db", "@"]) {
+          const input = `${before}${scheme}://${login}${after}`;
+          expect({ input, out: applySecretRules(input, WORD_START_SECRET_RULES) }).toEqual({
+            input,
+            out: mainRedactSecrets(input),
+          });
+        }
+      }
+    }
+  });
+
+  test("the word-start rules scan a 1 MB run of dots or dashes in linear time", () => {
+    for (const line of [
+      "ab.".repeat(333_333),
+      `${"_a.".repeat(333_333)}://u:`,
+      `${"9.".repeat(500_000)}://u:${alnum(8)}@`,
+    ]) {
+      const started = performance.now();
+      applySecretRules(line, WORD_START_SECRET_RULES);
+      expect(performance.now() - started).toBeLessThan(500);
+    }
   });
 
   test("a 1 MB run of dots or dashes is scanned in linear time", () => {
@@ -149,13 +208,18 @@ describe("observer capture paths mask planted keys", () => {
   });
 
   test("an observation fact before it is stored", () => {
-    const fact = sanitizeObservationText(`The worker reads INNGEST_EVENT_KEY=${planted.inngestEvent} from env.`);
+    const fact = sanitizeObservationText(
+      `The worker reads INNGEST_EVENT_KEY=${planted.inngestEvent} from env.`,
+    );
     expect(fact).not.toBeNull();
     expect(fact).not.toContain(planted.inngestEvent);
   });
 
   test("a session/observation.noted summary before it is indexed", () => {
-    const docs = normalizeObservations([{ summary: `LiveKit secret is ${planted.livekitSecret}` }], "evt-1");
+    const docs = normalizeObservations(
+      [{ summary: `LiveKit secret is ${planted.livekitSecret}` }],
+      "evt-1",
+    );
     expect(docs).toHaveLength(1);
     expect(docs[0]?.observation).not.toContain(planted.livekitSecret);
     expect(docs[0]?.observation).toContain(REDACTED_SECRET);
