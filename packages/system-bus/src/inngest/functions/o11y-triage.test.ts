@@ -36,6 +36,7 @@ const tier3Event: OtelEvent = {
 };
 
 let mockScannedEvents: OtelEvent[] = [tier1Event];
+let mockScanError: Error | null = null;
 let mockTier1: OtelEvent[] = [tier1Event];
 let mockTier2: OtelEvent[] = [];
 let mockTier3: OtelEvent[] = [];
@@ -51,7 +52,10 @@ mock.module("../../observability/emit", () => ({
 }));
 
 mock.module("../../observability/triage", () => ({
-  scanRecentFailures: async () => mockScannedEvents,
+  scanRecentFailures: async () => {
+    if (mockScanError) throw mockScanError;
+    return mockScannedEvents;
+  },
   triageFailures: async () => ({
     tier1: mockTier1,
     tier2: mockTier2,
@@ -82,6 +86,7 @@ describe("o11y triage runbook metadata", () => {
     gatewayEvents.length = 0;
 
     mockScannedEvents = [tier1Event];
+    mockScanError = null;
     mockTier1 = [tier1Event];
     mockTier2 = [];
     mockTier3 = [];
@@ -164,5 +169,38 @@ describe("o11y triage runbook metadata", () => {
     expect(alertEvent).toBeFalsy();
     expect(escalated?.metadata?.taskId).toBeNull();
     expect(escalated?.metadata?.codexDispatched).toBe(false);
+  });
+
+  test("skips the scan with one warning when the Typesense OTEL collection is gone", async () => {
+    mockScanError = new Error('Typesense search failed (404): {"message":"Collection not found"}');
+    const { o11yTriage } = await import("./o11y-triage");
+
+    const execution = await new InngestTestEngine({
+      function: o11yTriage as any,
+      events: [{ name: "check/o11y-triage.requested", data: {} } as any],
+    }).execute();
+
+    expect(execution.error).toBeUndefined();
+    expect(execution.result).toEqual({
+      skipped: "otel-collection-missing",
+      collection: "otel_events",
+      scanned: 0,
+    });
+    expect(emittedEvents).toEqual([
+      expect.objectContaining({ level: "warn", action: "triage.scan_skipped" }),
+    ]);
+  });
+
+  test("still fails the scan on other Typesense errors", async () => {
+    mockScanError = new Error("Typesense search failed (503): upstream unavailable");
+    const { o11yTriage } = await import("./o11y-triage");
+
+    const execution = await new InngestTestEngine({
+      function: o11yTriage as any,
+      events: [{ name: "check/o11y-triage.requested", data: {} } as any],
+    }).execute();
+
+    expect(execution.result).toBeUndefined();
+    expect(String((execution.error as Error | undefined)?.message)).toContain("(503)");
   });
 });

@@ -4,6 +4,7 @@ import { mkdir, rm } from "node:fs/promises";
 import {
   isLocalSnapshotPathWithinRoot,
   parseTypesenseSnapshotSource,
+  rotateOtel,
   stageTypesenseSnapshotForBackup,
   verifyAgentSessionCaptureBackups,
 } from "./nas-backup";
@@ -110,6 +111,71 @@ describe("Typesense backup source", () => {
       expect(await Bun.file(stagedPath).exists()).toBe(false);
     } finally {
       await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("OTEL rotation", () => {
+  const runRotation = async (response: Response) => {
+    const previousKey = process.env.TYPESENSE_API_KEY;
+    const previousFetch = globalThis.fetch;
+    const emit = spyOn(telemetry, "emitOtelEvent").mockResolvedValue({} as never);
+    spyOn(telemetry, "emitMeasuredOtelEvent").mockImplementation((async (
+      _input: unknown,
+      run: () => Promise<unknown>,
+    ) => run()) as never);
+    const ran: string[] = [];
+    const step = {
+      run: async (id: string, fn: () => Promise<unknown>) => {
+        ran.push(id);
+        // The NAS steps touch real mounts; the rotation logic under test does not.
+        if (id === "check-nas-mount" || id === "prepare-otel-dir") return undefined;
+        return fn();
+      },
+    };
+    const handler = (rotateOtel as unknown as { fn: (context: unknown) => Promise<unknown> }).fn;
+    try {
+      process.env.TYPESENSE_API_KEY = "test-key";
+      globalThis.fetch = (async () => response) as unknown as typeof fetch;
+      const result = await handler({ step }).then(
+        (value) => ({ value, error: undefined as unknown }),
+        (error: unknown) => ({ value: undefined, error }),
+      );
+      return { ...result, emit, ran };
+    } finally {
+      globalThis.fetch = previousFetch;
+      if (previousKey === undefined) delete process.env.TYPESENSE_API_KEY;
+      else process.env.TYPESENSE_API_KEY = previousKey;
+    }
+  };
+
+  test("skips with one warning when the Typesense OTEL collection is gone", async () => {
+    try {
+      const { value, error, emit, ran } = await runRotation(
+        new Response('{"message":"Collection not found"}', { status: 404 }),
+      );
+      expect(error).toBeUndefined();
+      expect(value).toMatchObject({
+        skipped: "otel-collection-missing",
+        collection: "otel_events",
+      });
+      expect(ran).not.toContain("delete-exported-otel-events");
+      expect(emit).toHaveBeenCalledTimes(1);
+      expect(emit).toHaveBeenCalledWith(
+        expect.objectContaining({ level: "warn", action: "system.rotate.otel.skipped" }),
+      );
+    } finally {
+      mock.restore();
+    }
+  });
+
+  test("still fails on other Typesense errors", async () => {
+    try {
+      const { value, error } = await runRotation(new Response("upstream down", { status: 503 }));
+      expect(value).toBeUndefined();
+      expect(String((error as Error).message)).toContain("(503)");
+    } finally {
+      mock.restore();
     }
   });
 });

@@ -118,4 +118,93 @@ describe("message event consumer", () => {
       eventIds: [],
     });
   });
+
+  test("skips with one warning while the message-event log is unreachable", async () => {
+    const emitted: Array<Record<string, unknown>> = [];
+    let pendingCalls = 0;
+    const refused = Object.assign(new Error("Message event log pending failed"), {
+      cause: Object.assign(new TypeError("ECONNREFUSED: Unable to connect"), {
+        code: "ECONNREFUSED",
+      }),
+    });
+    const fn = createMessageEventConsumerFunction({
+      pending: async () => {
+        pendingCalls += 1;
+        throw refused;
+      },
+      materialize: async () => {
+        throw new Error("must not run");
+      },
+      emit: async (input) => {
+        emitted.push(input as Record<string, unknown>);
+        return { stored: true };
+      },
+    });
+
+    const first = await new InngestTestEngine({ function: fn as any, events: [event] }).execute();
+    const second = await new InngestTestEngine({ function: fn as any, events: [event] }).execute();
+
+    for (const execution of [first, second]) {
+      expect(execution.error).toBeUndefined();
+      expect(execution.result).toMatchObject({
+        skipped: "message-event-log unavailable",
+        scanned: 0,
+        materialized: 0,
+        eventIds: [],
+      });
+    }
+    expect(pendingCalls).toBe(1);
+    expect(emitted).toEqual([
+      expect.objectContaining({
+        level: "warn",
+        action: "message.event.dependency_unavailable",
+        metadata: expect.objectContaining({ operation: "pending" }),
+      }),
+    ]);
+  });
+
+  test("stops the batch as a skip when the log drops during materialize", async () => {
+    const fn = createMessageEventConsumerFunction({
+      pending: async () => [pendingEvent],
+      materialize: async () => {
+        throw new TypeError("fetch failed");
+      },
+      emit: async () => ({ stored: true }),
+    });
+
+    const execution = await new InngestTestEngine({
+      function: fn as any,
+      events: [event],
+    }).execute();
+
+    expect(execution.error).toBeUndefined();
+    expect(execution.result).toMatchObject({
+      skipped: "message-event-log unavailable",
+      reason: "message-event log materialize unavailable",
+      scanned: 1,
+      materialized: 0,
+    });
+  });
+
+  test("still fails on errors that are not about reaching the log", async () => {
+    const fn = createMessageEventConsumerFunction({
+      pending: async () => {
+        throw new Error("schema validation failed");
+      },
+      materialize: async () => {
+        throw new Error("must not run");
+      },
+      emit: async () => ({ stored: true }),
+    });
+
+    const execution = await new InngestTestEngine({
+      function: fn as any,
+      events: [event],
+    }).execute();
+
+    expect(execution.result).toBeUndefined();
+    expect(String((execution.error as Error | undefined)?.message)).toContain(
+      "schema validation failed",
+    );
+  });
 });
