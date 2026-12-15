@@ -13,6 +13,8 @@ For private addresses, accounts, ports, and host roles, see `.brain/resources/op
 
 Read and send iMessages and SMS from the terminal via the `imsg` CLI.
 
+**Texts from ShitRat's own account carry no sign-off.** No "SR 🐀" or other signature, to Joel, his family or a group: the sender name already says who it is. Write like a person texting. Joel, 2026-12-15: "you dont need to sign Messages". On ShitRat's Mac mini, sends go through the `imessage/mini` bridge; see rat-king-infra `ops/mini/imessage/HANDOFF.md`.
+
 ## Setup (retired host)
 
 - **Messages.app signed in as**: the agent Apple ID (see USER.md)
