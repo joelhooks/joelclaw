@@ -85,6 +85,19 @@ brew install steipete/tap/imsg
 
 CLI by [steipete](https://github.com/steipete/imsg). Adopted per ADR-0067.
 
+## ShitRat's Mac mini: private-API mode on macOS 27
+
+Tested 2026-12-14 on `shitrats-mac-mini` (macOS 27.0 build 26A425, imsg 0.22.0, Messages signed in as the agent Apple ID). Receipts: rat-king-infra `.brain/data/imessage-bridge/design.md`.
+
+- Needs SIP off **and** library validation off (root: `defaults write /Library/Preferences/com.apple.security.libraryvalidation.plist DisableLibraryValidation -bool true`), then a restart. No boot-args. With SIP off but library validation on, `imsg launch` times out after 60 s and the helper never maps into Messages.
+- After that, `imsg launch` injects and `imsg status --json` reports `advanced_features: true`, `v2_ready: true`, `bridge_version: 2`. Selectors false on 27: `editMessage`, `editMessageItem`, `deleteChat`, `leaveChat`, `sendMessageReason`, `stickerReplyTo`.
+- Worked on a real thread: `imsg read --chat-guid`, `imsg typing --duration 6s`, `imsg tapback --chat --message --kind love`, and `imsg send-rich --chat --reply-to <guid> --text` (a threaded, delivered reply).
+- Chat GUIDs on 27 look like `any;-;<handle>`, not `iMessage;-;<handle>`. Read the GUID from `chat.db`; never build it.
+- A Messages restart drops the injection; run `imsg launch` again (or `imsg launch --install-agent`).
+- **Plain `imsg send` hangs over SSH.** It goes through AppleScript, which waits on a macOS automation (AppleEvents) prompt nobody sees. Approving the prompt late fired the queued send and made a duplicate (mini desk, 2026-12-14). Treat a hung basic send as "may still fire later", never as "not sent". Use the private-API path (`imsg send-rich`, or RPC `send.tracked`), which delivered at once.
+- **Read receipts** need Messages > Settings > iMessage > "Send read receipts" on (no per-chat override). On 2026-12-14 it was switched on through System Events UI scripting from SSH, then checked to read back as 1. `imsg read --chat-guid <guid>` then marks the chat read.
+- The Rat King bridge on the mini (`imessage/mini`, LaunchAgent `sh.ratking.imessage-mini`) sends only through RPC `send.tracked`, with a GUID derived from the request id, and never through plain `send`. Agents send by mailing it a request, not by running imsg themselves; see rat-king-infra `ops/mini/imessage/HANDOFF.md`.
+
 ## central host: imsg via Executor
 
 On central host, do not call `imsg` from a terminal for reads. Use Executor's saved connection, which runs a signed service that holds the Full Disk Access grant.
