@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { chunkTurns } from "../src/chunking";
 import { appendSessionCapture, type SessionCaptureAppendInput } from "../src/session-index";
 
 let testDirectory = "";
@@ -147,5 +148,69 @@ describe("appendSessionCapture text_bytes", () => {
       turn_count: 0,
       text_bytes: 0,
     });
+  });
+});
+
+describe("appendSessionCapture chunk layout", () => {
+  test("a key at the 32,000-char cap followed by another turn appends with unique chunk indices", () => {
+    // The old trigger: redaction after the clip lengthened a capped turn past 8,000 tokens, it split
+    // into indices 0 and 1, and the next turn also got 1, breaking UNIQUE(run_id, chunk_idx).
+    // Redaction now precedes the clip, so the turn stays one chunk; indices are sequential anyway.
+    const key = ["AKIA", "EXAMPLEEXAMPLEXX"].join("");
+    const capped = `${"x".repeat(31_970)} ${key} ${"y".repeat(20)}`;
+    const result = appendSessionCapture(
+      captureInput("run-split", conversationJsonl([capped, "after"])),
+    );
+    expect(result).toMatchObject({ status: "appended", turn_count: 2, chunk_count: 2 });
+    const db = new Database(databasePath, { readonly: true, strict: true });
+    const stored = db
+      .query(
+        "SELECT chunk_idx, substr(text, 1, 5) AS head, length(text) AS len FROM chunks WHERE run_id = ? ORDER BY chunk_idx",
+      )
+      .all("run-split");
+    db.close(false);
+    expect(stored).toEqual([
+      { chunk_idx: 0, head: "xxxxx", len: 32_000 },
+      { chunk_idx: 1, head: "after", len: 5 },
+    ]);
+  });
+
+  test("a split turn and the turn after it store under UNIQUE(run_id, chunk_idx)", () => {
+    const chunks = chunkTurns([
+      { role: "assistant", text: "x".repeat(40_000), started_at: 1, token_estimate: 10_000 },
+      { role: "user", text: "after", started_at: 2, token_estimate: 2 },
+    ]);
+    expect(chunks.map((chunk) => chunk.chunk_idx)).toEqual([0, 1, 2]);
+    const db = new Database(":memory:", { strict: true });
+    db.exec(
+      "CREATE TABLE chunks (run_id TEXT NOT NULL, chunk_idx INTEGER NOT NULL, text TEXT NOT NULL, UNIQUE(run_id, chunk_idx)) STRICT",
+    );
+    const insert = db.query("INSERT INTO chunks (run_id, chunk_idx, text) VALUES ('r', ?, ?)");
+    for (const chunk of chunks) insert.run(chunk.chunk_idx, chunk.text);
+    expect(db.query("SELECT count(*) AS n FROM chunks").get()).toEqual({ n: 3 });
+    db.close(false);
+  });
+
+  test("a credential across the 32,000-char clip leaves no fragment in chunks or FTS", () => {
+    const key = ["AKIA", "EXAMPLEEXAMPLEXX"].join("");
+    // The key starts 8 chars before the clip: clipping first would keep "AKIAEXAM", which no
+    // pattern matches. Redacting first leaves only (part of) the tag.
+    const text = `${"w ".repeat(15_996)}${key} tail`;
+    expect(text.indexOf(key)).toBe(31_992);
+    appendSessionCapture(captureInput("run-clip", conversationJsonl([text])));
+    const db = new Database(databasePath, { readonly: true, strict: true });
+    const chunks = db.query("SELECT text FROM chunks WHERE run_id = ?").all("run-clip") as Array<{
+      text: string;
+    }>;
+    const fragment = key.slice(0, 8);
+    const fts = db
+      .query("SELECT count(*) AS n FROM chunk_fts WHERE chunk_fts MATCH ?")
+      .get(`"${fragment}"*`) as { n: number };
+    db.close(false);
+    expect(chunks).toHaveLength(1);
+    expect(chunks[0]!.text.length).toBe(32_000);
+    expect(chunks[0]!.text).not.toContain(fragment);
+    expect(chunks[0]!.text.endsWith("[REDACTE")).toBe(true);
+    expect(fts.n).toBe(0);
   });
 });

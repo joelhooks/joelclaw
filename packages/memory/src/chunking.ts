@@ -1,3 +1,4 @@
+import { redactCredentials } from "./redact-credentials";
 import type { Role } from "./types";
 
 export interface Turn {
@@ -43,6 +44,17 @@ const PI_META_TYPES = new Set([
 
 function estimateTokens(text: string): number {
   return Math.ceil(text.length / 4);
+}
+
+/** Longest turn text the index keeps. */
+const MAX_TURN_CHARS = 32000;
+
+/**
+ * Redact the whole turn, then clip it. Redacting first means the clip can only cut a tag, never a
+ * credential into a fragment too short for its pattern to recognise.
+ */
+function clipTurnText(text: string): string {
+  return redactCredentials(text).slice(0, MAX_TURN_CHARS);
 }
 
 function extractTextFromContent(content: unknown): {
@@ -134,7 +146,7 @@ function extractTurnsClaudeCode(entries: RawJsonlEntry[]): Turn[] {
       const { text, hasToolResult } = extractTextFromContent(entry.message.content);
       if (!text.trim()) continue;
       const role: Role = hasToolResult || entry.toolUseResult !== undefined ? "tool" : "user";
-      const clipped = text.slice(0, 32000);
+      const clipped = clipTurnText(text);
       turns.push({
         role,
         text: clipped,
@@ -145,7 +157,7 @@ function extractTurnsClaudeCode(entries: RawJsonlEntry[]): Turn[] {
       const { text, hasToolUse } = extractTextFromContent(entry.message.content);
       if (!text.trim()) continue;
       const role: Role = hasToolUse ? "tool" : "assistant";
-      const clipped = text.slice(0, 32000);
+      const clipped = clipTurnText(text);
       turns.push({
         role,
         text: clipped,
@@ -210,11 +222,12 @@ function extractTurnsGrok(entries: RawJsonlEntry[]): Turn[] {
 
     const text = textValue(entry.content ?? entry.text ?? entry.message).trim();
     if (!text) continue;
+    const clipped = clipTurnText(text);
     turns.push({
       role,
-      text: text.slice(0, 32000),
+      text: clipped,
       started_at: timestampValue(entry.timestamp),
-      token_estimate: estimateTokens(text),
+      token_estimate: estimateTokens(clipped),
     });
   }
   return turns;
@@ -236,7 +249,7 @@ function extractTurnsPi(entries: RawJsonlEntry[]): Turn[] {
     else if (msgRole === "toolResult" || msgRole === "tool_result") role = "tool";
     else if (msgRole === "assistant") role = "assistant";
 
-    const clipped = text.slice(0, 32000);
+    const clipped = clipTurnText(text);
     turns.push({
       role,
       text: clipped,
@@ -267,35 +280,42 @@ const MAX_CHUNK_TOKENS = 8000;
 export function chunkTurns(turns: Turn[]): ChunkCandidate[] {
   const chunks: ChunkCandidate[] = [];
 
-  turns.forEach((turn, idx) => {
-    if (turn.token_estimate <= MAX_CHUNK_TOKENS) {
+  // chunk_idx counts emitted chunks, so a split turn can never collide with the turn after it
+  // (UNIQUE(run_id, chunk_idx)); it still sorts in transcript order.
+  for (const source of turns) {
+    // Redact one turn at a time, before slicing, so a credential can never straddle a chunk
+    // boundary and only one redacted turn is live at once. extractTurns already redacted before its
+    // clip; this pass is idempotent and covers callers that build turns themselves. A tag can be
+    // longer or shorter than what it replaces, so the token estimate is recomputed.
+    const text = redactCredentials(source.text);
+    const tokens = estimateTokens(text);
+    const turn = { role: source.role, text, started_at: source.started_at };
+    if (tokens <= MAX_CHUNK_TOKENS) {
       chunks.push({
-        chunk_idx: idx,
+        chunk_idx: chunks.length,
         role: turn.role,
         text: turn.text,
         started_at: turn.started_at,
-        token_count: turn.token_estimate,
+        token_count: tokens,
       });
-      return;
+      continue;
     }
 
     const charsPerChunk = MAX_CHUNK_TOKENS * 4;
     const overlapChars = 400;
     let cursor = 0;
-    let subIdx = 0;
     while (cursor < turn.text.length) {
       const slice = turn.text.slice(cursor, cursor + charsPerChunk);
       chunks.push({
-        chunk_idx: idx * 1000 + subIdx,
+        chunk_idx: chunks.length,
         role: turn.role,
         text: slice,
         started_at: turn.started_at,
         token_count: estimateTokens(slice),
       });
       cursor += charsPerChunk - overlapChars;
-      subIdx += 1;
     }
-  });
+  }
 
   return chunks;
 }

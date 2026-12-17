@@ -136,34 +136,36 @@ async function scanManifest(
   samples: ManifestRecord[];
   kept: number;
   skipped: number;
-  latestStarted: ManifestRecord;
-  latestCaptured: ManifestRecord;
+  ids: ManifestIds;
 }> {
   const samples: ManifestRecord[] = [];
+  const ids: ManifestIds = { kept: [], skipped: [] };
   const random = randomFactory();
   let kept = 0;
   let skipped = 0;
-  let latestStarted: ManifestRecord | undefined;
-  let latestCaptured: ManifestRecord | undefined;
   const lines = createInterface({ input: createReadStream(path), crlfDelay: Infinity });
   for await (const line of lines) {
     if (!line.trim()) continue;
     const record = JSON.parse(line) as ManifestRecord;
     if (!record.keep) {
       skipped += 1;
+      ids.skipped.push(record.run_id);
       continue;
     }
     kept += 1;
-    if (!latestStarted || record.started_at > latestStarted.started_at) latestStarted = record;
-    if (!latestCaptured || record.captured_at > latestCaptured.captured_at) latestCaptured = record;
+    ids.kept.push({
+      run_id: record.run_id,
+      started_at: record.started_at,
+      captured_at: record.captured_at,
+    });
     if (samples.length < sampleCount) samples.push(record);
     else {
       const index = Math.floor(random() * kept);
       if (index < sampleCount) samples[index] = record;
     }
   }
-  if (!latestStarted || !latestCaptured) throw new Error("manifest has no kept Runs");
-  return { samples, kept, skipped, latestStarted, latestCaptured };
+  if (kept === 0) throw new Error("manifest has no kept Runs");
+  return { samples, kept, skipped, ids };
 }
 
 async function typesenseHealth(): Promise<{ green: boolean; status: number | null; body: string }> {
@@ -224,6 +226,96 @@ async function typesenseQuery(query: string): Promise<{ found: number; runIds: S
   return { found: result.found, runIds: new Set(result.runIds) };
 }
 
+export interface SessionIndexCounts {
+  runs: number;
+  skipped: number;
+  /** Self-covering index exclusion rows (`index_excluded`, `index_unknown`), not in the manifest. */
+  exclusion_skips: number;
+  chunks: number;
+  fts_chunks: number;
+  /** Skip rows whose covering Run is gone. Exclusion rows cover themselves and are not counted. */
+  missing_covering_runs: number;
+  divergent_siblings: number;
+}
+
+const EXCLUSION_VERDICT_LIST = ["index_excluded", "index_unknown"];
+const EXCLUSION_VERDICTS = "('index_excluded', 'index_unknown')";
+
+export function sessionIndexCounts(db: Database): SessionIndexCounts {
+  return db
+    .query(`SELECT
+    (SELECT count(*) FROM runs) AS runs,
+    (SELECT count(*) FROM skipped_runs) AS skipped,
+    (SELECT count(*) FROM skipped_runs WHERE verdict IN ${EXCLUSION_VERDICTS}) AS exclusion_skips,
+    (SELECT count(*) FROM chunks) AS chunks,
+    (SELECT count(*) FROM chunk_fts) AS fts_chunks,
+    (SELECT count(*) FROM skipped_runs s LEFT JOIN runs r ON r.run_id = s.covering_run_id
+      WHERE r.run_id IS NULL AND s.verdict NOT IN ${EXCLUSION_VERDICTS}) AS missing_covering_runs,
+    (SELECT count(*) FROM runs WHERE verdict = 'divergent_sibling') AS divergent_siblings
+  `)
+    .get() as SessionIndexCounts;
+}
+
+export interface ManifestIds {
+  kept: Array<{ run_id: string; started_at: number; captured_at: number }>;
+  skipped: string[];
+}
+
+export interface ManifestCoverage {
+  failures: string[];
+  /** Manifest run IDs stored as `index_excluded` rows instead of Runs or lineage skips. */
+  excluded: Set<string>;
+}
+
+/**
+ * Match the manifest against the database by run ID. Every kept record must be a Run or an
+ * `index_excluded` row for that same run ID; every skipped record must have its skip row (lineage or
+ * `index_excluded`). Exclusion rows for other IDs (purge markers, deferred `index_unknown` captures,
+ * runs appended after the manifest) count for nothing, so they cannot hide a missing manifest run.
+ * Lineage skips the manifest does not list are reported too.
+ */
+export function manifestCoverageFailures(db: Database, manifest: ManifestIds): ManifestCoverage {
+  const runs = new Set(
+    (db.query("SELECT run_id FROM runs").all() as Array<{ run_id: string }>).map((r) => r.run_id),
+  );
+  const skips = new Map(
+    (
+      db.query("SELECT run_id, verdict FROM skipped_runs").all() as Array<{
+        run_id: string;
+        verdict: string;
+      }>
+    ).map((row) => [row.run_id, row.verdict]),
+  );
+  const excluded = new Set<string>();
+  const missingKept: string[] = [];
+  for (const { run_id } of manifest.kept) {
+    if (runs.has(run_id)) continue;
+    if (skips.get(run_id) === "index_excluded") excluded.add(run_id);
+    else missingKept.push(run_id);
+  }
+  const missingSkipped: string[] = [];
+  for (const runId of manifest.skipped) {
+    const verdict = skips.get(runId);
+    if (verdict === undefined || verdict === "index_unknown") missingSkipped.push(runId);
+    else if (verdict === "index_excluded") excluded.add(runId);
+  }
+  const listed = new Set(manifest.skipped);
+  const extraLineage = [...skips]
+    .filter(([runId, verdict]) => !EXCLUSION_VERDICT_LIST.includes(verdict) && !listed.has(runId))
+    .map(([runId]) => runId);
+  const failures: string[] = [];
+  const few = (ids: string[]) => ids.slice(0, 5).join(", ");
+  if (missingKept.length > 0)
+    failures.push(`kept manifest Runs missing: ${missingKept.length} (${few(missingKept)})`);
+  if (missingSkipped.length > 0)
+    failures.push(
+      `skipped manifest Runs missing: ${missingSkipped.length} (${few(missingSkipped)})`,
+    );
+  if (extraLineage.length > 0)
+    failures.push(`lineage skips not in the manifest: ${extraLineage.length} (${few(extraLineage)})`);
+  return { failures, excluded };
+}
+
 async function main(): Promise<void> {
   const args = parseArgs(Bun.argv.slice(2));
   if (args.probe) runProbe(args);
@@ -238,27 +330,18 @@ async function main(): Promise<void> {
     failures.push(`integrity_check: ${JSON.stringify(integrity)}`);
 
   const manifest = await scanManifest(args.manifest, args.samples);
-  const counts = db
-    .query(`SELECT
-    (SELECT count(*) FROM runs) AS runs,
-    (SELECT count(*) FROM skipped_runs) AS skipped,
-    (SELECT count(*) FROM chunks) AS chunks,
-    (SELECT count(*) FROM chunk_fts) AS fts_chunks,
-    (SELECT count(*) FROM skipped_runs s LEFT JOIN runs r ON r.run_id = s.covering_run_id WHERE r.run_id IS NULL) AS missing_covering_runs,
-    (SELECT count(*) FROM runs WHERE verdict = 'divergent_sibling') AS divergent_siblings
-  `)
-    .get() as {
-    runs: number;
-    skipped: number;
-    chunks: number;
-    fts_chunks: number;
-    missing_covering_runs: number;
-    divergent_siblings: number;
-  };
-  if (counts.runs < manifest.kept)
-    failures.push(`kept count regressed: db=${counts.runs} manifest=${manifest.kept}`);
-  if (counts.skipped !== manifest.skipped)
-    failures.push(`skipped count: db=${counts.skipped} manifest=${manifest.skipped}`);
+  const counts = sessionIndexCounts(db);
+  const coverage = manifestCoverageFailures(db, manifest.ids);
+  failures.push(...coverage.failures);
+  // Excluded manifest runs have no chunks and are not Runs: leave them out of samples and recency.
+  const indexedKept = manifest.ids.kept.filter((record) => !coverage.excluded.has(record.run_id));
+  const latest = (key: "started_at" | "captured_at") =>
+    indexedKept.reduce<(typeof indexedKept)[number] | undefined>(
+      (best, record) => (!best || record[key] > best[key] ? record : best),
+      undefined,
+    );
+  const manifestLatestStarted = latest("started_at");
+  const manifestLatestCaptured = latest("captured_at");
   if (counts.chunks !== counts.fts_chunks)
     failures.push(`FTS count: chunks=${counts.chunks} fts=${counts.fts_chunks}`);
   if (counts.missing_covering_runs !== 0)
@@ -266,6 +349,7 @@ async function main(): Promise<void> {
 
   let sampledChunks = 0;
   for (const record of manifest.samples) {
+    if (coverage.excluded.has(record.run_id)) continue;
     const blob = readFileSync(join(args.runStore, record.jsonl_path));
     const turns = extractTurns(parseJsonl(blob.toString("utf8")));
     const expected = chunkTurns(turns);
@@ -332,14 +416,14 @@ async function main(): Promise<void> {
     run_id: string;
     captured_at: number;
   };
-  if (latestDb.started_at < manifest.latestStarted.started_at) {
+  if (manifestLatestStarted && latestDb.started_at < manifestLatestStarted.started_at) {
     failures.push(
-      `latest started Run regressed: db=${latestDb.run_id} manifest=${manifest.latestStarted.run_id}`,
+      `latest started Run regressed: db=${latestDb.run_id} manifest=${manifestLatestStarted.run_id}`,
     );
   }
-  if (latestCapturedDb.captured_at < manifest.latestCaptured.captured_at) {
+  if (manifestLatestCaptured && latestCapturedDb.captured_at < manifestLatestCaptured.captured_at) {
     failures.push(
-      `latest captured Run regressed: db=${latestCapturedDb.run_id} manifest=${manifest.latestCaptured.run_id}`,
+      `latest captured Run regressed: db=${latestCapturedDb.run_id} manifest=${manifestLatestCaptured.run_id}`,
     );
   }
 
@@ -495,7 +579,8 @@ async function main(): Promise<void> {
     manifest: {
       kept: manifest.kept,
       skipped: manifest.skipped,
-      appended_after_manifest: counts.runs - manifest.kept,
+      index_excluded: coverage.excluded.size,
+      appended_after_manifest: counts.runs - (manifest.kept - coverage.excluded.size),
     },
     raw_samples: { runs: manifest.samples.length, chunks: sampledChunks },
     latest: { started: latestDb, captured: latestCapturedDb },
@@ -514,4 +599,4 @@ async function main(): Promise<void> {
   if (failures.length > 0) process.exitCode = 1;
 }
 
-await main();
+if (import.meta.main) await main();

@@ -22,6 +22,7 @@ Environment:
   INNGEST_URL, INNGEST_EVENT_KEY   required only for handback (not dry-run)
   CAPTURE_CELL_DB                 outbox path (default ~/.joelclaw/capture-cell/outbox.db)
   SESSION_INDEX_PATH              sessions.db path (default ~/.joelclaw/search/sessions.db)
+  SESSION_INDEX_EXCLUDE           ignored by serve; capture-intake append enforces it
   CAPTURE_CELL_PORT               loopback port for serve (required for serve)
   CAPTURE_CELL_TOKEN              bearer token for POST /capture (required for serve)
   CAPTURE_CELL_READ_TIMEOUT_MS    shadow read bound (default 3000)
@@ -38,6 +39,15 @@ function option(args: string[], name: string): string | undefined {
   return index >= 0 ? args[index + 1] : undefined;
 }
 
+/** Startup warnings for `capture-cell serve`, from its environment. */
+export function serveWarnings(env: Record<string, string | undefined>): string[] {
+  return env.SESSION_INDEX_EXCLUDE?.trim()
+    ? [
+        "[capture-cell] SESSION_INDEX_EXCLUDE is ignored by capture-cell serve; capture-intake append enforces it",
+      ]
+    : [];
+}
+
 export async function main(argv: string[]): Promise<number> {
   if (process.env.CAPTURE_CELL_MODE === "intake") {
     const intake = await import("./intake/cli");
@@ -51,6 +61,7 @@ export async function main(argv: string[]): Promise<number> {
       console.error("capture-cell serve needs CAPTURE_CELL_PORT and CAPTURE_CELL_TOKEN");
       return 2;
     }
+    for (const warning of serveWarnings(process.env)) console.warn(warning);
     const cell: CellRuntime = startCell({ ...config, port: config.port, token: config.token });
     console.log(
       `[capture-cell] listening on 127.0.0.1:${cell.port} (${config.mode === "cell" ? "writer" : "shadow"} mode)`,

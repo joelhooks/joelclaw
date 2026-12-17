@@ -438,6 +438,12 @@ export function createAppender(options: AppenderOptions) {
                   jsonl_bytes: row.metadata.jsonl_bytes,
                   text_bytes: observation.text_bytes,
                   phase_ms: observation.phase_ms,
+                  ...(observation.index_exclude
+                    ? { index_exclude: observation.index_exclude }
+                    : {}),
+                  ...(observation.deferred_resolved
+                    ? { deferred_resolved: observation.deferred_resolved }
+                    : {}),
                 });
               } catch {
                 /* Telemetry cannot own durable acknowledgement. */
