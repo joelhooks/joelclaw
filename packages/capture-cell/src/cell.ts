@@ -34,6 +34,10 @@ export function startCell(config: CellConfig & { port: number; token: string }):
       const options = {
         sessionsDbPath: config.sessionsDbPath,
         readTimeoutMs: config.readTimeoutMs,
+        // The outbox verdict CHECK allows only appended, already_indexed and conflict, so this
+        // writer cannot record a skip: exclusion is off here, sticky rows included. The intake
+        // appender (capture-intake append) is the writer that enforces SESSION_INDEX_EXCLUDE.
+        indexExclude: false as const,
       };
       return marker.writer
         ? appendCapture(payload, options, now())

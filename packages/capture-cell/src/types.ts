@@ -1,4 +1,9 @@
-import type { AgentRuntime, JsonlFormat } from "@joelclaw/memory";
+import type {
+  AgentRuntime,
+  DeferredResolution,
+  IndexExcludeDecision,
+  JsonlFormat,
+} from "@joelclaw/memory";
 
 /**
  * The `memory/run.captured` payload, as the run-capture route sends it to
@@ -58,7 +63,17 @@ export type OwedChange =
   /** The step is done: the marker is deleted. */
   | (OwedKey & { readonly kind: "settled" });
 
-export type Verdict = "appended" | "already_indexed" | "conflict";
+/**
+ * `index_excluded`: archived, kept out of the index by SESSION_INDEX_EXCLUDE (sticky per source).
+ * `index_unknown`: archived, not indexed yet because its source's head could not be read; indexed or
+ * excluded later. Only the intake appender sees these; the cell writer runs with exclusion off.
+ */
+export type Verdict =
+  | "appended"
+  | "already_indexed"
+  | "conflict"
+  | "index_excluded"
+  | "index_unknown";
 
 /** What one shadow read saw, before the fold applies the stable-outcome rule. */
 export interface AppendObservation {
@@ -83,6 +98,10 @@ export interface AppendObservation {
   readonly computed_format: JsonlFormat;
   readonly source_identity: string;
   readonly duration_ms: number;
+  /** Present when exclusion decided something (prefixes set, or a sticky source). */
+  readonly index_exclude?: IndexExcludeDecision;
+  /** Deferred captures of this source that this append settled. */
+  readonly deferred_resolved?: DeferredResolution;
 }
 
 /** The recorded verdict for one run. The first one recorded wins. */

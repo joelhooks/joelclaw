@@ -138,6 +138,13 @@ export function judge(
       sameBytes ? computedDiffs(verdict, index) : [],
     );
   }
+  // An index_unknown capture is indexed or excluded once its head is known: any index state matches.
+  if (verdict.verdict === "index_unknown") return { result: "match" };
+  if (verdict.verdict === "index_excluded") {
+    return index.kind === "run"
+      ? mismatch("cell index_excluded; index appended this run")
+      : { result: "match" };
+  }
   return index.kind === "run"
     ? mismatch("cell conflict; index appended this run")
     : { result: "match" };

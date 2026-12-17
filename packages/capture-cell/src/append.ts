@@ -10,7 +10,14 @@ import type { AppendObservation, CapturedPayload } from "./types";
 /** The canonical writer verifies/analyzes the blob once, outside its write lock. */
 export function appendCapture(
   payload: CapturedPayload,
-  options: ShadowReadOptions & { onCursorIndexMissing?: () => void },
+  options: ShadowReadOptions & {
+    onCursorIndexMissing?: () => void;
+    /**
+     * Overrides SESSION_INDEX_EXCLUDE. `[]` still honours sticky rows; `false` turns exclusion off
+     * for a writer whose verdict store cannot record it.
+     */
+    indexExclude?: readonly string[] | false;
+  },
   now = Date.now(),
 ): AppendObservation {
   const started = performance.now();
@@ -36,6 +43,7 @@ export function appendCapture(
       jsonlSha256: payload.jsonl_sha256,
       busyTimeoutMs: options.readTimeoutMs,
       onCursorIndexMissing: options.onCursorIndexMissing,
+      ...(options.indexExclude === undefined ? {} : { indexExclude: options.indexExclude }),
     });
   } catch (error) {
     if (error instanceof SessionCaptureBlobMismatchError)
@@ -47,8 +55,12 @@ export function appendCapture(
   return {
     observed: result.status,
     matched:
-      result.status === "appended" ? null : result.run_id === payload.run_id ? "run" : "cursor",
-    matched_run_id: result.status === "appended" ? null : result.run_id,
+      result.status !== "already_indexed"
+        ? null
+        : result.run_id === payload.run_id
+          ? "run"
+          : "cursor",
+    matched_run_id: result.status === "already_indexed" ? result.run_id : null,
     chunk_count: result.chunk_count,
     turn_count: result.analysis.turn_count,
     format: result.analysis.format,
@@ -60,5 +72,7 @@ export function appendCapture(
     text_bytes: result.text_bytes,
     canonical_duration_ms: result.duration_ms,
     phase_ms: result.phase_ms,
+    ...(result.index_exclude ? { index_exclude: result.index_exclude } : {}),
+    ...(result.deferred_resolved ? { deferred_resolved: result.deferred_resolved } : {}),
   };
 }

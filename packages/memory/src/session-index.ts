@@ -3,6 +3,27 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { chunkTurns, detectFormat, extractTurns, type JsonlFormat, parseJsonl } from "./chunking";
 import {
+  firstExcludedCwd,
+  harnessCwds,
+  type IndexExcludeDecision,
+  indexExcludeFromEnv,
+} from "./index-exclude";
+import {
+  type DeferredCapture,
+  type DeferredOutcome,
+  type DeferredResolution,
+  decideIndexExclusion,
+  deferredSources,
+  exclusionSchemaPresent,
+  INDEX_EXCLUDED_VERDICT,
+  INDEX_UNKNOWN_VERDICT,
+  type RecordExclusionsOptions,
+  type RecordExclusionsResult,
+  recordIndexExclusions,
+  recordSkip,
+  resolveDeferred,
+} from "./index-exclusion";
+import {
   acquireSessionIndexConnection,
   commitSessionIndex,
   dropSessionIndexConnection,
@@ -42,10 +63,22 @@ export interface SessionCaptureAppendInput {
   onCursorIndexMissing?: () => void;
   checkpointEveryCommits?: number;
   checkpointMode?: "PASSIVE" | "RESTART" | "TRUNCATE";
+  /**
+   * Absolute cwd prefixes whose sessions are archived but not indexed. Defaults to
+   * `SESSION_INDEX_EXCLUDE` (see index-exclude.ts). Empty still honours sticky `index_excluded`
+   * rows. `false` turns exclusion off entirely, for a writer whose verdict store cannot record it.
+   */
+  indexExclude?: readonly string[] | false;
+  /** Test seam: runs after analysis, just before the write lock is taken. */
+  beforeWriteLock?: () => void;
 }
 
 export interface SessionCaptureAppendResult {
-  status: "appended" | "already_indexed";
+  /**
+   * `index_excluded`: accepted and recorded in skipped_runs, with no chunks written.
+   * `index_unknown`: accepted, not indexed yet; its source's head could not be read (fail closed).
+   */
+  status: "appended" | "already_indexed" | "index_excluded" | "index_unknown";
   run_id: string;
   chunk_count: number;
   turn_count: number;
@@ -56,6 +89,18 @@ export interface SessionCaptureAppendResult {
   freshness_timestamp: number;
   source_identity: string;
   duration_ms: number;
+  /** Present when exclusion decided something: prefixes configured, or a sticky source. */
+  index_exclude?: IndexExcludeDecision;
+  /** Deferred captures of this source settled by this append. */
+  deferred_resolved?: DeferredResolution;
+}
+
+let envExclude: { raw: string | undefined; prefixes: readonly string[] } | undefined;
+function defaultIndexExclude(): readonly string[] {
+  const raw = process.env.SESSION_INDEX_EXCLUDE;
+  if (!envExclude || envExclude.raw !== raw)
+    envExclude = { raw, prefixes: indexExcludeFromEnv().prefixes };
+  return envExclude.prefixes;
 }
 
 export class SessionIndexConflictError extends Error {
@@ -270,6 +315,116 @@ export function readIndexedBlobIfPresent(path: string): Uint8Array | null {
   return existsSync(path) ? readFileSync(path) : null;
 }
 
+/** What a Run row needs; SessionCaptureAppendInput and DeferredCapture both fit. */
+type RunRowInput = DeferredCapture;
+
+/** Insert one Run with its chunks and FTS rows. Call inside the write transaction. */
+function writeRun(
+  db: Database,
+  input: RunRowInput,
+  turns: ReturnType<typeof extractTurns>,
+  chunks: ReturnType<typeof chunkTurns>,
+  phase_ms?: SessionIndexTimings,
+): number {
+  const sourceIdentity = input.sourceIdentity ?? `legacy-run:${input.runId}`;
+  const endedAt = turns[turns.length - 1]?.started_at ?? input.startedAt;
+  const insertStarted = performance.now();
+  db.query(`INSERT INTO runs (
+    run_id, user_id, machine_id, agent_runtime, conversation_id, parent_run_id,
+    source_identity, prefix_group_identity, verdict, started_at, captured_at,
+    ended_at, jsonl_path, jsonl_bytes, jsonl_sha256, turn_count, chunk_count,
+    from_offset, to_offset, tags_json
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unique_tail', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+    input.runId,
+    input.userId,
+    input.machineId,
+    input.agentRuntime,
+    input.conversationId ?? null,
+    input.parentRunId ?? null,
+    sourceIdentity,
+    sourceIdentity,
+    input.startedAt,
+    input.capturedAt,
+    endedAt,
+    input.jsonlPath,
+    input.jsonlBytes,
+    input.jsonlSha256,
+    turns.length,
+    chunks.length,
+    input.fromOffset ?? null,
+    input.toOffset ?? null,
+    JSON.stringify(input.tags ?? []),
+  );
+  if (phase_ms) phase_ms.run_insert_ms = performance.now() - insertStarted;
+  const chunksStarted = performance.now();
+  const insertChunk = db.prepare(`INSERT INTO chunks (
+    chunk_id, run_id, chunk_idx, role, text, started_at, token_count
+  ) VALUES (?, ?, ?, ?, ?, ?, ?)`);
+  const insertFts = db.prepare("INSERT INTO chunk_fts(rowid, text) VALUES (?, ?)");
+  let textBytes = 0;
+  try {
+    for (const chunk of chunks) {
+      textBytes += Buffer.byteLength(chunk.text, "utf8");
+      const inserted = insertChunk.run(
+        `${input.runId}:${chunk.chunk_idx}`,
+        input.runId,
+        chunk.chunk_idx,
+        chunk.role,
+        chunk.text,
+        chunk.started_at,
+        chunk.token_count,
+      );
+      insertFts.run(inserted.lastInsertRowid, chunk.text);
+    }
+  } finally {
+    // Cached db.query statements belong to the connection; these two do not.
+    for (const statement of [insertChunk, insertFts]) {
+      try {
+        statement.finalize();
+      } catch {
+        /* A failed connection may have finalized it. */
+      }
+    }
+  }
+  if (phase_ms) phase_ms.chunks_fts_ms = performance.now() - chunksStarted;
+  return textBytes;
+}
+
+/**
+ * Index one deferred capture whose source is now known to be kept. Its own cwd is checked against the
+ * current prefixes first. A missing or changed blob, or an identity conflict, leaves it deferred.
+ */
+function indexDeferredCapture(
+  db: Database,
+  capture: DeferredCapture,
+  prefixes: readonly string[],
+): DeferredOutcome {
+  let blob: Uint8Array;
+  try {
+    blob = readFileSync(capture.jsonlPath);
+    verifySessionCaptureBlob(capture, blob);
+  } catch {
+    return "stuck";
+  }
+  const entries = parseJsonl(Buffer.from(blob).toString("utf8"));
+  if (firstExcludedCwd(harnessCwds(entries), prefixes)) return "excluded";
+  let identity: SessionIndexIdentityDecision;
+  try {
+    identity = decideSessionIndexIdentity(
+      capture,
+      readSessionIndexIdentityRows(db, capture),
+      blob,
+      readIndexedBlobIfPresent,
+    );
+  } catch {
+    return "stuck";
+  }
+  if (identity.status === "already_indexed") return "covered";
+  const turns = extractTurns(entries, detectFormat(entries));
+  writeRun(db, capture, turns, chunkTurns(turns));
+  return "indexed";
+}
+
 /**
  * Append one durable capture to the compacted FTS index.
  *
@@ -295,8 +450,6 @@ export function appendSessionCapture(input: SessionCaptureAppendInput): SessionC
     ),
   );
   let transactionOpen = false;
-  let insertChunk: ReturnType<Database["prepare"]> | undefined;
-  let insertFts: ReturnType<Database["prepare"]> | undefined;
   try {
     db.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.trunc(busyTimeoutMs))}`);
     // As in legacy, slow blob I/O and parsing happen before the write lock.
@@ -308,15 +461,34 @@ export function appendSessionCapture(input: SessionCaptureAppendInput): SessionC
       }
     });
     timed("blob_hash_ms", () => verifySessionCaptureBlob(input, blob));
-    const { turns, chunks, format } = timed("analysis_ms", () => {
+    const exclusionOn = input.indexExclude !== false;
+    const prefixes =
+      input.indexExclude === false ? [] : (input.indexExclude ?? defaultIndexExclude());
+    const { turns, chunks, format, cwds } = timed("analysis_ms", () => {
       const entries = parseJsonl(blob.toString("utf8"));
       const format = detectFormat(entries);
       const turns = extractTurns(entries, format);
-      return { turns, chunks: chunkTurns(turns), format };
+      return {
+        turns,
+        chunks: chunkTurns(turns),
+        format,
+        cwds: prefixes.length > 0 ? harnessCwds(entries) : [],
+      };
     });
     const analysis = { turn_count: turns.length, chunk_count: chunks.length, format };
+    input.beforeWriteLock?.();
     timed("begin_ms", () => db.exec("BEGIN IMMEDIATE"));
     transactionOpen = true;
+    const lockStart = performance.now();
+    const commit = () => {
+      commitSessionIndex(input.databasePath, db, input, phase_ms);
+      phase_ms.write_lock_ms = performance.now() - lockStart;
+    };
+    // Decided under the write lock, so an exclusion recorded by another writer since analysis
+    // (index-exclude-record, another segment of the source) is seen before anything is written.
+    const exclusion = exclusionOn
+      ? timed("index_exclude_ms", () => decideIndexExclusion(db, input, cwds, prefixes))
+      : undefined;
 
     const sourceIdentity = input.sourceIdentity ?? `legacy-run:${input.runId}`;
     const identity = timed("dedupe_ms", () =>
@@ -328,7 +500,7 @@ export function appendSessionCapture(input: SessionCaptureAppendInput): SessionC
       ),
     );
     if (identity.status === "already_indexed") {
-      commitSessionIndex(input.databasePath, db, input, phase_ms);
+      commit();
       transactionOpen = false;
       return {
         status: "already_indexed",
@@ -341,61 +513,52 @@ export function appendSessionCapture(input: SessionCaptureAppendInput): SessionC
         freshness_timestamp: identity.freshness_timestamp,
         source_identity: identity.source_identity,
         duration_ms: performance.now() - started,
+        ...(exclusion ? { index_exclude: exclusion } : {}),
       };
     }
 
-    const endedAt = turns[turns.length - 1]?.started_at ?? input.startedAt;
-    const insertStarted = performance.now();
-    db.query(`INSERT INTO runs (
-      run_id, user_id, machine_id, agent_runtime, conversation_id, parent_run_id,
-      source_identity, prefix_group_identity, verdict, started_at, captured_at,
-      ended_at, jsonl_path, jsonl_bytes, jsonl_sha256, turn_count, chunk_count,
-      from_offset, to_offset, tags_json
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unique_tail', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
-      input.runId,
-      input.userId,
-      input.machineId,
-      input.agentRuntime,
-      input.conversationId ?? null,
-      input.parentRunId ?? null,
-      sourceIdentity,
-      sourceIdentity,
-      input.startedAt,
-      input.capturedAt,
-      endedAt,
-      input.jsonlPath,
-      input.jsonlBytes,
-      input.jsonlSha256,
-      turns.length,
-      chunks.length,
-      input.fromOffset ?? null,
-      input.toOffset ?? null,
-      JSON.stringify(input.tags ?? []),
-    );
-
-    phase_ms.run_insert_ms = performance.now() - insertStarted;
-    const chunksStarted = performance.now();
-    insertChunk = db.prepare(`INSERT INTO chunks (
-      chunk_id, run_id, chunk_idx, role, text, started_at, token_count
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`);
-    insertFts = db.prepare("INSERT INTO chunk_fts(rowid, text) VALUES (?, ?)");
-    let textBytes = 0;
-    for (const chunk of chunks) {
-      textBytes += Buffer.byteLength(chunk.text, "utf8");
-      const inserted = insertChunk.run(
-        `${input.runId}:${chunk.chunk_idx}`,
-        input.runId,
-        chunk.chunk_idx,
-        chunk.role,
-        chunk.text,
-        chunk.started_at,
-        chunk.token_count,
+    // Settle this source's deferred captures once its decision is known; undefined when none.
+    const settle = (decision: "excluded" | "kept"): DeferredResolution | undefined => {
+      if (!exclusionOn || input.sourceIdentity === undefined || !exclusionSchemaPresent(db))
+        return undefined;
+      const resolved = timed("index_exclude_ms", () =>
+        resolveDeferred(db, sourceIdentity, decision, (capture) =>
+          indexDeferredCapture(db, capture, prefixes),
+        ),
       );
-      insertFts.run(inserted.lastInsertRowid, chunk.text);
+      return resolved.indexed + resolved.excluded + resolved.stuck > 0 ? resolved : undefined;
+    };
+
+    if (exclusion?.decision === "excluded" || exclusion?.decision === "unknown") {
+      // Archive yes, index no (yet): the blob stays where it is; record the skip, write no chunks.
+      const verdict =
+        exclusion.decision === "excluded" ? INDEX_EXCLUDED_VERDICT : INDEX_UNKNOWN_VERDICT;
+      const recorded = timed("index_exclude_ms", () =>
+        recordSkip(db, input, sourceIdentity, verdict),
+      );
+      if (recorded === "conflict") throw new SessionIndexConflictError(input.runId);
+      const resolved = exclusion.decision === "excluded" ? settle("excluded") : undefined;
+      commit();
+      transactionOpen = false;
+      return {
+        status: exclusion.decision === "excluded" ? "index_excluded" : "index_unknown",
+        run_id: input.runId,
+        chunk_count: 0,
+        turn_count: 0,
+        text_bytes: 0,
+        phase_ms,
+        analysis,
+        freshness_timestamp: input.capturedAt,
+        source_identity: sourceIdentity,
+        duration_ms: performance.now() - started,
+        index_exclude: exclusion,
+        ...(resolved ? { deferred_resolved: resolved } : {}),
+      };
     }
 
-    phase_ms.chunks_fts_ms = performance.now() - chunksStarted;
-    commitSessionIndex(input.databasePath, db, input, phase_ms);
+    const textBytes = writeRun(db, input, turns, chunks, phase_ms);
+    const resolved = settle("kept");
+    commit();
     transactionOpen = false;
     return {
       status: "appended",
@@ -408,6 +571,8 @@ export function appendSessionCapture(input: SessionCaptureAppendInput): SessionC
       freshness_timestamp: input.capturedAt,
       source_identity: sourceIdentity,
       duration_ms: performance.now() - started,
+      ...(exclusion ? { index_exclude: exclusion } : {}),
+      ...(resolved ? { deferred_resolved: resolved } : {}),
     };
   } catch (error) {
     if (transactionOpen) {
@@ -420,17 +585,100 @@ export function appendSessionCapture(input: SessionCaptureAppendInput): SessionC
     if (!(error instanceof SessionIndexConflictError))
       dropSessionIndexConnection(input.databasePath);
     throw error;
-  } finally {
-    // Cached db.query statements belong to the connection; these two do not.
+  }
+}
+
+/** Run `operation` inside one immediate write transaction on the canonical connection. */
+function withWriteTransaction<T>(databasePath: string, operation: (db: Database) => T): T {
+  if (!existsSync(databasePath)) throw new Error(`session index not found: ${databasePath}`);
+  const db = acquireSessionIndexConnection(databasePath, 5_000, {});
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = operation(db);
+    commitSessionIndex(databasePath, db, {}, {});
+    return result;
+  } catch (error) {
     try {
-      insertChunk?.finalize();
+      db.exec("ROLLBACK");
     } catch {
-      /* A failed connection may have finalized it. */
+      /* Preserve original error. */
     }
+    throw error;
+  }
+}
+
+export interface DeferredReevaluation {
+  sources: number;
+  indexed: number;
+  excluded: number;
+  /** Captures still deferred: head unreadable, blob gone, or a conflict. */
+  still_deferred: number;
+}
+
+/**
+ * Re-decide every deferred source against the current prefixes and settle those whose head can now
+ * be read. With no prefixes it refuses, unless `keepAll` says outright that every deferred capture
+ * without a sticky row should be indexed: an unset setting never means "kept". Operator path:
+ * `capture-intake index-reevaluate --db <sessions-db> [--keep-all]`.
+ */
+export function reevaluateDeferredIndex(
+  databasePath: string,
+  prefixes: readonly string[] = defaultIndexExclude(),
+  options: { keepAll?: boolean } = {},
+): DeferredReevaluation {
+  if (prefixes.length === 0 && !options.keepAll)
+    throw new Error(
+      "index-reevaluate: no exclusion prefixes are set (SESSION_INDEX_EXCLUDE); refusing to index deferred captures without them. Set the prefixes, or pass --keep-all to index every deferred capture that has no index_excluded row",
+    );
+  return withWriteTransaction(databasePath, (db) => {
+    const result: DeferredReevaluation = { sources: 0, indexed: 0, excluded: 0, still_deferred: 0 };
+    for (const { source, fromOffset } of deferredSources(db)) {
+      result.sources += 1;
+      const decision = decideIndexExclusion(
+        db,
+        { databasePath, sourceIdentity: source, fromOffset },
+        [],
+        prefixes,
+      );
+      const verdict = decision?.decision ?? "kept";
+      if (verdict === "unknown") {
+        result.still_deferred += (
+          db
+            .query("SELECT count(*) AS n FROM index_deferred WHERE source_identity = ?")
+            .get(source) as {
+            n: number;
+          }
+        ).n;
+        continue;
+      }
+      const settled = resolveDeferred(db, source, verdict, (capture) =>
+        indexDeferredCapture(db, capture, prefixes),
+      );
+      result.indexed += settled.indexed;
+      result.excluded += settled.excluded;
+      result.still_deferred += settled.stuck;
+    }
+    return result;
+  });
+}
+
+/**
+ * Record sources as `index_excluded` from their existing runs, before a purge deletes them. Operator
+ * path: `capture-intake index-exclude-record --db <sessions-db> [--source <id>] [--prefix <dir>]`.
+ */
+export function recordIndexExclusionsAt(
+  databasePath: string,
+  options: RecordExclusionsOptions,
+  dryRun = false,
+): RecordExclusionsResult {
+  if (dryRun) {
+    if (!existsSync(databasePath)) throw new Error(`session index not found: ${databasePath}`);
+    const db = new Database(databasePath, { readonly: true, strict: true });
     try {
-      insertFts?.finalize();
-    } catch {
-      /* Preserve original failure after close. */
+      return recordIndexExclusions(db, options, true);
+    } finally {
+      db.close(false);
     }
   }
+  return withWriteTransaction(databasePath, (db) => recordIndexExclusions(db, options));
 }

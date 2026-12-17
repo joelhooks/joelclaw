@@ -6,6 +6,21 @@ import { Database } from "bun:sqlite";
  * The Run store is immutable input. The builder writes a new database beside
  * the target, verifies every kept blob against the manifest, then renames the
  * completed database into place.
+ *
+ * Index exclusion (`--exclude <dir>`, repeatable, or SESSION_INDEX_EXCLUDE): a pre-pass reads every
+ * kept blob and marks its source and prefix group excluded when any harness cwd in it sits under a
+ * prefix. Every record of a marked source or group, kept or skipped, is then written as a
+ * self-covering `skipped_runs` row with verdict `index_excluded` and no chunks, the same shape the
+ * appender writes, so the appender treats those sources as sticky-excluded afterwards. Manifest
+ * records are whole files, so a record with no harness cwd is kept.
+ *
+ * A rebuild must not undo exclusions recorded in the database it replaces (sticky sources, purge
+ * markers). `--carry-from <old sessions.db>` carries every `index_excluded` row forward: its source
+ * is excluded in the new build, and rows the manifest does not cover (markers, runs appended after
+ * the manifest) are copied as they are. With exclusion configured, or when the output being replaced
+ * holds `index_excluded` rows, the builder refuses to run without `--carry-from` or an explicit
+ * `--no-carry`. Deferred `index_unknown` captures are not carried: like any capture appended after
+ * the manifest, a rebuild does not have them.
  */
 import { createHash } from "node:crypto";
 import { createReadStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync } from "node:fs";
@@ -18,6 +33,15 @@ import {
   extractTurns,
   parseJsonl,
 } from "../packages/memory/src/chunking";
+import {
+  firstExcludedCwd,
+  harnessCwds,
+  parseIndexExclude,
+} from "../packages/memory/src/index-exclude";
+import {
+  INDEX_EXCLUDED_VERDICT,
+  SKIPPED_SOURCE_INDEX,
+} from "../packages/memory/src/index-exclusion";
 
 interface ManifestRecord {
   run_id: string;
@@ -44,11 +68,14 @@ interface Args {
   output: string;
   force: boolean;
   limit: number;
+  exclude: string[];
+  carryFrom?: string;
+  noCarry: boolean;
 }
 
 function usage(): never {
   console.error(
-    `Usage: bun scripts/build-session-index.ts [options]\n\nOptions:\n  --manifest <path>   Manifest JSONL\n  --run-store <path>  Immutable Run store root\n  --output <path>     SQLite target (default: ~/.joelclaw/search/sessions.db)\n  --limit <n>         Build only first n manifest records for testing\n  --force             Replace an existing output/temp database\n`,
+    `Usage: bun scripts/build-session-index.ts [options]\n\nOptions:\n  --manifest <path>   Manifest JSONL\n  --run-store <path>  Immutable Run store root\n  --output <path>     SQLite target (default: ~/.joelclaw/search/sessions.db)\n  --limit <n>         Build only first n manifest records for testing\n  --exclude <dir>     Archive but do not index sessions under this cwd (repeatable;\n                      default SESSION_INDEX_EXCLUDE)\n  --carry-from <db>   Carry index_excluded rows forward from the database being replaced\n  --no-carry          Build without carrying exclusions (refused otherwise when they apply)\n  --force             Replace an existing output/temp database\n`,
   );
   process.exit(2);
 }
@@ -61,7 +88,10 @@ function parseArgs(argv: string[]): Args {
     output: join(base, "search", "sessions.db"),
     force: false,
     limit: 0,
+    exclude: [],
+    noCarry: false,
   };
+  const excludeFlags: string[] = [];
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
     const next = () => argv[++i] ?? usage();
@@ -69,11 +99,21 @@ function parseArgs(argv: string[]): Args {
     else if (arg === "--run-store") args.runStore = resolve(next());
     else if (arg === "--output") args.output = resolve(next());
     else if (arg === "--limit") args.limit = Number(next());
+    else if (arg === "--exclude") excludeFlags.push(next());
+    else if (arg === "--carry-from") args.carryFrom = resolve(next());
+    else if (arg === "--no-carry") args.noCarry = true;
     else if (arg === "--force") args.force = true;
     else if (arg === "--help" || arg === "-h") usage();
     else usage();
   }
   if (!Number.isSafeInteger(args.limit) || args.limit < 0) usage();
+  const exclude = parseIndexExclude(
+    excludeFlags.length > 0 ? excludeFlags.join(",") : process.env.SESSION_INDEX_EXCLUDE,
+  );
+  if (exclude.ignored.length > 0)
+    throw new Error(`index exclusion prefixes must be absolute: ${exclude.ignored.join(", ")}`);
+  args.exclude = [...exclude.prefixes];
+  if (args.carryFrom && args.noCarry) usage();
   return args;
 }
 
@@ -151,6 +191,90 @@ function createSchema(db: Database): void {
   `);
 }
 
+async function* manifestRecords(path: string, limit: number): AsyncGenerator<ManifestRecord> {
+  let records = 0;
+  const lines = createInterface({ input: createReadStream(path), crlfDelay: Infinity });
+  for await (const line of lines) {
+    if (!line.trim()) continue;
+    yield JSON.parse(line) as ManifestRecord;
+    records += 1;
+    if (limit > 0 && records >= limit) break;
+  }
+}
+
+/**
+ * Keys of what to exclude: `source:` and `group:` for any kept blob whose harness cwd sits under a
+ * prefix, and `run:` for every kept run of those sources and groups, so a skipped record covered by an
+ * excluded run is excluded with it instead of pointing at a run that is not there.
+ */
+async function excludedGroups(args: Args, carried: readonly SkippedRow[]): Promise<Set<string>> {
+  const excluded = new Set<string>(carried.map((row) => `source:${row.source_identity}`));
+  if (excluded.size === 0 && args.exclude.length === 0) return excluded;
+  const kept: Array<[string, string, string]> = [];
+  for await (const record of manifestRecords(args.manifest, args.limit)) {
+    if (!record.keep) continue;
+    kept.push([record.run_id, record.source_identity, record.prefix_group_identity]);
+    if (args.exclude.length === 0) continue;
+    const blob = readFileSync(join(args.runStore, record.jsonl_path));
+    if (firstExcludedCwd(harnessCwds(parseJsonl(blob.toString("utf8"))), args.exclude)) {
+      excluded.add(`source:${record.source_identity}`);
+      excluded.add(`group:${record.prefix_group_identity}`);
+    }
+  }
+  for (const [runId, source, group] of kept)
+    if (excluded.has(`source:${source}`) || excluded.has(`group:${group}`))
+      excluded.add(`run:${runId}`);
+  return excluded;
+}
+
+interface SkippedRow {
+  run_id: string;
+  covering_run_id: string;
+  source_identity: string;
+  prefix_group_identity: string;
+  verdict: string;
+  started_at: number;
+  captured_at: number;
+  jsonl_path: string;
+  jsonl_bytes: number;
+  jsonl_sha256: string;
+}
+
+/** The `index_excluded` rows of an existing database; empty when it has none. */
+function exclusionRows(path: string): SkippedRow[] {
+  const db = new Database(path, { readonly: true, strict: true });
+  try {
+    const table = db
+      .query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skipped_runs'")
+      .get();
+    if (!table) return [];
+    return db
+      .query(`SELECT * FROM skipped_runs WHERE verdict = '${INDEX_EXCLUDED_VERDICT}'`)
+      .all() as SkippedRow[];
+  } finally {
+    db.close(false);
+  }
+}
+
+/** Exclusions the build must carry, or a refusal when they would be dropped silently. */
+function carriedExclusions(args: Args): SkippedRow[] {
+  if (args.carryFrom) {
+    if (!existsSync(args.carryFrom)) throw new Error(`--carry-from not found: ${args.carryFrom}`);
+    return exclusionRows(args.carryFrom);
+  }
+  if (args.noCarry) return [];
+  const replaced = existsSync(args.output) ? exclusionRows(args.output).length : 0;
+  if (args.exclude.length > 0 || replaced > 0)
+    throw new Error(
+      `refusing to build: ${
+        replaced > 0
+          ? `${args.output} holds ${replaced} index_excluded rows`
+          : "index exclusion is configured"
+      } and no --carry-from was given. Pass --carry-from <the sessions.db being replaced> to keep its exclusions, or --no-carry to drop them`,
+    );
+  return [];
+}
+
 async function main(): Promise<void> {
   const args = parseArgs(Bun.argv.slice(2));
   const temp = `${args.output}.building`;
@@ -163,6 +287,8 @@ async function main(): Promise<void> {
   mkdirSync(dirname(args.output), { recursive: true });
 
   const started = performance.now();
+  const carried = carriedExclusions(args);
+  const excluded = await excludedGroups(args, carried);
   const db = new Database(temp, { create: true, strict: true });
   createSchema(db);
 
@@ -189,6 +315,7 @@ async function main(): Promise<void> {
   let records = 0;
   let kept = 0;
   let skipped = 0;
+  let indexExcluded = 0;
   let chunks = 0;
   let bytes = 0;
   let transactionOpen = false;
@@ -207,12 +334,27 @@ async function main(): Promise<void> {
 
   try {
     begin();
-    const lines = createInterface({ input: createReadStream(args.manifest), crlfDelay: Infinity });
-    for await (const line of lines) {
-      if (!line.trim()) continue;
-      const record = JSON.parse(line) as ManifestRecord;
+    for await (const record of manifestRecords(args.manifest, args.limit)) {
       records += 1;
-      if (!record.keep) {
+      if (
+        excluded.has(`source:${record.source_identity}`) ||
+        excluded.has(`group:${record.prefix_group_identity}`) ||
+        (!record.keep && excluded.has(`run:${record.covering_run_id}`))
+      ) {
+        insertSkipped.run({
+          run_id: record.run_id,
+          covering_run_id: record.run_id,
+          source_identity: record.source_identity,
+          prefix_group_identity: record.prefix_group_identity,
+          verdict: INDEX_EXCLUDED_VERDICT,
+          started_at: record.started_at,
+          captured_at: record.captured_at,
+          jsonl_path: record.jsonl_path,
+          jsonl_bytes: record.jsonl_bytes,
+          jsonl_sha256: record.jsonl_sha256,
+        });
+        indexExcluded += 1;
+      } else if (!record.keep) {
         if (!record.covering_run_id)
           throw new Error(`skipped Run lacks covering_run_id: ${record.run_id}`);
         insertSkipped.run({
@@ -299,9 +441,20 @@ async function main(): Promise<void> {
           }),
         );
       }
-      if (args.limit > 0 && records >= args.limit) break;
     }
     commit();
+    // Carried rows the manifest did not cover (purge markers, runs appended after the manifest).
+    let carriedRows = 0;
+    db.transaction(() => {
+      const carry = db.prepare(`INSERT OR IGNORE INTO skipped_runs VALUES (
+        $run_id, $covering_run_id, $source_identity, $prefix_group_identity,
+        $verdict, $started_at, $captured_at, $jsonl_path, $jsonl_bytes, $jsonl_sha256
+      )`);
+      for (const row of carried) {
+        if (db.query("SELECT 1 FROM runs WHERE run_id = ?").get(row.run_id)) continue;
+        carriedRows += carry.run({ ...row }).changes;
+      }
+    })();
 
     db.exec(`
       CREATE INDEX chunks_run_id_idx ON chunks(run_id);
@@ -309,8 +462,11 @@ async function main(): Promise<void> {
       CREATE INDEX runs_conversation_id_idx ON runs(conversation_id);
       CREATE INDEX runs_started_at_idx ON runs(started_at DESC);
       CREATE INDEX skipped_covering_run_id_idx ON skipped_runs(covering_run_id);
-      PRAGMA optimize;
     `);
+    // The appender checks sticky exclusion only when this index exists.
+    if (indexExcluded + carriedRows > 0)
+      db.exec(`CREATE INDEX ${SKIPPED_SOURCE_INDEX} ON skipped_runs(source_identity)`);
+    db.exec("PRAGMA optimize");
     const manifestBytes = readFileSync(args.manifest);
     const metadata = db.prepare("INSERT INTO build_metadata(key, value) VALUES (?, ?)");
     const builtAt = new Date().toISOString();
@@ -325,6 +481,10 @@ async function main(): Promise<void> {
         records: String(records),
         kept_runs: String(kept),
         skipped_runs: String(skipped),
+        index_excluded_runs: String(indexExcluded),
+        index_exclude: JSON.stringify(args.exclude),
+        carry_from: args.carryFrom ?? (args.noCarry ? "none" : ""),
+        index_excluded_carried: String(carriedRows),
         chunks: String(chunks),
         indexed_jsonl_bytes: String(bytes),
         complete_manifest: String(args.limit === 0),
@@ -347,6 +507,8 @@ async function main(): Promise<void> {
         records,
         kept,
         skipped,
+        index_excluded: indexExcluded,
+        index_excluded_carried: carriedRows,
         chunks,
         bytes,
         database_bytes: Bun.file(args.output).size,

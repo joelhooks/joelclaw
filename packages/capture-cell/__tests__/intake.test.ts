@@ -1468,3 +1468,77 @@ describe("rollback ownership fence", () => {
     expect(existsSync(blobPath(f.store, row.id))).toBe(true);
   });
 });
+
+describe("pull appender index exclusion telemetry", () => {
+  test("emits the decision, matched cwd/prefix and deferred counts, never session text", async () => {
+    const f = fixture();
+    createSessionsDb(f.sessions);
+    const secure = join(f.root, "work", "protected-desk");
+    const previous = process.env.SESSION_INDEX_EXCLUDE;
+    process.env.SESSION_INDEX_EXCLUDE = secure;
+    cleanups.push(() => {
+      if (previous === undefined) delete process.env.SESSION_INDEX_EXCLUDE;
+      else process.env.SESSION_INDEX_EXCLUDE = previous;
+    });
+    const secret = ["telemetry-canary", "do-not-log"].join("-");
+    const entry = (cwd: string, text: string, minute: number) =>
+      `${JSON.stringify({
+        type: "user",
+        cwd,
+        timestamp: `2026-01-01T00:0${minute}:00Z`,
+        message: { role: "user", content: `${text} ${secret}` },
+      })}\n`;
+    const head = entry(`${secure}/lane`, "desk head", 1);
+    const tail = entry(join(f.root, "work", "ordinary"), "tail after a cd", 2);
+    const source = `sha256:${"d".repeat(64)}`;
+    const body = (run_id: string, jsonl: string, from: number) => ({
+      run_id,
+      agent_runtime: "claude-code",
+      started_at: 1,
+      jsonl,
+      source_identity: source,
+      from_offset: from,
+      to_offset: from + Buffer.byteLength(jsonl),
+      jsonl_sha256: createHash("sha256").update(jsonl).digest("hex"),
+    });
+    // The tail arrives first: its head is not indexed yet, so it is deferred.
+    await f.post(body("tel-tail", tail, Buffer.byteLength(head)));
+    await f.post(body("tel-head", head, 0));
+    const events: Array<{ action: string; extra?: Record<string, unknown> }> = [];
+    const logged: string[] = [];
+    const worker = f.appender({
+      telemetry: { emit: (action, _detail, extra) => events.push({ action, extra }) },
+      // What `capture-intake append` prints per capture.
+      observe: (row, observation) =>
+        logged.push(JSON.stringify({ run_id: row.run_id, compareOnly: false, ...observation })),
+    });
+    expect((await worker.tick()).failed).toBe(0);
+
+    const appends = events.filter((event) => event.action === "memory.run.session-index.append");
+    expect(appends.map((event) => [event.extra!.run_id, event.extra!.status])).toEqual([
+      ["tel-tail", "index_unknown"],
+      ["tel-head", "index_excluded"],
+    ]);
+    expect(appends[0]!.extra!.index_exclude).toEqual({ decision: "unknown" });
+    expect(appends[0]!.extra).not.toHaveProperty("deferred_resolved");
+    expect(appends[1]!.extra!.index_exclude).toEqual({
+      decision: "excluded",
+      via: "cwd",
+      cwd: `${secure}/lane`,
+      prefix: secure,
+    });
+    expect(appends[1]!.extra!.deferred_resolved).toEqual({ indexed: 0, excluded: 1, stuck: 0 });
+    for (const line of logged) {
+      const parsed = JSON.parse(line) as Record<string, unknown>;
+      expect(Object.keys((parsed.index_exclude ?? {}) as object).sort()).toEqual(
+        expect.arrayContaining([]),
+      );
+      for (const key of Object.keys((parsed.index_exclude ?? {}) as object))
+        expect(["decision", "via", "cwd", "prefix"]).toContain(key);
+    }
+    const everything = JSON.stringify({ events, logged });
+    for (const text of [secret, "desk head", "tail after a cd"])
+      expect(everything).not.toContain(text);
+    expect(runCount(f.sessions)).toBe(0);
+  });
+});
