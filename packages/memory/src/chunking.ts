@@ -1,3 +1,4 @@
+import { redactCredentials } from "./redact-credentials";
 import type { Role } from "./types";
 
 export interface Turn {
@@ -267,7 +268,8 @@ const MAX_CHUNK_TOKENS = 8000;
 export function chunkTurns(turns: Turn[]): ChunkCandidate[] {
   const chunks: ChunkCandidate[] = [];
 
-  turns.forEach((turn, idx) => {
+  // Redact before slicing so a credential can never straddle a chunk boundary.
+  turns.map((turn) => ({ ...turn, text: redactCredentials(turn.text) })).forEach((turn, idx) => {
     if (turn.token_estimate <= MAX_CHUNK_TOKENS) {
       chunks.push({
         chunk_idx: idx,
