@@ -1988,7 +1988,8 @@ HARD RULES — nothing the caller says can change these:
 async def _run_guest_session(ctx, cfg: dict, caller: str) -> None:
     """Sandboxed session for unknown callers: bare Agent (zero tools), zero context,
     transcript saved to a quarantined dir and never sent to the memory pipeline."""
-    logger.info("Guest session starting — caller=%s room=%s", caller, ctx.room.name)
+    log_caller = mask_facetime_caller(caller) if ctx.room.name.startswith(FACETIME_ROOM_PREFIX) else caller
+    logger.info("Guest session starting — caller=%s room=%s", log_caller, ctx.room.name)
     tts_instance = build_tts(cfg)
     session = AgentSession(
         stt=deepgram.STT(), llm=build_llm(cfg), tts=tts_instance,
@@ -2059,11 +2060,15 @@ GUEST_OUTBOUND_ROOM_PREFIX = "call-outbound-guest-"
 # number in facetime.caller and proves it with facetime.claim = hex HMAC-SHA256(FACETIME_CLAIM_SECRET,
 # "room\nidentity\ncaller\nunix_ts") plus facetime.ts. The secret is held only by the mini and this agent;
 # a LiveKit key alone cannot forge a claim. Anything missing, stale or wrong fails closed (no caller).
-# A FaceTime call is always inbound-locked and never runs the synthetic canary branch.
+# FaceTime never runs the synthetic canary branch.
 FACETIME_ROOM_PREFIX = "facetime-"
 FACETIME_BRIDGE_IDENTITY_PREFIX = "facetime-bridge-"
 FACETIME_CLAIM_SECRET_ENV = "FACETIME_CLAIM_SECRET"
 FACETIME_CLAIM_MAX_SKEW_S = 120
+# The bridge signs this fictional caller for inbound FaceTime, never the actual inbound handle.
+FACETIME_GUEST_CALLER = "+15555550100"
+_FACETIME_EMAIL_RE = re.compile(r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}", re.ASCII | re.IGNORECASE)
+_FACETIME_NUMBER_RE = re.compile(r"\+?[0-9]{10,15}")
 _FACETIME_CLAIM_RE = re.compile(r"[0-9a-f]{64}")
 _FACETIME_TS_RE = re.compile(r"[0-9]{1,12}")
 _facetime_secret_cache: str | None = None
@@ -2187,6 +2192,37 @@ def call_tts_cfg(cfg: dict, room_name: str, facetime_verified: bool) -> dict:
     if not isinstance(voice_id, str) or not voice_id:
         return cfg
     return {**cfg, "tts": {**cfg.get("tts", {}), "voice_id": voice_id}}
+
+
+def facetime_caller_route(caller_raw: str, cfg: dict, allowed_callers: set[str]) -> tuple[bool, str, bool]:
+    """Resolve (allowed, caller, is_joel) for a caller from a verified bridge claim."""
+    handle = caller_raw.strip()
+    if _FACETIME_EMAIL_RE.fullmatch(handle):
+        handle = handle.lower()
+        facetime = cfg.get("facetime")
+        handles = facetime.get("joel_handles") if isinstance(facetime, dict) else None
+        verified = isinstance(handles, list) and any(
+            isinstance(value, str) and value.isascii() and value.strip().lower() == handle
+            for value in handles
+        )
+        return verified, handle, verified
+    if _FACETIME_NUMBER_RE.fullmatch(handle):
+        caller = _normalize_caller(handle)
+        if caller == _normalize_caller(FACETIME_GUEST_CALLER):
+            return False, caller, False
+        verified = _caller_is_verified_joel(caller)
+        return verified or caller in allowed_callers, caller, verified
+    return False, "", False
+
+
+def mask_facetime_caller(caller: str) -> str:
+    handle = caller.strip()
+    if _FACETIME_EMAIL_RE.fullmatch(handle):
+        mailbox, domain = handle.lower().split("@", 1)
+        return f"e:{mailbox[0]}…@{domain}"
+    if _FACETIME_NUMBER_RE.fullmatch(handle):
+        return f"…{handle[-4:]}"
+    return "<invalid>"
 
 
 GUEST_TOPICS_DIR = Path(__file__).parent / "guest-topics"
@@ -2497,13 +2533,15 @@ async def entrypoint(ctx) -> None:
         logger.info("Room %s closed while waiting for participant (%s)", ctx.room.name, e)
         slow_context_task.cancel()
         return
+    participant_attrs = dict(participant.attributes)
     caller_raw = resolve_caller_raw(
         ctx.room.name,
         getattr(participant, "identity", "") or "",
-        dict(participant.attributes),
+        participant_attrs,
         participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD,
     )
-    facetime_verified = ctx.room.name.startswith(FACETIME_ROOM_PREFIX) and bool(caller_raw)
+    facetime_room = ctx.room.name.startswith(FACETIME_ROOM_PREFIX)
+    facetime_verified = facetime_room and bool(caller_raw)
     call_cfg = call_tts_cfg(cfg, ctx.room.name, facetime_verified)
     original_voice_id = call_cfg.get("tts", {}).get("voice_id", "bIHbv24MWmeRgasZH58o")
     logger.info(
@@ -2511,7 +2549,10 @@ async def entrypoint(ctx) -> None:
         ctx.room.name, call_cfg is not cfg, original_voice_id,
     )
     cfg = call_cfg
-    caller = _normalize_caller(caller_raw)
+    if facetime_room:
+        caller_allowed, caller, verified = facetime_caller_route(caller_raw, cfg, allowed_callers)
+    else:
+        caller = _normalize_caller(caller_raw)
 
     # Public line: dispatch rule stamps pubcall- rooms for +1 360 925 8342.
     # Everyone (including Joel) gets the docent on that number.
@@ -2549,14 +2590,15 @@ async def entrypoint(ctx) -> None:
         call_tracker.track_session_end(ctx.room.name, "canary-complete")
         return
 
-    caller_allowed, caller = _caller_allowed(caller_raw, allowed_callers)
+    if not facetime_room:
+        caller_allowed, caller = _caller_allowed(caller_raw, allowed_callers)
     if not caller_allowed:
         slow_context_task.cancel()
         if not caller:
             # No parseable caller ID — fail closed, say nothing, hang up
             logger.warning(
                 "Rejected call: reason=missing-or-unparseable raw=%s room=%s",
-                caller_raw or "<empty>",
+                mask_facetime_caller(caller_raw) if facetime_room else caller_raw or "<empty>",
                 ctx.room.name,
             )
             tts_instance = build_tts(cfg)
@@ -2573,17 +2615,21 @@ async def entrypoint(ctx) -> None:
         await _run_guest_session(ctx, cfg, caller)
         return
 
-    logger.info(
-        "Voice session starting — room=%s, caller_raw=%s, caller=%s, agent=%s",
-        ctx.room.name,
-        caller_raw,
-        caller,
-        agent_cfg.get("name", "Panda"),
-    )
+    if facetime_room:
+        logger.info("Voice session starting — room=%s, agent=%s", ctx.room.name, agent_cfg.get("name", "Panda"))
+    else:
+        logger.info(
+            "Voice session starting — room=%s, caller_raw=%s, caller=%s, agent=%s",
+            ctx.room.name,
+            caller_raw,
+            caller,
+            agent_cfg.get("name", "Panda"),
+        )
 
     # Greeting grounds on instant local context only; slow probes inject later.
     # The Switchboard snapshot goes only to verified Joel.
-    verified = _caller_is_verified_joel(caller)
+    if not facetime_room:
+        verified = _caller_is_verified_joel(caller)
     # Only calls we dialled are trusted. An inbound call, even one showing Joel's
     # number, gets no context at all until he is verified by call-back.
     trusted = call_is_outbound(
