@@ -131,3 +131,23 @@ def test_failed_lease_is_not_cached_and_yields_nothing(monkeypatch):
     assert m._facetime_claim_secret() == ""
     assert m._facetime_claim_secret() == ""
     assert len(calls) == 2 and all(m.FACETIME_CLAIM_SECRET_ENV not in e for e in calls)
+
+
+def test_credential_file_wins_over_env(monkeypatch, tmp_path):
+    monkeypatch.setattr(m, "_facetime_secret_cache", None)
+    (tmp_path / "facetime_claim_secret").write_text(SECRET + "\n")
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(tmp_path))
+    monkeypatch.setenv(m.FACETIME_CLAIM_SECRET_ENV, "from-env")
+    assert m._facetime_claim_secret() == SECRET
+    assert m.FACETIME_CLAIM_SECRET_ENV not in m.os.environ
+
+
+def test_credential_file_missing_or_empty_falls_through(monkeypatch, tmp_path):
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(tmp_path))          # no file
+    monkeypatch.setattr(m, "_facetime_secret_cache", None)
+    monkeypatch.setenv(m.FACETIME_CLAIM_SECRET_ENV, "from-env")
+    assert m._facetime_claim_secret() == "from-env"
+    (tmp_path / "facetime_claim_secret").write_text("  \n")            # empty file is ignored
+    monkeypatch.setattr(m, "_facetime_secret_cache", None)
+    monkeypatch.setenv(m.FACETIME_CLAIM_SECRET_ENV, "from-env")
+    assert m._facetime_claim_secret() == "from-env"
