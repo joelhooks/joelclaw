@@ -15,6 +15,11 @@ tts:
   style: 0.0
   speed: 1.0
 
+facetime:
+  tts:
+    # ShitRat's voice for verified FaceTime calls. Unset falls back to tts.voice_id.
+    voice_id: "DYkrAHD8iwork3YSUBbs"
+
 # --- LLM ---
 llm:
   provider: "openrouter"

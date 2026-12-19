@@ -2177,6 +2177,18 @@ def resolve_caller_raw(room_name: str, identity: str, attributes: dict, standard
     return str(attributes.get("sip.phoneNumber", "")).strip() or _extract_caller(room_name)
 
 
+def call_tts_cfg(cfg: dict, room_name: str, facetime_verified: bool) -> dict:
+    """Override only the voice ID, and only for a verified FaceTime call."""
+    if not facetime_verified or not room_name.startswith(FACETIME_ROOM_PREFIX):
+        return cfg
+    facetime = cfg.get("facetime")
+    facetime_tts = facetime.get("tts") if isinstance(facetime, dict) else None
+    voice_id = facetime_tts.get("voice_id") if isinstance(facetime_tts, dict) else None
+    if not isinstance(voice_id, str) or not voice_id:
+        return cfg
+    return {**cfg, "tts": {**cfg.get("tts", {}), "voice_id": voice_id}}
+
+
 GUEST_TOPICS_DIR = Path(__file__).parent / "guest-topics"
 GUEST_OUTBOUND_TOOLS = {"current_time", "end_call"}
 GUEST_END_CALL_DELAY_S = 3.0
@@ -2455,8 +2467,6 @@ def _announce_worker(ctx) -> None:
 async def entrypoint(ctx) -> None:
     cfg = load_config()
     agent_cfg = cfg.get("agent", {})
-    tts_cfg = cfg.get("tts", {})
-    original_voice_id = tts_cfg.get("voice_id", "bIHbv24MWmeRgasZH58o")
 
     # Security: caller allowlist (normalized for format variants, fail closed)
     allowed_callers = _normalized_allowlist(cfg)
@@ -2493,6 +2503,14 @@ async def entrypoint(ctx) -> None:
         dict(participant.attributes),
         participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD,
     )
+    facetime_verified = ctx.room.name.startswith(FACETIME_ROOM_PREFIX) and bool(caller_raw)
+    call_cfg = call_tts_cfg(cfg, ctx.room.name, facetime_verified)
+    original_voice_id = call_cfg.get("tts", {}).get("voice_id", "bIHbv24MWmeRgasZH58o")
+    logger.info(
+        "Call voice: room=%s facetime_voice_picked=%s voice_id=%s",
+        ctx.room.name, call_cfg is not cfg, original_voice_id,
+    )
+    cfg = call_cfg
     caller = _normalize_caller(caller_raw)
 
     # Public line: dispatch rule stamps pubcall- rooms for +1 360 925 8342.
