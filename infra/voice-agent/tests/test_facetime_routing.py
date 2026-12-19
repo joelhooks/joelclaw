@@ -13,16 +13,21 @@ OTHER_ALLOWED = "+15555550199"
     ("raw", "handles", "expected"),
     [
         ("Joel Hooks", [JOEL_EMAIL], (False, "", False)),
-        ("15555550142@example.com", [JOEL_EMAIL], (False, "15555550142@example.com", False)),
-        ("  JOEL@EXAMPLE.COM  ", [JOEL_EMAIL], (True, JOEL_EMAIL, True)),
+        ("joel1234567890@example.com", ["1234567890"], (False, "joel1234567890@example.com", False)),
+        ("  JOEL@EXAMPLE.COM  ", ["  jOeL@EXAMPLE.COM  "], (True, JOEL_EMAIL, True)),
         (JOEL_EMAIL, [], (False, JOEL_EMAIL, False)),
-        (JOEL_NUMBER, [], (True, "5555550142", True)),
+        (JOEL_NUMBER, [], (True, "5555550142", False)),
+        (JOEL_NUMBER, ["(555) 555-0142"], (True, "5555550142", True)),
+        ("+1 (555) 555-0142", ["555.555.0142"], (True, "5555550142", True)),
+        (JOEL_NUMBER, ["Joel 555-555-0142"], (True, "5555550142", False)),
+        ("+1 234-567-890-123-456", ["+1234567890123456"], (False, "", False)),
         (OTHER_ALLOWED, [], (True, "5555550199", False)),
         ("+15555550112", [], (False, "5555550112", False)),
         ("+15555550100", [], (False, "5555550100", False)),
     ],
-    ids=["name", "email-with-joel-digits", "canonical-email", "no-handles", "joel-phone",
-         "allowlisted-phone", "unlisted-phone", "inbound-fiction-number"],
+    ids=["name", "email-with-digits", "canonical-email", "no-email-handles", "joel-phone-locked",
+         "configured-phone", "formatted-phone", "invalid-config-number", "16-digits", "allowlisted-phone",
+         "unlisted-phone", "inbound-fiction-number"],
 )
 def test_signed_facetime_caller_routes_by_handle(monkeypatch, raw, handles, expected):
     monkeypatch.setenv("JOEL_PHONE_NUMBER", JOEL_NUMBER)
@@ -32,12 +37,14 @@ def test_signed_facetime_caller_routes_by_handle(monkeypatch, raw, handles, expe
     caller_raw = m.resolve_caller_raw(ROOM, IDENT, attrs(caller=raw), True)
 
     assert caller_raw == raw
-    assert m.facetime_caller_route(caller_raw, cfg, {"5555550199"}) == expected
+    assert m.facetime_caller_route(caller_raw, cfg, {"5555550142", "5555550199"}) == expected
 
 
 def test_inbound_fiction_number_can_never_be_joel(monkeypatch):
     monkeypatch.setenv("JOEL_PHONE_NUMBER", "+15555550100")
-    assert m.facetime_caller_route("+15555550100", {}, {"5555550100"}) == (False, "5555550100", False)
+    cfg = {"facetime": {"joel_handles": ["+1 (555) 555-0100"]}}
+    for marker in ("+15555550100", "+1 (555) 555-0100"):
+        assert m.facetime_caller_route(marker, cfg, {"5555550100"}) == (False, "5555550100", False)
 
 
 def test_sip_does_not_gain_an_email_allowlist():
@@ -48,7 +55,8 @@ def test_sip_does_not_gain_an_email_allowlist():
 
 @pytest.mark.parametrize(
     ("raw", "masked"),
-    [(JOEL_NUMBER, "…0142"), (JOEL_EMAIL, "e:j…@example.com"), ("private handle", "<invalid>")],
+    [(JOEL_NUMBER, "…0142"), ("+1 (555) 555-0142", "…0142"),
+     (JOEL_EMAIL, "e:j…@example.com"), ("private handle", "<invalid>")],
 )
 def test_facetime_log_mask(raw, masked):
     assert m.mask_facetime_caller(raw) == masked

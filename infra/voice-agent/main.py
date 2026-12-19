@@ -2073,6 +2073,7 @@ FACETIME_TRUST_STATE = CALLBACK_STATE.with_name("facetime-trusted.json")
 FACETIME_GUEST_CALLER = "+15555550100"
 _FACETIME_EMAIL_RE = re.compile(r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}", re.ASCII | re.IGNORECASE)
 _FACETIME_NUMBER_RE = re.compile(r"\+?[0-9]{10,15}")
+_FACETIME_NUMBER_FORMATTING = str.maketrans("", "", " ()-.")
 _FACETIME_CLAIM_RE = re.compile(r"[0-9a-f]{64}")
 _FACETIME_TS_RE = re.compile(r"[0-9]{1,12}")
 _facetime_secret_cache: str | None = None
@@ -2198,40 +2199,39 @@ def call_tts_cfg(cfg: dict, room_name: str, facetime_verified: bool) -> dict:
     return {**cfg, "tts": {**cfg.get("tts", {}), "voice_id": voice_id}}
 
 
+def _canonical_facetime_handle(value: str) -> str:
+    if "@" in value:
+        email = value.strip()
+        return email.lower() if _FACETIME_EMAIL_RE.fullmatch(email) else ""
+    number = value.translate(_FACETIME_NUMBER_FORMATTING)
+    return _normalize_caller(number) if _FACETIME_NUMBER_RE.fullmatch(number) else ""
+
+
 def facetime_caller_route(caller_raw: str, cfg: dict, allowed_callers: set[str]) -> tuple[bool, str, bool]:
     """Resolve (allowed, caller, is_joel) for a caller from a verified bridge claim."""
-    handle = caller_raw.strip()
-    if _FACETIME_EMAIL_RE.fullmatch(handle):
-        handle = handle.lower()
-        facetime = cfg.get("facetime")
-        handles = facetime.get("joel_handles") if isinstance(facetime, dict) else None
-        verified = isinstance(handles, list) and any(
-            isinstance(value, str) and value.isascii() and value.strip().lower() == handle
-            for value in handles
-        )
-        return verified, handle, verified
-    if _FACETIME_NUMBER_RE.fullmatch(handle):
-        caller = _normalize_caller(handle)
-        if caller == _normalize_caller(FACETIME_GUEST_CALLER):
-            return False, caller, False
-        verified = _caller_is_verified_joel(caller)
-        return verified or caller in allowed_callers, caller, verified
-    return False, "", False
+    caller = _canonical_facetime_handle(caller_raw)
+    if not caller or caller == _canonical_facetime_handle(FACETIME_GUEST_CALLER):
+        return False, caller, False
+    facetime = cfg.get("facetime")
+    handles = facetime.get("joel_handles") if isinstance(facetime, dict) else None
+    verified = isinstance(handles, list) and any(
+        isinstance(value, str) and _canonical_facetime_handle(value) == caller
+        for value in handles
+    )
+    return verified or ("@" not in caller and caller in allowed_callers), caller, verified
 
 
 def mask_facetime_caller(caller: str) -> str:
-    handle = caller.strip()
-    if _FACETIME_EMAIL_RE.fullmatch(handle):
-        mailbox, domain = handle.lower().split("@", 1)
+    handle = _canonical_facetime_handle(caller)
+    if "@" in handle:
+        mailbox, domain = handle.split("@", 1)
         return f"e:{mailbox[0]}…@{domain}"
-    if _FACETIME_NUMBER_RE.fullmatch(handle):
-        return f"…{handle[-4:]}"
-    return "<invalid>"
+    return f"…{handle[-4:]}" if handle else "<invalid>"
 
 
 # The claim is signed, bound to this room and bridge, and checked within 120 seconds.
-# Private trust also requires Joel's configured handle, one reservation per room per five minutes,
-# and an acknowledged LiveKit participant list showing only the bridge at admission.
+# Private trust is opt-in per handle in local facetime.joel_handles. It also requires one
+# reservation per room per five minutes and an acknowledged LiveKit roster with only the bridge.
 # Subscription restriction and mute-on-join are best effort, not an admission boundary.
 # Follow-up: require an acknowledged subscription restriction when the SDK exposes one.
 def facetime_call_trusted(room_name: str, caller_raw: str, verified: bool) -> bool:
@@ -2297,6 +2297,15 @@ class FaceTimeAudience:
     session: AgentSession | None = None
 
 
+def _mute_facetime_audio(local: rtc.LocalParticipant) -> None:
+    for publication in local.track_publications.values():
+        if publication.kind == rtc.TrackKind.KIND_AUDIO and publication.track is not None:
+            try:
+                publication.track.mute()
+            except Exception as exc:
+                logger.warning("FaceTime mute failed: error_kind=%s", type(exc).__name__)
+
+
 async def prepare_facetime_audience(ctx, bridge_identity: str, claim_ts: int) -> FaceTimeAudience | None:
     """Check the server roster before admission; SDK subscription changes are unacknowledged."""
     room = ctx.room
@@ -2326,12 +2335,7 @@ async def prepare_facetime_audience(ctx, bridge_identity: str, claim_ts: int) ->
             return
         audience.stopped.set()
         try:
-            for publication in local.track_publications.values():
-                if publication.kind == rtc.TrackKind.KIND_AUDIO and publication.track is not None:
-                    try:
-                        publication.track.mute()
-                    except Exception as exc:
-                        logger.warning("FaceTime mute failed: error_kind=%s", type(exc).__name__)
+            _mute_facetime_audio(local)
         finally:
             try:
                 if audience.session is not None:
@@ -2865,6 +2869,14 @@ async def entrypoint(ctx) -> None:
     if audience is not None:
         if audience.stopped.is_set():
             slow_context_task.cancel()
+            # The join handler may have run before session.start published the track.
+            try:
+                _mute_facetime_audio(ctx.room.local_participant)
+            finally:
+                try:
+                    await session.aclose()
+                except Exception as exc:
+                    logger.warning("FaceTime startup close failed: error_kind=%s", type(exc).__name__)
             return
         logger.info("%s", facetime_trust_audit(ctx.room.name, caller_raw, audience.claim_ts))
     _arm_cover(session, asyncio.get_running_loop())

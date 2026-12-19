@@ -16,7 +16,7 @@ tts:
   speed: 1.0
 
 facetime:
-  # Set real FaceTime email handles only in local config.
+  # Opt in to private FaceTime calls per email address or phone number in local config only.
   joel_handles: []
   tts:
     # ShitRat's voice for verified FaceTime calls. Unset falls back to tts.voice_id.

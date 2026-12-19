@@ -50,7 +50,8 @@ def test_signed_facetime_phone_caller(monkeypatch, room_name, identity, claim, a
     monkeypatch.setenv("JOEL_PHONE_NUMBER", JOEL_NUMBER)
     claim_caller = m.facetime_caller(room_name, identity, claim, True, secret=SECRET, now=NOW + age)
     caller_raw = claim_caller or ""
-    caller_allowed, caller, verified = m.facetime_caller_route(caller_raw, {}, allowed)
+    cfg = {"facetime": {"joel_handles": [JOEL_NUMBER]}}
+    caller_allowed, caller, verified = m.facetime_caller_route(caller_raw, cfg, allowed)
     if not verified:
         assert m._caller_allowed(caller_raw, allowed)[0] is caller_allowed
     assert (caller_raw, caller_allowed, m.facetime_call_trusted(room_name, caller_raw, verified)) == expected
@@ -119,21 +120,27 @@ class _ReachedSession(Exception):
 
 
 @pytest.mark.parametrize(
-    "reason", ["trusted", "permissions-failed", "server-extra", "local-extra", "roster-error",
-               "room-reused", "tampered", "invalid-handle", "inbound-guest", "startup-join"],
+    "reason", ["trusted", "phone-configured", "phone-not-configured", "permissions-failed",
+               "server-extra", "local-extra", "roster-error", "room-reused", "tampered",
+               "invalid-handle", "inbound-guest", "startup-join"],
 )
 def test_entrypoint_facetime_audience(monkeypatch, tmp_path, caplog, reason):
-    expected_trust = reason == "trusted"
+    expected_trust = reason in ("trusted", "phone-configured")
     events = []
     watchers = {}
     shutdown_reasons = []
-    cfg = {"facetime": {"joel_handles": [JOEL_EMAIL]}}
+    cfg = {"facetime": {"joel_handles": [JOEL_EMAIL]}, "security": {"allowed_callers": [JOEL_NUMBER]}}
     attrs_for_call = attrs(caller=JOEL_EMAIL)
-    if reason == "tampered":
+    if reason in ("phone-configured", "phone-not-configured"):
+        cfg["facetime"]["joel_handles"] = ["(555) 555-0142"] if reason == "phone-configured" else []
+        attrs_for_call = attrs(caller=JOEL_NUMBER)
+    elif reason == "tampered":
         attrs_for_call["facetime.caller"] = "someone-else@example.com"
     elif reason == "invalid-handle":
         attrs_for_call = attrs(caller="Private Name 5555550142")
     elif reason == "inbound-guest":
+        cfg["facetime"]["joel_handles"].append("+15555550100")
+        cfg["security"]["allowed_callers"].append("+15555550100")
         attrs_for_call = attrs(caller="+15555550100")
     bridge = SimpleNamespace(sid="bridge-sid", identity=IDENT, kind=STANDARD, attributes=attrs_for_call)
     extra = SimpleNamespace(sid="extra-sid", identity="unrelated-sip", kind=SIP)
@@ -169,8 +176,15 @@ def test_entrypoint_facetime_audience(monkeypatch, tmp_path, caplog, reason):
         events.append("shutdown")
         shutdown_reasons.append(reason)
 
-    track = SimpleNamespace(mute=lambda: events.append("mute"))
+    track = SimpleNamespace(muted=False)
+
+    def mute():
+        track.muted = True
+        events.append("mute")
+
+    track.mute = mute
     publication = SimpleNamespace(kind=m.rtc.TrackKind.KIND_AUDIO, track=track)
+    publications = {} if reason == "startup-join" else {"audio": publication}
     ctx = SimpleNamespace(
         connect=connect,
         wait_for_participant=wait_for_participant,
@@ -179,7 +193,7 @@ def test_entrypoint_facetime_audience(monkeypatch, tmp_path, caplog, reason):
         room=SimpleNamespace(
             name=ROOM, remote_participants=remotes,
             local_participant=SimpleNamespace(
-                sid=worker.sid, set_track_subscription_permissions=restrict, track_publications={"audio": publication},
+                sid=worker.sid, set_track_subscription_permissions=restrict, track_publications=publications,
             ),
             on=lambda event, cb: watchers.update({event: cb}),
         ),
@@ -205,8 +219,15 @@ def test_entrypoint_facetime_audience(monkeypatch, tmp_path, caplog, reason):
                 assert room_options.text_input is False and room_options.text_output is False
                 if reason == "startup-join":
                     watchers["participant_connected"](extra)
+                    assert not track.muted
+                    publications["late-audio"] = publication
             else:
                 assert room_options.participant_identity != IDENT
+
+        async def aclose(self):
+            await asyncio.sleep(0)
+            assert track.muted
+            events.append("closed")
 
         def interrupt(self, *, force):
             assert force is True
@@ -236,6 +257,7 @@ def test_entrypoint_facetime_audience(monkeypatch, tmp_path, caplog, reason):
     monkeypatch.setattr(m, "_gather_context_slow", lambda: "")
     monkeypatch.setattr(m, "FACETIME_TRUST_STATE", tmp_path / "facetime-trusted.json")
     monkeypatch.setattr(m, "load_config", lambda: cfg)
+    monkeypatch.setenv("JOEL_PHONE_NUMBER", JOEL_NUMBER)
     monkeypatch.setattr(m, "_facetime_claim_secret", lambda: SECRET)
     monkeypatch.setattr(m.time, "time", lambda: NOW)
     monkeypatch.setattr(m, "_run_guest_session", guest)
@@ -258,12 +280,15 @@ def test_entrypoint_facetime_audience(monkeypatch, tmp_path, caplog, reason):
         assert events == ["list", "restrict", "start"]
         assert "acknowledged=false best_effort=true" in caplog.text
         assert caplog.text.count("FaceTime trusted: room=") == 1
-        assert "caller=e:j…@example.com" in caplog.text
+        masked_caller = "…0142" if reason == "phone-configured" else "e:j…@example.com"
+        assert f"caller={masked_caller}" in caplog.text
         watchers["participant_connected"](bridge)
         assert shutdown_reasons == []
         watchers["participant_connected"](extra)
     if expected_trust or reason == "startup-join":
-        assert events == ["list", "restrict", "start", "mute", "interrupt", "shutdown"]
+        tail = ["interrupt", "shutdown", "mute", "closed"] if reason == "startup-join" else ["mute", "interrupt", "shutdown"]
+        assert events == ["list", "restrict", "start", *tail]
+        assert track.muted
         assert shutdown_reasons == ["extra participant in trusted FaceTime room"]
         assert "FaceTime trusted session ended: extra participant kind=" in caplog.text
         assert extra.identity not in caplog.text
@@ -274,9 +299,13 @@ def test_entrypoint_facetime_audience(monkeypatch, tmp_path, caplog, reason):
             "inbound-guest": ["guest"],
             "tampered": ["start"],
             "invalid-handle": ["start"],
+            "phone-not-configured": ["start"],
             "permissions-failed": ["list", "restrict", "start"],
         }.get(reason, ["list", "start"])
+        if reason == "phone-not-configured":
+            assert "Call trust: inbound-locked" in caplog.text
     assert JOEL_EMAIL not in caplog.text
+    assert JOEL_NUMBER not in caplog.text
     assert "someone-else@example.com" not in caplog.text
     assert "Private Name 5555550142" not in caplog.text
     assert attrs_for_call["facetime.claim"] not in caplog.text
