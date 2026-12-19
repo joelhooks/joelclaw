@@ -1,8 +1,27 @@
 import importlib
 import sys
 
+import pytest
+
 sys.path.insert(0, ".")
 m = importlib.import_module("main")
+
+
+
+@pytest.fixture(autouse=True)
+def _isolated_secret(monkeypatch):
+    """No test may lease a real key: on a host that holds facetime_claim_secret it would succeed and be cached."""
+    monkeypatch.setattr(m, "_facetime_secret_cache", None)
+    monkeypatch.delenv("CREDENTIALS_DIRECTORY", raising=False)
+    monkeypatch.delenv(m.FACETIME_CLAIM_SECRET_ENV, raising=False)
+
+    def no_lease(argv, **kw):
+        if argv and argv[0] == "secrets":
+            return m.subprocess.CompletedProcess(argv, 1, stdout="", stderr="leasing is stubbed in tests")
+        raise AssertionError(f"unexpected subprocess in FaceTime tests: {argv!r}")
+
+    monkeypatch.setattr(m.subprocess, "run", no_lease)
+
 
 SECRET = "test-secret-not-real"
 ROOM, IDENT, JOEL, OTHER, NOW = "facetime-abc", "facetime-bridge-mini", "+15555550100", "+15555550199", 1_800_000_000
