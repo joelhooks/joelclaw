@@ -34,8 +34,11 @@ export JOEL_PHONE_NUMBER="$(lease joel_phone_number)"
 
 # FaceTime ingress claim secret (shared only with the Mac mini bridge). Optional: when it is absent or the
 # lease fails, FaceTime rooms simply get no caller (fail closed) and the phone path is unaffected.
-FACETIME_CLAIM_SECRET="$(secrets lease facetime_claim_secret --ttl 2h 2>/dev/null || true)"
-case "$FACETIME_CLAIM_SECRET" in '{'*|'') unset FACETIME_CLAIM_SECRET;; *) export FACETIME_CLAIM_SECRET;; esac
+unset FACETIME_CLAIM_SECRET
+if fc_val="$(secrets lease facetime_claim_secret --ttl 2h 2>/dev/null)"; then
+  case "$fc_val" in '{'*|'') ;; *) export FACETIME_CLAIM_SECRET="$fc_val";; esac
+fi
+unset fc_val
 
 # GOG_KEYRING_PASSWORD for calendar/email tools
 export GOG_KEYRING_PASSWORD="$(lease gog_keyring_password)"

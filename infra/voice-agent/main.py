@@ -290,6 +290,7 @@ You have an Australian accent. Lean into it naturally — "mate", "reckon", "no 
 def _tool_env() -> dict[str, str]:
     """Build env for tool subprocesses — inherits current env + ensures secrets are set."""
     env = dict(os.environ)
+    env.pop(FACETIME_CLAIM_SECRET_ENV, None)  # the FaceTime claim key never reaches a tool
     # GOG_KEYRING_PASSWORD doesn't survive LiveKit's process fork
     if "GOG_KEYRING_PASSWORD" not in env:
         try:
@@ -1585,6 +1586,7 @@ def _caller_is_verified_joel(caller: str, joel_phone_number: str | None = None) 
 
 def prewarm(proc) -> None:
     """Load the Silero VAD once per process instead of per call (~1s off the greeting)."""
+    _facetime_scrub_env()  # move the FaceTime key out of os.environ before any child process starts
     proc.userdata["vad"] = silero.VAD.load(
         activation_threshold=0.85,   # high — ignore room chatter, only trigger on direct speech (default 0.5)
         min_speech_duration=0.3,      # require 300ms of speech to trigger (default 50ms)
@@ -2062,11 +2064,55 @@ FACETIME_ROOM_PREFIX = "facetime-"
 FACETIME_BRIDGE_IDENTITY_PREFIX = "facetime-bridge-"
 FACETIME_CLAIM_SECRET_ENV = "FACETIME_CLAIM_SECRET"
 FACETIME_CLAIM_MAX_SKEW_S = 120
+_FACETIME_CLAIM_RE = re.compile(r"[0-9a-f]{64}")
+_FACETIME_TS_RE = re.compile(r"[0-9]{1,12}")
+_facetime_secret_cache: str | None = None
+
+
+def _facetime_field_ok(value: str) -> bool:
+    """Signed fields are newline-joined, so none may carry a separator, NUL or non-ASCII."""
+    return bool(value) and value.isascii() and value.isprintable()
 
 
 def facetime_claim(secret: str, room_name: str, identity: str, caller: str, ts: int) -> str:
+    for field in (room_name, identity, caller):
+        if not _facetime_field_ok(field):
+            raise ValueError("facetime claim field must be non-empty printable ASCII")
     msg = f"{room_name}\n{identity}\n{caller}\n{ts}".encode()
     return hmac.new(secret.encode(), msg, hashlib.sha256).hexdigest()
+
+
+def _facetime_scrub_env() -> None:
+    """Move the FaceTime key from os.environ into this process's memory so no child process inherits it.
+    Cheap and lease-free: safe on every call's hot path."""
+    global _facetime_secret_cache
+    value = os.environ.pop(FACETIME_CLAIM_SECRET_ENV, "").strip()
+    if value:
+        _facetime_secret_cache = value
+
+
+def _facetime_claim_secret() -> str:
+    """Shared HMAC key. LiveKit job processes may not inherit the worker env, so a FaceTime room falls back
+    to an agent-secrets lease (only FaceTime rooms ever pay for it). Failures are not cached."""
+    global _facetime_secret_cache
+    _facetime_scrub_env()
+    if _facetime_secret_cache:
+        return _facetime_secret_cache
+    value = ""
+    try:
+        out = subprocess.run(
+            ["secrets", "lease", "facetime_claim_secret", "--ttl", "2h"],
+            capture_output=True, text=True, timeout=5,
+            env={k: v for k, v in os.environ.items() if k != FACETIME_CLAIM_SECRET_ENV},
+        )
+        candidate = out.stdout.strip()
+        if out.returncode == 0 and candidate and not candidate.startswith("{"):
+            value = candidate
+    except Exception:  # noqa: BLE001 - any failure means FaceTime stays closed
+        value = ""
+    if value:
+        _facetime_secret_cache = value
+    return value
 
 
 def facetime_caller(
@@ -2083,18 +2129,18 @@ def facetime_caller(
     if not identity.startswith(FACETIME_BRIDGE_IDENTITY_PREFIX):
         return None
     if secret is None:
-        secret = os.environ.get(FACETIME_CLAIM_SECRET_ENV, "")
+        secret = _facetime_claim_secret()
     if not secret:
         return None
-    caller = str(attributes.get("facetime.caller", "")).strip()
-    claim = str(attributes.get("facetime.claim", "")).strip()
-    try:
-        ts = int(str(attributes.get("facetime.ts", "")).strip())
-    except ValueError:
+    caller = str(attributes.get("facetime.caller", ""))
+    claim = str(attributes.get("facetime.claim", ""))
+    ts_raw = str(attributes.get("facetime.ts", ""))
+    if not _FACETIME_CLAIM_RE.fullmatch(claim) or not _FACETIME_TS_RE.fullmatch(ts_raw):
         return None
-    if not caller or not claim:
+    if not all(_facetime_field_ok(f) for f in (room_name, identity, caller)):
         return None
-    now = time.time() if now is None else now
+    ts = int(ts_raw)
+    now = time.time() if now is None else float(now)
     if abs(now - ts) > FACETIME_CLAIM_MAX_SKEW_S:
         return None
     if not hmac.compare_digest(claim, facetime_claim(secret, room_name, identity, caller, ts)):
@@ -2405,6 +2451,7 @@ async def entrypoint(ctx) -> None:
     # joins (outbound: before the callee answers). Wait for the SIP participant
     # and judge their number attribute; judging the room name early rejects
     # every call whose name doesn't embed a caller (all outbound rooms).
+    _facetime_scrub_env()  # no tool or call-back child of this job inherits the FaceTime key
     await ctx.connect()
     _announce_worker(ctx)
     # A guest call never runs the private probes, not even to discard them.
@@ -2561,6 +2608,7 @@ async def entrypoint(ctx) -> None:
                 subprocess.Popen(
                     ["/bin/sh", "-c", f'sleep {delay}; exec "$0" "$1"', str(Path(__file__).parent / "call-joel.sh"), CALLBACK_REASON],
                     stdout=log, stderr=log, start_new_session=True,
+                    env={k: v for k, v in os.environ.items() if k != FACETIME_CLAIM_SECRET_ENV},
                 )
         except OSError as e:
             logger.error("Call-back dial failed: %s", e)

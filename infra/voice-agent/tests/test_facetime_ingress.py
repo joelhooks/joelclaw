@@ -88,3 +88,46 @@ def test_facetime_unknown_number_goes_guest_and_joel_stays_locked():
     ok, _ = m._caller_allowed(JOEL, allow)
     assert ok is True
     assert m.call_is_outbound(ROOM, attrs(), False) is False          # still inbound-locked: no context, call-back gate applies
+
+
+def test_malformed_claim_and_ts_reject_without_raising():
+    for claim in ("é" * 64, "AB" * 32, "ab" * 31, "ab" * 33, " " + "ab" * 32):
+        assert fc(attrs(**{"facetime.claim": claim})) is None
+    for ts in ("9" * 400, "1e9", "-5", "+1800000000", " 1800000000", "1800000000.0", ""):
+        assert fc(attrs(**{"facetime.ts": ts})) is None
+    assert fc(attrs(), now=float(NOW) + 0.5) == JOEL                    # float clock
+
+
+def test_separator_and_nul_rejected_on_both_ends():
+    import pytest
+    for bad in ("+1555\n5550100", "+1555\x005550100", "+1555é"):
+        with pytest.raises(ValueError):
+            m.facetime_claim(SECRET, ROOM, IDENT, bad, NOW)
+        a = {"facetime.caller": bad, "facetime.ts": str(NOW), "facetime.claim": "ab" * 32}
+        assert fc(a) is None
+    with pytest.raises(ValueError):
+        m.facetime_claim(SECRET, "facetime-a\nb", IDENT, JOEL, NOW)
+    assert fc(attrs(), room="facetime-a\nb") is None
+
+
+def test_secret_leaves_environ_and_tool_env(monkeypatch):
+    monkeypatch.setattr(m, "_facetime_secret_cache", None)
+    monkeypatch.setenv(m.FACETIME_CLAIM_SECRET_ENV, SECRET)
+    m._facetime_scrub_env()
+    assert m.FACETIME_CLAIM_SECRET_ENV not in m.os.environ
+    assert m._facetime_claim_secret() == SECRET
+    monkeypatch.setenv(m.FACETIME_CLAIM_SECRET_ENV, "leaked")
+    assert m.FACETIME_CLAIM_SECRET_ENV not in m._tool_env()
+
+
+def test_failed_lease_is_not_cached_and_yields_nothing(monkeypatch):
+    monkeypatch.setattr(m, "_facetime_secret_cache", None)
+    monkeypatch.delenv(m.FACETIME_CLAIM_SECRET_ENV, raising=False)
+    calls = []
+    def fake_run(argv, **kw):
+        calls.append(kw.get("env", {}))
+        return m.subprocess.CompletedProcess(argv, 1, stdout='{"error":"denied"}', stderr="")
+    monkeypatch.setattr(m.subprocess, "run", fake_run)
+    assert m._facetime_claim_secret() == ""
+    assert m._facetime_claim_secret() == ""
+    assert len(calls) == 2 and all(m.FACETIME_CLAIM_SECRET_ENV not in e for e in calls)
