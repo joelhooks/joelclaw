@@ -22,7 +22,10 @@ import random
 import socket
 import re
 import subprocess
-from datetime import datetime
+import tempfile
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 
 import yaml
@@ -33,7 +36,7 @@ import ratking_cli
 import voice_desk
 import voice_snapshot
 from voice_recall import run_recall_work
-from livekit import rtc
+from livekit import api, rtc
 from livekit.agents import Agent, AgentSession, StopResponse, TurnHandlingOptions, WorkerOptions, cli, function_tool, room_io
 from livekit.agents.voice.amd import AMD, AMDCategory
 from livekit.plugins import deepgram, elevenlabs, noise_cancellation, openai, silero
@@ -2055,16 +2058,17 @@ def _save_guest_transcript(session: AgentSession, room_name: str, caller: str, a
 
 GUEST_OUTBOUND_ROOM_PREFIX = "call-outbound-guest-"
 
-# FaceTime ingress (Joel 2026-12-19): the Mac mini answers FaceTime calls and bridges their audio into a
-# LiveKit room named facetime-<id>. Its bridge participant (identity facetime-bridge-*) carries the caller's
-# number in facetime.caller and proves it with facetime.claim = hex HMAC-SHA256(FACETIME_CLAIM_SECRET,
-# "room\nidentity\ncaller\nunix_ts") plus facetime.ts. The secret is held only by the mini and this agent;
-# a LiveKit key alone cannot forge a claim. Anything missing, stale or wrong fails closed (no caller).
+# FaceTime ingress (Joel 2026-12-19): the Mac mini bridges FaceTime audio into a room named facetime-<id>.
+# Its bridge participant (identity facetime-bridge-*) carries a caller handle in facetime.caller and proves
+# it with facetime.claim = hex HMAC-SHA256(FACETIME_CLAIM_SECRET, "room\nidentity\ncaller\nunix_ts")
+# plus facetime.ts. A LiveKit key alone cannot forge a claim. Missing, stale or wrong claims yield no caller.
 # FaceTime never runs the synthetic canary branch.
 FACETIME_ROOM_PREFIX = "facetime-"
 FACETIME_BRIDGE_IDENTITY_PREFIX = "facetime-bridge-"
 FACETIME_CLAIM_SECRET_ENV = "FACETIME_CLAIM_SECRET"
 FACETIME_CLAIM_MAX_SKEW_S = 120
+FACETIME_TRUST_WINDOW_S = 300
+FACETIME_TRUST_STATE = CALLBACK_STATE.with_name("facetime-trusted.json")
 # The bridge signs this fictional caller for inbound FaceTime, never the actual inbound handle.
 FACETIME_GUEST_CALLER = "+15555550100"
 _FACETIME_EMAIL_RE = re.compile(r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}", re.ASCII | re.IGNORECASE)
@@ -2223,6 +2227,138 @@ def mask_facetime_caller(caller: str) -> str:
     if _FACETIME_NUMBER_RE.fullmatch(handle):
         return f"…{handle[-4:]}"
     return "<invalid>"
+
+
+# The claim is signed, bound to this room and bridge, and checked within 120 seconds.
+# Private trust also requires Joel's configured handle, one reservation per room per five minutes,
+# and an acknowledged LiveKit participant list showing only the bridge at admission.
+# Subscription restriction and mute-on-join are best effort, not an admission boundary.
+# Follow-up: require an acknowledged subscription restriction when the SDK exposes one.
+def facetime_call_trusted(room_name: str, caller_raw: str, verified: bool) -> bool:
+    """Check claim and caller eligibility before the room guards run."""
+    return room_name.startswith(FACETIME_ROOM_PREFIX) and bool(caller_raw) and verified
+
+
+def facetime_trust_audit(room_name: str, caller_raw: str, claim_ts: int) -> str:
+    expires = datetime.fromtimestamp(claim_ts + FACETIME_CLAIM_MAX_SKEW_S, UTC).isoformat()
+    return f"FaceTime trusted: room={room_name} caller={mask_facetime_caller(caller_raw)} claim_expires={expires}"
+
+
+def reserve_facetime_trust(room_name: str, claim_ts: int, *, now: float | None = None) -> bool:
+    """Reserve one trusted job per room across processes. Broken state never grants access."""
+    path = FACETIME_TRUST_STATE
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Lock a separate inode so replacing the state atomically can't bypass the lock.
+        with path.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            now = time.time() if now is None else now
+            try:
+                state = json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                state = {}
+            if not isinstance(state, dict):
+                return False
+            recent = {}
+            for room, record in state.items():
+                if not isinstance(record, dict):
+                    return False
+                ts, reserved_at = record.get("claim_ts"), record.get("reserved_at")
+                if type(ts) is not int or type(reserved_at) not in (int, float) or not math.isfinite(reserved_at):
+                    return False
+                if now - reserved_at < FACETIME_TRUST_WINDOW_S:
+                    recent[room] = record
+            if room_name in recent:
+                return False
+            recent[room_name] = {"claim_ts": claim_ts, "reserved_at": now}
+            fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".facetime-trusted.")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as out:
+                    json.dump(recent, out, allow_nan=False)
+                    out.flush()
+                    os.fsync(out.fileno())
+                os.replace(tmp, path)
+            finally:
+                Path(tmp).unlink(missing_ok=True)
+        return True
+    except (OSError, ValueError, OverflowError):
+        return False
+
+
+def facetime_room_clean(remote_identities: Iterable[str], bridge_identity: str) -> bool:
+    return set(remote_identities) == {bridge_identity}
+
+
+@dataclass
+class FaceTimeAudience:
+    options: room_io.RoomOptions
+    claim_ts: int
+    stopped: asyncio.Event = field(default_factory=asyncio.Event)
+    session: AgentSession | None = None
+
+
+async def prepare_facetime_audience(ctx, bridge_identity: str, claim_ts: int) -> FaceTimeAudience | None:
+    """Check the server roster before admission; SDK subscription changes are unacknowledged."""
+    room = ctx.room
+    try:
+        roster = await asyncio.wait_for(
+            ctx.api.room.list_participants(api.ListParticipantsRequest(room=room.name)), timeout=5,
+        )
+        local = room.local_participant
+        remote_ids = (p.identity for p in roster.participants if p.sid != local.sid)
+        if not facetime_room_clean(remote_ids, bridge_identity):
+            return None
+        # Catch a join the worker observed while the server reply was in flight.
+        if not facetime_room_clean(room.remote_participants, bridge_identity):
+            return None
+    except Exception as exc:
+        logger.warning("FaceTime room roster unavailable: room=%s error_kind=%s", room.name, type(exc).__name__)
+        return None
+
+    now = time.time()
+    if abs(now - claim_ts) > FACETIME_CLAIM_MAX_SKEW_S:
+        return None
+    if not reserve_facetime_trust(room.name, claim_ts, now=now):
+        return None
+
+    def on_participant_connected(participant):
+        if participant.identity == bridge_identity or audience.stopped.is_set():
+            return
+        audience.stopped.set()
+        try:
+            for publication in local.track_publications.values():
+                if publication.kind == rtc.TrackKind.KIND_AUDIO and publication.track is not None:
+                    try:
+                        publication.track.mute()
+                    except Exception as exc:
+                        logger.warning("FaceTime mute failed: error_kind=%s", type(exc).__name__)
+        finally:
+            try:
+                if audience.session is not None:
+                    audience.session.interrupt(force=True)
+            except RuntimeError:
+                # No active speech if the session hasn't started yet.
+                pass
+            finally:
+                logger.warning("FaceTime trusted session ended: extra participant kind=%s", participant.kind)
+                ctx.shutdown(reason="extra participant in trusted FaceTime room")
+
+    try:
+        options = _room_options()
+        options.participant_identity = bridge_identity
+        # Track permissions don't scope LiveKit text streams.
+        options.text_input = options.text_output = False
+        audience = FaceTimeAudience(options, claim_ts)
+        local.set_track_subscription_permissions(
+            allow_all_participants=False,
+            participant_permissions=[rtc.ParticipantTrackPermission(participant_identity=bridge_identity, allow_all=True)],
+        )
+        room.on("participant_connected", on_participant_connected)
+    except Exception as exc:
+        logger.warning("FaceTime media setup failed: room=%s error_kind=%s", room.name, type(exc).__name__)
+        return None
+    logger.info("FaceTime bridge subscription requested: room=%s acknowledged=false best_effort=true", room.name)
+    return audience
 
 
 GUEST_TOPICS_DIR = Path(__file__).parent / "guest-topics"
@@ -2630,16 +2766,27 @@ async def entrypoint(ctx) -> None:
     # The Switchboard snapshot goes only to verified Joel.
     if not facetime_room:
         verified = _caller_is_verified_joel(caller)
-    # Only calls we dialled are trusted. An inbound call, even one showing Joel's
-    # number, gets no context at all until he is verified by call-back.
-    trusted = call_is_outbound(
+    # An inbound SIP number still needs the call-back. FaceTime needs a signed
+    # Joel handle and the room guards before it can receive private audio.
+    outbound_trusted = call_is_outbound(
         ctx.room.name,
         dict(participant.attributes),
         participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP,
     )
+    audience = None
+    if facetime_call_trusted(ctx.room.name, caller_raw, verified):
+        claim_ts = int(participant_attrs["facetime.ts"])
+        audience = await prepare_facetime_audience(ctx, participant.identity, claim_ts)
+    facetime_trusted = audience is not None
+    trusted = outbound_trusted or facetime_trusted
+    trust_rule = "inbound-locked"
+    if facetime_trusted:
+        trust_rule = "trusted (facetime claim)"
+    elif outbound_trusted:
+        trust_rule = "trusted (outbound)"
     logger.info(
         "Call trust: %s (room prefix outbound=%s, attribute keys=%s, trunk=%s)",
-        "trusted" if trusted else "inbound-locked",
+        trust_rule,
         ctx.room.name.startswith(OUTBOUND_ROOM_PREFIX),
         sorted(participant.attributes.keys()),
         participant.attributes.get("sip.trunkID", "-"),
@@ -2709,7 +2856,17 @@ async def entrypoint(ctx) -> None:
     if not agent.trusted:
         # Locked by default: an unverified inbound call only sees the read-only tools.
         await agent.update_tools([t for t in agent.tools if getattr(getattr(t, "info", None), "name", None) in INBOUND_READ_TOOLS])
-    await session.start(agent=agent, room=ctx.room, room_options=_room_options())
+    if audience is not None:
+        if audience.stopped.is_set():
+            slow_context_task.cancel()
+            return
+        audience.session = session
+    await session.start(agent=agent, room=ctx.room, room_options=audience.options if audience else _room_options())
+    if audience is not None:
+        if audience.stopped.is_set():
+            slow_context_task.cancel()
+            return
+        logger.info("%s", facetime_trust_audit(ctx.room.name, caller_raw, audience.claim_ts))
     _arm_cover(session, asyncio.get_running_loop())
     call_tracker.track_session_start(ctx.room.name, "private", caller)
     heartbeat_task = call_tracker.start_heartbeat(ctx.room.name)

@@ -1,0 +1,282 @@
+import asyncio
+import json
+from types import SimpleNamespace
+
+import pytest
+
+import main as m
+from test_facetime_ingress import IDENT, NOW, ROOM, SECRET, attrs
+from test_facetime_routing import JOEL_EMAIL, JOEL_NUMBER, OTHER_ALLOWED
+
+
+STANDARD = m.rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD
+SIP = m.rtc.ParticipantKind.PARTICIPANT_KIND_SIP
+AGENT = m.rtc.ParticipantKind.PARTICIPANT_KIND_AGENT
+
+
+@pytest.mark.parametrize(
+    ("room_name", "caller_raw", "verified", "trusted"),
+    [(ROOM, JOEL_NUMBER, True, True), (ROOM, OTHER_ALLOWED, False, False),
+     (ROOM, "", True, False), ("call-abc", JOEL_NUMBER, True, False)],
+    ids=["verified-joel", "other-caller", "no-claim", "phone"],
+)
+def test_facetime_call_trusted(room_name, caller_raw, verified, trusted):
+    assert m.facetime_call_trusted(room_name, caller_raw, verified) is trusted
+
+
+def _tampered_claim():
+    claim = attrs(caller=JOEL_NUMBER)
+    good = claim["facetime.claim"]
+    claim["facetime.claim"] = ("0" if good[0] != "0" else "1") + good[1:]
+    return claim
+
+
+@pytest.mark.parametrize(
+    ("room_name", "identity", "claim", "age", "allowed", "expected"),
+    [
+        (ROOM, IDENT, attrs(caller=JOEL_NUMBER), 119, set(), (JOEL_NUMBER, True, True)),
+        (ROOM, IDENT, attrs(caller=JOEL_NUMBER), 121, set(), ("", False, False)),
+        (ROOM, IDENT, _tampered_claim(), 0, set(), ("", False, False)),
+        ("facetime-other", IDENT, attrs(caller=JOEL_NUMBER), 0, set(), ("", False, False)),
+        (ROOM, "facetime-bridge-other", attrs(caller=JOEL_NUMBER), 0, set(), ("", False, False)),
+        (ROOM, IDENT, attrs(caller=OTHER_ALLOWED, **{"facetime.caller": JOEL_NUMBER}), 0, set(), ("", False, False)),
+        (ROOM, IDENT, attrs(caller=OTHER_ALLOWED), 0, {"5555550199"}, (OTHER_ALLOWED, True, False)),
+        (ROOM, IDENT, attrs(caller="+15555550112"), 0, set(), ("+15555550112", False, False)),
+    ],
+    ids=["fresh", "expired", "flipped-digit", "wrong-room", "different-bridge", "caller-changed",
+         "allowlisted-non-joel", "unlisted"],
+)
+def test_signed_facetime_phone_caller(monkeypatch, room_name, identity, claim, age, allowed, expected):
+    monkeypatch.setenv("JOEL_PHONE_NUMBER", JOEL_NUMBER)
+    claim_caller = m.facetime_caller(room_name, identity, claim, True, secret=SECRET, now=NOW + age)
+    caller_raw = claim_caller or ""
+    caller_allowed, caller, verified = m.facetime_caller_route(caller_raw, {}, allowed)
+    if not verified:
+        assert m._caller_allowed(caller_raw, allowed)[0] is caller_allowed
+    assert (caller_raw, caller_allowed, m.facetime_call_trusted(room_name, caller_raw, verified)) == expected
+    if caller_raw:
+        assert caller  # a valid unlisted handle goes guest, not rejection
+
+
+def test_phone_trust_is_unchanged():
+    attrs = {"sip.trunkID": m.OUTBOUND_TRUNK_ID, "sip.phoneNumber": JOEL_NUMBER}
+    assert not m.call_is_outbound("call-abc", attrs, True, JOEL_NUMBER)
+    assert not m.facetime_call_trusted("call-abc", JOEL_NUMBER, True)
+    assert m.call_is_outbound(m.OUTBOUND_ROOM_PREFIX + "abc", attrs, True, JOEL_NUMBER)
+
+
+def test_facetime_trust_audit_masks_phone():
+    assert m.facetime_trust_audit(ROOM, JOEL_NUMBER, NOW) == (
+        "FaceTime trusted: room=facetime-abc caller=…0142 claim_expires=2027-01-15T08:02:00+00:00"
+    )
+
+
+def test_room_reservation_expires_and_prunes(monkeypatch, tmp_path):
+    path = tmp_path / "facetime-trusted.json"
+    monkeypatch.setattr(m, "FACETIME_TRUST_STATE", path)
+    assert m.reserve_facetime_trust(ROOM, NOW, now=NOW)
+    assert not m.reserve_facetime_trust(ROOM, NOW + 299, now=NOW + 299)
+    assert m.reserve_facetime_trust("facetime-new", NOW + 301, now=NOW + 301)
+    assert json.loads(path.read_text()) == {"facetime-new": {"claim_ts": NOW + 301, "reserved_at": NOW + 301}}
+    assert m.reserve_facetime_trust(ROOM, NOW + 301, now=NOW + 301)
+
+
+@pytest.mark.parametrize("contents", ["", "{oops", "null", '{"facetime-old": {"claim_ts": 12}}'])
+def test_corrupt_reservation_file_fails_closed(monkeypatch, tmp_path, contents):
+    path = tmp_path / "facetime-trusted.json"
+    path.write_text(contents)
+    monkeypatch.setattr(m, "FACETIME_TRUST_STATE", path)
+    assert not m.reserve_facetime_trust(ROOM, NOW, now=NOW)
+    assert path.read_text() == contents
+
+
+def test_unavailable_reservation_lock_fails_closed(monkeypatch, tmp_path):
+    path = tmp_path / "facetime-trusted.json"
+    path.with_suffix(".lock").mkdir()
+    monkeypatch.setattr(m, "FACETIME_TRUST_STATE", path)
+    assert not m.reserve_facetime_trust(ROOM, NOW, now=NOW)
+    assert not path.exists()
+
+
+def test_reservation_denied_while_another_job_holds_lock(monkeypatch, tmp_path):
+    path = tmp_path / "facetime-trusted.json"
+    monkeypatch.setattr(m, "FACETIME_TRUST_STATE", path)
+    with path.with_suffix(".lock").open("a") as lock:
+        m.fcntl.flock(lock, m.fcntl.LOCK_EX)
+        assert not m.reserve_facetime_trust(ROOM, NOW, now=NOW)
+    assert m.reserve_facetime_trust(ROOM, NOW, now=NOW)
+
+
+@pytest.mark.parametrize(
+    ("identities", "clean"), [([IDENT], True), ([IDENT, "sip_other"], False), ([IDENT, "second"], False), ([], False)]
+)
+def test_facetime_room_clean(identities, clean):
+    assert m.facetime_room_clean(identities, IDENT) is clean
+
+
+class _ReachedSession(Exception):
+    pass
+
+
+@pytest.mark.parametrize(
+    "reason", ["trusted", "permissions-failed", "server-extra", "local-extra", "roster-error",
+               "room-reused", "tampered", "invalid-handle", "inbound-guest", "startup-join"],
+)
+def test_entrypoint_facetime_audience(monkeypatch, tmp_path, caplog, reason):
+    expected_trust = reason == "trusted"
+    events = []
+    watchers = {}
+    shutdown_reasons = []
+    cfg = {"facetime": {"joel_handles": [JOEL_EMAIL]}}
+    attrs_for_call = attrs(caller=JOEL_EMAIL)
+    if reason == "tampered":
+        attrs_for_call["facetime.caller"] = "someone-else@example.com"
+    elif reason == "invalid-handle":
+        attrs_for_call = attrs(caller="Private Name 5555550142")
+    elif reason == "inbound-guest":
+        attrs_for_call = attrs(caller="+15555550100")
+    bridge = SimpleNamespace(sid="bridge-sid", identity=IDENT, kind=STANDARD, attributes=attrs_for_call)
+    extra = SimpleNamespace(sid="extra-sid", identity="unrelated-sip", kind=SIP)
+    other_agent = SimpleNamespace(sid="agent-sid", identity="other-agent", kind=AGENT)
+    worker = SimpleNamespace(sid="worker-sid", identity="worker", kind=AGENT)
+    remotes = {IDENT: bridge}
+    if reason == "local-extra":
+        remotes[extra.identity] = extra
+
+    async def list_participants(req):
+        events.append("list")
+        assert req.room == ROOM
+        if reason == "roster-error":
+            raise RuntimeError("test roster failure")
+        return SimpleNamespace(participants=[worker, bridge, other_agent] if reason == "server-extra" else [worker, bridge])
+
+    def restrict(*, allow_all_participants, participant_permissions):
+        events.append("restrict")
+        assert allow_all_participants is False
+        assert len(participant_permissions) == 1
+        assert participant_permissions[0].participant_identity == IDENT
+        assert participant_permissions[0].allow_all is True
+        if reason == "permissions-failed":
+            raise RuntimeError("test permissions failure")
+
+    async def connect():
+        pass
+
+    async def wait_for_participant():
+        return bridge
+
+    def shutdown(*, reason):
+        events.append("shutdown")
+        shutdown_reasons.append(reason)
+
+    track = SimpleNamespace(mute=lambda: events.append("mute"))
+    publication = SimpleNamespace(kind=m.rtc.TrackKind.KIND_AUDIO, track=track)
+    ctx = SimpleNamespace(
+        connect=connect,
+        wait_for_participant=wait_for_participant,
+        shutdown=shutdown,
+        api=SimpleNamespace(room=SimpleNamespace(list_participants=list_participants)),
+        room=SimpleNamespace(
+            name=ROOM, remote_participants=remotes,
+            local_participant=SimpleNamespace(
+                sid=worker.sid, set_track_subscription_permissions=restrict, track_publications={"audio": publication},
+            ),
+            on=lambda event, cb: watchers.update({event: cb}),
+        ),
+    )
+
+    class FakeSession:
+        def __init__(self, **_):
+            pass
+
+        def on(self, _):
+            return lambda handler: handler
+
+        async def start(self, *, agent, room, room_options=None):
+            events.append("start")
+            assert room is ctx.room
+            if reason in ("tampered", "invalid-handle"):
+                assert room_options is None  # rejection session only
+                raise _ReachedSession
+            guarded_start = expected_trust or reason == "startup-join"
+            assert agent.trusted is guarded_start
+            if guarded_start:
+                assert room_options.participant_identity == IDENT
+                assert room_options.text_input is False and room_options.text_output is False
+                if reason == "startup-join":
+                    watchers["participant_connected"](extra)
+            else:
+                assert room_options.participant_identity != IDENT
+
+        def interrupt(self, *, force):
+            assert force is True
+            events.append("interrupt")
+
+    class FakeAgent:
+        tools = []
+
+        def __init__(self, *_, **__):
+            pass
+
+        async def update_tools(self, _):
+            pass
+
+    async def guest(_, __, caller):
+        events.append("guest")
+        assert caller == "5555550100"
+        raise _ReachedSession
+
+    def track_start(*_):
+        raise _ReachedSession
+
+    for name in ("_announce_worker", "_facetime_scrub_env", "_arm_cover", "build_tts", "build_llm",
+                 "_vad_for", "_turn_handling_options"):
+        monkeypatch.setattr(m, name, lambda *_, **__: None)
+    monkeypatch.setattr(m, "_gather_context_fast", lambda _: "")
+    monkeypatch.setattr(m, "_gather_context_slow", lambda: "")
+    monkeypatch.setattr(m, "FACETIME_TRUST_STATE", tmp_path / "facetime-trusted.json")
+    monkeypatch.setattr(m, "load_config", lambda: cfg)
+    monkeypatch.setattr(m, "_facetime_claim_secret", lambda: SECRET)
+    monkeypatch.setattr(m.time, "time", lambda: NOW)
+    monkeypatch.setattr(m, "_run_guest_session", guest)
+    monkeypatch.setattr(m, "AgentSession", FakeSession)
+    monkeypatch.setattr(m, "JoelclawVoiceAgent", FakeAgent)
+    monkeypatch.setattr(m, "Agent", FakeAgent)
+    monkeypatch.setattr(m.deepgram, "STT", lambda: None)
+    monkeypatch.setattr(m.call_tracker, "track_session_start", track_start)
+    if reason == "room-reused":
+        assert m.reserve_facetime_trust(ROOM, NOW)
+
+    if reason == "startup-join":
+        asyncio.run(m.entrypoint(ctx))
+        assert "FaceTime trusted:" not in caplog.text
+    else:
+        with pytest.raises(_ReachedSession):
+            asyncio.run(m.entrypoint(ctx))
+
+    if expected_trust:
+        assert events == ["list", "restrict", "start"]
+        assert "acknowledged=false best_effort=true" in caplog.text
+        assert caplog.text.count("FaceTime trusted: room=") == 1
+        assert "caller=e:j…@example.com" in caplog.text
+        watchers["participant_connected"](bridge)
+        assert shutdown_reasons == []
+        watchers["participant_connected"](extra)
+    if expected_trust or reason == "startup-join":
+        assert events == ["list", "restrict", "start", "mute", "interrupt", "shutdown"]
+        assert shutdown_reasons == ["extra participant in trusted FaceTime room"]
+        assert "FaceTime trusted session ended: extra participant kind=" in caplog.text
+        assert extra.identity not in caplog.text
+    else:
+        assert not watchers
+        assert "FaceTime trusted:" not in caplog.text
+        assert events == {
+            "inbound-guest": ["guest"],
+            "tampered": ["start"],
+            "invalid-handle": ["start"],
+            "permissions-failed": ["list", "restrict", "start"],
+        }.get(reason, ["list", "start"])
+    assert JOEL_EMAIL not in caplog.text
+    assert "someone-else@example.com" not in caplog.text
+    assert "Private Name 5555550142" not in caplog.text
+    assert attrs_for_call["facetime.claim"] not in caplog.text
