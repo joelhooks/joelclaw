@@ -11,6 +11,8 @@ SIP path: telephony carrier → configured SIP bridge → LiveKit SIP → this a
 
 import asyncio
 import fcntl
+import hashlib
+import hmac
 import json
 import logging
 import math
@@ -2052,20 +2054,68 @@ GUEST_OUTBOUND_ROOM_PREFIX = "call-outbound-guest-"
 
 # FaceTime ingress (Joel 2026-12-19): the Mac mini answers FaceTime calls and bridges their audio into a
 # LiveKit room named facetime-<id>. Its bridge participant (identity facetime-bridge-*) carries the caller's
-# number, resolved from the mini's Contacts, in the facetime.caller attribute. Only the mini holds a key that
-# can mint that participant. A FaceTime call is always inbound-locked: it never counts as a call we dialled.
+# number in facetime.caller and proves it with facetime.claim = hex HMAC-SHA256(FACETIME_CLAIM_SECRET,
+# "room\nidentity\ncaller\nunix_ts") plus facetime.ts. The secret is held only by the mini and this agent;
+# a LiveKit key alone cannot forge a claim. Anything missing, stale or wrong fails closed (no caller).
+# A FaceTime call is always inbound-locked and never runs the synthetic canary branch.
 FACETIME_ROOM_PREFIX = "facetime-"
 FACETIME_BRIDGE_IDENTITY_PREFIX = "facetime-bridge-"
+FACETIME_CLAIM_SECRET_ENV = "FACETIME_CLAIM_SECRET"
+FACETIME_CLAIM_MAX_SKEW_S = 120
 
 
-def facetime_caller(room_name: str, identity: str, attributes: dict, standard_kind: bool) -> str | None:
-    """Caller number for a FaceTime-bridged room, or None when the room or participant doesn't qualify."""
+def facetime_claim(secret: str, room_name: str, identity: str, caller: str, ts: int) -> str:
+    msg = f"{room_name}\n{identity}\n{caller}\n{ts}".encode()
+    return hmac.new(secret.encode(), msg, hashlib.sha256).hexdigest()
+
+
+def facetime_caller(
+    room_name: str,
+    identity: str,
+    attributes: dict,
+    standard_kind: bool,
+    secret: str | None = None,
+    now: float | None = None,
+) -> str | None:
+    """Caller number for a FaceTime-bridged room, or None unless the bridge's signed claim checks out."""
     if not room_name.startswith(FACETIME_ROOM_PREFIX) or not standard_kind:
         return None
     if not identity.startswith(FACETIME_BRIDGE_IDENTITY_PREFIX):
         return None
+    if secret is None:
+        secret = os.environ.get(FACETIME_CLAIM_SECRET_ENV, "")
+    if not secret:
+        return None
     caller = str(attributes.get("facetime.caller", "")).strip()
-    return caller or None
+    claim = str(attributes.get("facetime.claim", "")).strip()
+    try:
+        ts = int(str(attributes.get("facetime.ts", "")).strip())
+    except ValueError:
+        return None
+    if not caller or not claim:
+        return None
+    now = time.time() if now is None else now
+    if abs(now - ts) > FACETIME_CLAIM_MAX_SKEW_S:
+        return None
+    if not hmac.compare_digest(claim, facetime_claim(secret, room_name, identity, caller, ts)):
+        return None
+    return caller
+
+
+def is_synthetic_canary(room_name: str, caller: str, own_did: str) -> bool:
+    """The Telnyx DID calling itself; never for a FaceTime room, whose caller is a bridge claim."""
+    if room_name.startswith(FACETIME_ROOM_PREFIX):
+        return False
+    return bool(own_did) and caller == own_did
+
+
+def resolve_caller_raw(room_name: str, identity: str, attributes: dict, standard_kind: bool) -> str:
+    """Raw caller for any room. FaceTime rooms never fall back to SIP attributes or the room name."""
+    if room_name.startswith(FACETIME_ROOM_PREFIX):
+        return facetime_caller(room_name, identity, attributes, standard_kind) or ""
+    return str(attributes.get("sip.phoneNumber", "")).strip() or _extract_caller(room_name)
+
+
 GUEST_TOPICS_DIR = Path(__file__).parent / "guest-topics"
 GUEST_OUTBOUND_TOOLS = {"current_time", "end_call"}
 GUEST_END_CALL_DELAY_S = 3.0
@@ -2375,19 +2425,12 @@ async def entrypoint(ctx) -> None:
         logger.info("Room %s closed while waiting for participant (%s)", ctx.room.name, e)
         slow_context_task.cancel()
         return
-    if ctx.room.name.startswith(FACETIME_ROOM_PREFIX):
-        # FaceTime rooms never fall back to parsing the room name: no qualified bridge, no caller (fail closed).
-        caller_raw = facetime_caller(
-            ctx.room.name,
-            participant.identity,
-            dict(participant.attributes),
-            participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD,
-        ) or ""
-    else:
-        caller_raw = (
-            participant.attributes.get("sip.phoneNumber", "").strip()
-            or _extract_caller(ctx.room.name)
-        )
+    caller_raw = resolve_caller_raw(
+        ctx.room.name,
+        getattr(participant, "identity", "") or "",
+        dict(participant.attributes),
+        participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD,
+    )
     caller = _normalize_caller(caller_raw)
 
     # Public line: dispatch rule stamps pubcall- rooms for +1 360 925 8342.
@@ -2411,7 +2454,7 @@ async def entrypoint(ctx) -> None:
         return
 
     own_did = _normalize_caller(os.environ.get("TELNYX_PHONE_NUMBER", ""))
-    if own_did and caller == own_did:
+    if is_synthetic_canary(ctx.room.name, caller, own_did):
         logger.info("SYNTHETIC CANARY ANSWERED room=%s", ctx.room.name)
         slow_context_task.cancel()
         tts_instance = build_tts(cfg)
