@@ -1,8 +1,27 @@
 import importlib
 import sys
 
+import pytest
+
 sys.path.insert(0, ".")
 m = importlib.import_module("main")
+
+
+
+@pytest.fixture(autouse=True)
+def _isolated_secret(monkeypatch):
+    """No test may lease a real key: on a host that holds facetime_claim_secret it would succeed and be cached."""
+    monkeypatch.setattr(m, "_facetime_secret_cache", None)
+    monkeypatch.delenv("CREDENTIALS_DIRECTORY", raising=False)
+    monkeypatch.delenv(m.FACETIME_CLAIM_SECRET_ENV, raising=False)
+
+    def no_lease(argv, **kw):
+        if argv and argv[0] == "secrets":
+            return m.subprocess.CompletedProcess(argv, 1, stdout="", stderr="leasing is stubbed in tests")
+        raise AssertionError(f"unexpected subprocess in FaceTime tests: {argv!r}")
+
+    monkeypatch.setattr(m.subprocess, "run", no_lease)
+
 
 SECRET = "test-secret-not-real"
 ROOM, IDENT, JOEL, OTHER, NOW = "facetime-abc", "facetime-bridge-mini", "+15555550100", "+15555550199", 1_800_000_000
@@ -131,3 +150,23 @@ def test_failed_lease_is_not_cached_and_yields_nothing(monkeypatch):
     assert m._facetime_claim_secret() == ""
     assert m._facetime_claim_secret() == ""
     assert len(calls) == 2 and all(m.FACETIME_CLAIM_SECRET_ENV not in e for e in calls)
+
+
+def test_credential_file_wins_over_env(monkeypatch, tmp_path):
+    monkeypatch.setattr(m, "_facetime_secret_cache", None)
+    (tmp_path / "facetime_claim_secret").write_text(SECRET + "\n")
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(tmp_path))
+    monkeypatch.setenv(m.FACETIME_CLAIM_SECRET_ENV, "from-env")
+    assert m._facetime_claim_secret() == SECRET
+    assert m.FACETIME_CLAIM_SECRET_ENV not in m.os.environ
+
+
+def test_credential_file_missing_or_empty_falls_through(monkeypatch, tmp_path):
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(tmp_path))          # no file
+    monkeypatch.setattr(m, "_facetime_secret_cache", None)
+    monkeypatch.setenv(m.FACETIME_CLAIM_SECRET_ENV, "from-env")
+    assert m._facetime_claim_secret() == "from-env"
+    (tmp_path / "facetime_claim_secret").write_text("  \n")            # empty file is ignored
+    monkeypatch.setattr(m, "_facetime_secret_cache", None)
+    monkeypatch.setenv(m.FACETIME_CLAIM_SECRET_ENV, "from-env")
+    assert m._facetime_claim_secret() == "from-env"

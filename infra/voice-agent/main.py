@@ -2082,13 +2082,28 @@ def facetime_claim(secret: str, room_name: str, identity: str, caller: str, ts: 
     return hmac.new(secret.encode(), msg, hashlib.sha256).hexdigest()
 
 
+def _facetime_credential_file() -> str:
+    """The key from a systemd credential ($CREDENTIALS_DIRECTORY/facetime_claim_secret), or "" if absent or empty.
+    Reading the file means the service needs no env wrapper, so the value never sits in /proc/<pid>/environ."""
+    directory = os.environ.get("CREDENTIALS_DIRECTORY", "")
+    if not directory:
+        return ""
+    try:
+        return (Path(directory) / "facetime_claim_secret").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
 def _facetime_scrub_env() -> None:
-    """Move the FaceTime key from os.environ into this process's memory so no child process inherits it.
-    Cheap and lease-free: safe on every call's hot path."""
+    """Load the FaceTime key into this process's memory (systemd credential first, then env) and remove it
+    from os.environ so no child process inherits it. Cheap and lease-free: safe on every call's hot path."""
     global _facetime_secret_cache
-    value = os.environ.pop(FACETIME_CLAIM_SECRET_ENV, "").strip()
-    if value:
-        _facetime_secret_cache = value
+    from_env = os.environ.pop(FACETIME_CLAIM_SECRET_ENV, "").strip()
+    from_file = _facetime_credential_file()
+    if from_file:
+        _facetime_secret_cache = from_file
+    elif from_env and not _facetime_secret_cache:
+        _facetime_secret_cache = from_env
 
 
 def _facetime_claim_secret() -> str:
