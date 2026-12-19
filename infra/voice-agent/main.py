@@ -2068,6 +2068,8 @@ FACETIME_BRIDGE_IDENTITY_PREFIX = "facetime-bridge-"
 FACETIME_CLAIM_SECRET_ENV = "FACETIME_CLAIM_SECRET"
 FACETIME_CLAIM_MAX_SKEW_S = 120
 FACETIME_TRUST_WINDOW_S = 300
+_FACETIME_LOCK_RETRIES = 10
+_FACETIME_LOCK_RETRY_S = 0.05
 FACETIME_TRUST_STATE = CALLBACK_STATE.with_name("facetime-trusted.json")
 # The bridge signs this fictional caller for inbound FaceTime, never the actual inbound handle.
 FACETIME_GUEST_CALLER = "+15555550100"
@@ -2251,7 +2253,14 @@ def reserve_facetime_trust(room_name: str, claim_ts: int, *, now: float | None =
         path.parent.mkdir(parents=True, exist_ok=True)
         # Lock a separate inode so replacing the state atomically can't bypass the lock.
         with path.with_suffix(".lock").open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for attempt in range(_FACETIME_LOCK_RETRIES + 1):
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if attempt == _FACETIME_LOCK_RETRIES:
+                        return False
+                    time.sleep(_FACETIME_LOCK_RETRY_S)
             now = time.time() if now is None else now
             try:
                 state = json.loads(path.read_text(encoding="utf-8"))
@@ -2295,6 +2304,7 @@ class FaceTimeAudience:
     claim_ts: int
     stopped: asyncio.Event = field(default_factory=asyncio.Event)
     session: AgentSession | None = None
+    close_task: asyncio.Task[None] | None = None
 
 
 def _mute_facetime_audio(local: rtc.LocalParticipant) -> None:
@@ -2304,6 +2314,16 @@ def _mute_facetime_audio(local: rtc.LocalParticipant) -> None:
                 publication.track.mute()
             except Exception as exc:
                 logger.warning("FaceTime mute failed: error_kind=%s", type(exc).__name__)
+
+
+async def _close_facetime_session(session: AgentSession, local: rtc.LocalParticipant) -> None:
+    try:
+        await session.aclose()
+    except Exception as exc:
+        logger.warning("FaceTime session close failed: error_kind=%s", type(exc).__name__)
+    finally:
+        # A RoomIO publication already in flight may have appeared during teardown.
+        _mute_facetime_audio(local)
 
 
 async def prepare_facetime_audience(ctx, bridge_identity: str, claim_ts: int) -> FaceTimeAudience | None:
@@ -2324,10 +2344,7 @@ async def prepare_facetime_audience(ctx, bridge_identity: str, claim_ts: int) ->
         logger.warning("FaceTime room roster unavailable: room=%s error_kind=%s", room.name, type(exc).__name__)
         return None
 
-    now = time.time()
-    if abs(now - claim_ts) > FACETIME_CLAIM_MAX_SKEW_S:
-        return None
-    if not reserve_facetime_trust(room.name, claim_ts, now=now):
+    if abs(time.time() - claim_ts) > FACETIME_CLAIM_MAX_SKEW_S:
         return None
 
     def on_participant_connected(participant):
@@ -2344,6 +2361,8 @@ async def prepare_facetime_audience(ctx, bridge_identity: str, claim_ts: int) ->
                 # No active speech if the session hasn't started yet.
                 pass
             finally:
+                if audience.session is not None:
+                    audience.close_task = asyncio.create_task(_close_facetime_session(audience.session, local))
                 logger.warning("FaceTime trusted session ended: extra participant kind=%s", participant.kind)
                 ctx.shutdown(reason="extra participant in trusted FaceTime room")
 
@@ -2357,6 +2376,13 @@ async def prepare_facetime_audience(ctx, bridge_identity: str, claim_ts: int) ->
             allow_all_participants=False,
             participant_permissions=[rtc.ParticipantTrackPermission(participant_identity=bridge_identity, allow_all=True)],
         )
+        # Lock retry and disk sync must not hold up the room's event loop.
+        if not await asyncio.to_thread(reserve_facetime_trust, room.name, claim_ts):
+            return None
+        if abs(time.time() - claim_ts) > FACETIME_CLAIM_MAX_SKEW_S:
+            return None
+        if not facetime_room_clean(room.remote_participants, bridge_identity):
+            return None
         room.on("participant_connected", on_participant_connected)
     except Exception as exc:
         logger.warning("FaceTime media setup failed: room=%s error_kind=%s", room.name, type(exc).__name__)
@@ -2873,10 +2899,8 @@ async def entrypoint(ctx) -> None:
             try:
                 _mute_facetime_audio(ctx.room.local_participant)
             finally:
-                try:
-                    await session.aclose()
-                except Exception as exc:
-                    logger.warning("FaceTime startup close failed: error_kind=%s", type(exc).__name__)
+                if audience.close_task is not None:
+                    await audience.close_task
             return
         logger.info("%s", facetime_trust_audit(ctx.room.name, caller_raw, audience.claim_ts))
     _arm_cover(session, asyncio.get_running_loop())
