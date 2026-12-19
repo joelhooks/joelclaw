@@ -2049,6 +2049,23 @@ def _save_guest_transcript(session: AgentSession, room_name: str, caller: str, a
 # public-context.md seed; the only tools are the time and ending the call.
 
 GUEST_OUTBOUND_ROOM_PREFIX = "call-outbound-guest-"
+
+# FaceTime ingress (Joel 2026-12-19): the Mac mini answers FaceTime calls and bridges their audio into a
+# LiveKit room named facetime-<id>. Its bridge participant (identity facetime-bridge-*) carries the caller's
+# number, resolved from the mini's Contacts, in the facetime.caller attribute. Only the mini holds a key that
+# can mint that participant. A FaceTime call is always inbound-locked: it never counts as a call we dialled.
+FACETIME_ROOM_PREFIX = "facetime-"
+FACETIME_BRIDGE_IDENTITY_PREFIX = "facetime-bridge-"
+
+
+def facetime_caller(room_name: str, identity: str, attributes: dict, standard_kind: bool) -> str | None:
+    """Caller number for a FaceTime-bridged room, or None when the room or participant doesn't qualify."""
+    if not room_name.startswith(FACETIME_ROOM_PREFIX) or not standard_kind:
+        return None
+    if not identity.startswith(FACETIME_BRIDGE_IDENTITY_PREFIX):
+        return None
+    caller = str(attributes.get("facetime.caller", "")).strip()
+    return caller or None
 GUEST_TOPICS_DIR = Path(__file__).parent / "guest-topics"
 GUEST_OUTBOUND_TOOLS = {"current_time", "end_call"}
 GUEST_END_CALL_DELAY_S = 3.0
@@ -2358,10 +2375,19 @@ async def entrypoint(ctx) -> None:
         logger.info("Room %s closed while waiting for participant (%s)", ctx.room.name, e)
         slow_context_task.cancel()
         return
-    caller_raw = (
-        participant.attributes.get("sip.phoneNumber", "").strip()
-        or _extract_caller(ctx.room.name)
-    )
+    if ctx.room.name.startswith(FACETIME_ROOM_PREFIX):
+        # FaceTime rooms never fall back to parsing the room name: no qualified bridge, no caller (fail closed).
+        caller_raw = facetime_caller(
+            ctx.room.name,
+            participant.identity,
+            dict(participant.attributes),
+            participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD,
+        ) or ""
+    else:
+        caller_raw = (
+            participant.attributes.get("sip.phoneNumber", "").strip()
+            or _extract_caller(ctx.room.name)
+        )
     caller = _normalize_caller(caller_raw)
 
     # Public line: dispatch rule stamps pubcall- rooms for +1 360 925 8342.
