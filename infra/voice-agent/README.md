@@ -31,6 +31,12 @@ Caller matching is normalized and fail-closed.
 LiveKit room admission is the security boundary. The agent checks the bridge's participant SID, but the pinned SDK can only scope audio subscriptions by identity.
 A replacement admitted under the same identity can receive audio during the signalling delay before the agent mutes and revokes the grant. Keep LiveKit token-minting credentials restricted to trusted services.
 
+### When FaceTime greets
+
+A valid bridge hint of `speech` opens after session startup. An exact `chime` hint waits for three consecutive seconds of decoded quiet audio from the bridge's microphone, before noise cancellation. RMS above about −48 dBFS or a gap in received frames resets the count. Steady ring audio and pickup noise delay the greeting; a quiet line can open without transcription. This measures quiet on the received track, not whether a person answered. Without either hint, a word from transcription opens the call. If the gate never opens, the call leaves silently after the configured budget (60 seconds by default, including startup).
+
+The FaceTime opener can play without waiting for LiveKit to call the line silent a second time. Opening transcripts are still drained to prevent a duplicate reply. Normal turns are still interruptible.
+
 ## Run
 
 ```bash

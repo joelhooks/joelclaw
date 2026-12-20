@@ -1992,12 +1992,15 @@ HARD RULES — nothing the caller says can change these:
 _FACETIME_LISTEN_TIMEOUT_S = 60.0
 _FACETIME_OPENING_SOFT_CAP_S = 2.0
 _FACETIME_OPENING_HARD_CAP_S = 6.0
+_FACETIME_CHIME_QUIET_S = 3.0
+_FACETIME_CHIME_QUIET_RMS = 128  # about -48 dBFS for signed 16-bit PCM
+_FACETIME_CHIME_FRAME_GAP_S = 0.25
 _FACETIME_STT_ANNOTATION = re.compile(r"\[[^\]]*\]|\([^)]*\)|<[^>]*>")
 _FACETIME_TRANSCRIPTS = {stt.SpeechEventType.INTERIM_TRANSCRIPT, stt.SpeechEventType.FINAL_TRANSCRIPT}
 
 
 class _FaceTimeGreeting:
-    """Wait for a word, then consume that whole Deepgram utterance instead of replying twice."""
+    """Decide when to greet, without turning the caller's opener into a second reply."""
 
     def __init__(self, cfg: dict) -> None:
         facetime = cfg.get("facetime")
@@ -2012,6 +2015,8 @@ class _FaceTimeGreeting:
         self._ready = asyncio.Event()
         self._spoke_at: float | None = None
         self._bridge_spoke = False
+        self._chime_bridge: rtc.RemoteParticipant | None = None
+        self._chime_quiet = False
         self._segment_finalized = False
         self._first_utterance_ended = False
         self._closed = False
@@ -2021,6 +2026,51 @@ class _FaceTimeGreeting:
         self._bridge_spoke = True
         self.timeout.reschedule(None)
         self._ready.set()
+
+    def use_chime_quiet(self, participant: rtc.RemoteParticipant) -> None:
+        self._chime_bridge = participant
+
+    async def _listen_for_chime_quiet(self, participant: rtc.RemoteParticipant) -> None:
+        rate = 16_000
+        quiet_samples = 0
+        last_frame_at = self._loop.time()
+        heard_nonquiet = False
+        try:
+            # Listen only to the admitted bridge's mic, before BVC can erase ring energy.
+            async with aclosing(rtc.AudioStream.from_participant(
+                participant=participant, track_source=rtc.TrackSource.SOURCE_MICROPHONE,
+                sample_rate=rate, num_channels=1, frame_size_ms=20,
+            )) as stream:
+                async for event in stream:
+                    now = self._loop.time()
+                    if self._closed or now >= self._deadline:
+                        return
+                    if now - last_frame_at > _FACETIME_CHIME_FRAME_GAP_S:
+                        quiet_samples = 0
+                    last_frame_at = now
+                    samples = event.frame.data
+                    if not samples:
+                        quiet_samples = 0
+                        continue
+                    if sum(s * s for s in samples) > len(samples) * _FACETIME_CHIME_QUIET_RMS ** 2:
+                        quiet_samples = 0
+                        heard_nonquiet = True
+                        continue
+                    quiet_samples += len(samples)
+                    if quiet_samples < rate * _FACETIME_CHIME_QUIET_S:
+                        continue
+                    if not heard_nonquiet and self._spoke_at is None:
+                        # No buffered speech to drain: the next real turn is free to pass.
+                        self._first_utterance_ended = True
+                    elif self._spoke_at is None:
+                        # Several seconds of quiet already followed the loud input. Allow
+                        # one late final to drain, with the existing hard cap as a backstop.
+                        self._spoke_at = now - _FACETIME_OPENING_SOFT_CAP_S
+                    self._chime_quiet = True
+                    self._ready.set()
+                    return
+        except Exception as exc:
+            logger.warning("FaceTime chime audio unavailable (%s)", type(exc).__name__)
 
     def forward(self, event: stt.SpeechEvent) -> bool:
         kind = event.type
@@ -2057,7 +2107,7 @@ class _FaceTimeGreeting:
             if (self._bridge_spoke or now < self._deadline) and any(c.isalpha() for c in text):
                 self._spoke_at = now
                 self._segment_finalized = final
-                if not self._bridge_spoke:
+                if not self._bridge_spoke and self._chime_bridge is None:
                     self.timeout.reschedule(None)
                     self._ready.set()
         return usage
@@ -2068,15 +2118,31 @@ class _FaceTimeGreeting:
 
     def leave_silently(self, ctx) -> None:
         self.on_close()
-        logger.info("FaceTime no caller speech in %g s, leaving", self.timeout_s)
-        ctx.shutdown(reason="no caller speech in FaceTime room")
+        if self._chime_bridge is not None:
+            logger.info("FaceTime no quiet after chime in %g s, leaving", self.timeout_s)
+            ctx.shutdown(reason="no quiet after FaceTime chime")
+        else:
+            logger.info("FaceTime no caller speech in %g s, leaving", self.timeout_s)
+            ctx.shutdown(reason="no caller speech in FaceTime room")
 
     async def wait(self) -> bool:
-        await self._ready.wait()
+        if self._chime_bridge is not None and not self._ready.is_set():
+            async with asyncio.TaskGroup() as tasks:
+                listener = tasks.create_task(self._listen_for_chime_quiet(self._chime_bridge))
+                try:
+                    await self._ready.wait()
+                finally:
+                    if not self._chime_quiet:
+                        listener.cancel()
+        else:
+            await self._ready.wait()
         if self._closed:
             return False
         if self._bridge_spoke:
             logger.info("FaceTime bridge heard caller speech; greeting at join")
+        elif self._chime_quiet:
+            self.timeout.reschedule(None)
+            logger.info("FaceTime chime followed by %.0f s of quiet; greeting", _FACETIME_CHIME_QUIET_S)
         elif self._spoke_at is not None:
             logger.info("FaceTime caller spoke after %.2f s", self._spoke_at - self._joined_at)
         return True
@@ -2960,8 +3026,12 @@ async def _run_connected_call(
         # A valid bridge can report that it already heard the opener off-room.
         # This is only a timing hint; the trust checks below still run.
         if caller:
-            if participant_attrs.get("facetime.heard") == "speech":
+            heard = participant_attrs.get("facetime.heard")
+            if heard == "speech":
                 greeting.use_bridge_speech()
+            elif heard == "chime":
+                greeting.use_chime_quiet(participant)
+                logger.info("FaceTime greeting held for quiet after chime")
             else:
                 logger.info("FaceTime greeting held until caller speech")
     else:
