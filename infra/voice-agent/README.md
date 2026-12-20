@@ -26,6 +26,11 @@ security:
 
 Caller matching is normalized and fail-closed.
 
+## FaceTime trust
+
+LiveKit room admission is the security boundary. The agent checks the bridge's participant SID, but the pinned SDK can only scope audio subscriptions by identity.
+A replacement admitted under the same identity can receive audio during the signalling delay before the agent mutes and revokes the grant. Keep LiveKit token-minting credentials restricted to trusted services.
+
 ## Run
 
 ```bash

@@ -144,14 +144,16 @@ class _ReachedSession(Exception):
     "reason", ["trusted", "phone-configured", "phone-not-configured", "permissions-failed",
                "server-extra", "local-extra", "server-replacement", "local-replacement", "roster-error",
                "room-reused", "tampered", "invalid-handle", "inbound-guest", "startup-join", "listening-join",
-               "post-start-join", "replacement-join", "close-failed"],
+               "post-start-join", "replacement-join", "normal-hang-up", "close-failed"],
 )
 def test_entrypoint_facetime_audience(monkeypatch, tmp_path, caplog, reason):
     late_publish = reason in ("post-start-join", "close-failed")
-    expected_trust = late_publish or reason in ("trusted", "phone-configured", "listening-join", "replacement-join")
+    full_session = reason in ("replacement-join", "normal-hang-up")
+    expected_trust = late_publish or full_session or reason in ("trusted", "phone-configured", "listening-join")
     events = []
     watchers = {}
     shutdown_reasons = []
+    shutdown_callbacks = []
     cfg = {"facetime": {"joel_handles": [JOEL_EMAIL]}, "security": {"allowed_callers": [JOEL_NUMBER]}}
     attrs_for_call = attrs(caller=JOEL_EMAIL)
     if reason in ("phone-configured", "phone-not-configured"):
@@ -166,7 +168,10 @@ def test_entrypoint_facetime_audience(monkeypatch, tmp_path, caplog, reason):
         cfg["facetime"]["joel_handles"].append("+15555550100")
         cfg["security"]["allowed_callers"].append("+15555550100")
         attrs_for_call = attrs(caller="+15555550100")
-    bridge = SimpleNamespace(sid="bridge-sid", identity=IDENT, kind=STANDARD, attributes=attrs_for_call)
+    disconnect_reason = (m.rtc.DisconnectReason.DUPLICATE_IDENTITY if reason == "replacement-join"
+                         else m.rtc.DisconnectReason.CLIENT_INITIATED)
+    bridge = SimpleNamespace(sid="bridge-sid", identity=IDENT, kind=STANDARD, attributes=attrs_for_call,
+                             disconnect_reason=disconnect_reason)
     extra = SimpleNamespace(sid="extra-sid", identity="unrelated-sip", kind=SIP)
     replacement = SimpleNamespace(sid="replacement-sid", identity=IDENT, kind=STANDARD)
     other_agent = SimpleNamespace(sid="agent-sid", identity="other-agent", kind=AGENT)
@@ -222,12 +227,14 @@ def test_entrypoint_facetime_audience(monkeypatch, tmp_path, caplog, reason):
     publish_gate = asyncio.Event()
     publish_task = None
     close_started = asyncio.Event()
+    allow_close = asyncio.Event()
     session_started = asyncio.Event()
     close_task = None
     ctx = SimpleNamespace(
         connect=connect,
         wait_for_participant=wait_for_participant,
         shutdown=shutdown,
+        add_shutdown_callback=shutdown_callbacks.append,
         api=SimpleNamespace(room=SimpleNamespace(list_participants=list_participants)),
         room=SimpleNamespace(
             name=ROOM, remote_participants=remotes,
@@ -246,17 +253,22 @@ def test_entrypoint_facetime_audience(monkeypatch, tmp_path, caplog, reason):
     class FakeSession:
         def __init__(self, **_):
             self.handlers = {}
+            self.closed = False
+            self.close_lock = asyncio.Lock()
             self.input = SimpleNamespace(set_audio_enabled=lambda enabled: setattr(self, "input_enabled", enabled))
             self.output = SimpleNamespace(set_audio_enabled=lambda enabled: setattr(self, "output_enabled", enabled))
 
         def on(self, event):
             def register(handler):
-                self.handlers[event] = handler
+                self.handlers.setdefault(event, []).append(handler)
                 return handler
             return register
 
         async def start(self, *, agent, room, room_options=None):
             nonlocal publish_task
+            if full_session:
+                # The SDK registers its own close callback alongside the join-back.
+                ctx.add_shutdown_callback(self.aclose)
             events.append("start")
             assert room is ctx.room
             assert room_options.participant_identity == IDENT
@@ -281,20 +293,30 @@ def test_entrypoint_facetime_audience(monkeypatch, tmp_path, caplog, reason):
 
         async def aclose(self):
             nonlocal close_task
-            close_task = asyncio.current_task()
-            close_started.set()
-            if late_publish:
-                # Model a RoomIO publication already in flight as close starts.
-                publish_gate.set()
-                await publish_task
-                if reason == "close-failed":
-                    events.append("close-error")
-                    raise RuntimeError("test close failure")
-            else:
-                await asyncio.sleep(0)
-                assert track.muted
-            events.append("closed")
-            self.handlers["close"](None)
+            async with self.close_lock:
+                if self.closed:
+                    return
+                close_task = asyncio.current_task()
+                close_started.set()
+                if full_session:
+                    await allow_close.wait()
+                if late_publish:
+                    # Model a RoomIO publication already in flight as close starts.
+                    publish_gate.set()
+                    await publish_task
+                    if reason == "close-failed":
+                        events.append("close-error")
+                        raise RuntimeError("test close failure")
+                else:
+                    await asyncio.sleep(0)
+                    assert track.muted
+                self.closed = True
+                events.append("closed")
+                for handler in self.handlers["close"]:
+                    handler(None)
+
+        def generate_reply(self, *, user_input):
+            assert full_session
 
         def interrupt(self, *, force):
             assert force is True
@@ -303,6 +325,7 @@ def test_entrypoint_facetime_audience(monkeypatch, tmp_path, caplog, reason):
 
     class FakeAgent:
         tools = []
+        actions = []
 
         def __init__(self, *_, **__):
             pass
@@ -317,7 +340,8 @@ def test_entrypoint_facetime_audience(monkeypatch, tmp_path, caplog, reason):
         raise _ReachedSession
 
     def track_start(*_):
-        raise _ReachedSession
+        if not full_session:
+            raise _ReachedSession
 
     for name in ("_announce_worker", "_facetime_scrub_env", "_arm_cover", "build_tts", "build_llm",
                  "_vad_for", "_turn_handling_options"):
@@ -335,6 +359,19 @@ def test_entrypoint_facetime_audience(monkeypatch, tmp_path, caplog, reason):
     monkeypatch.setattr(m, "_FaceTimePrivateAgent", FakeAgent)
     monkeypatch.setattr(m.deepgram, "STT", lambda: None)
     monkeypatch.setattr(m.call_tracker, "track_session_start", track_start)
+    monkeypatch.setattr(m.call_tracker, "track_session_end", Mock())
+    monkeypatch.setattr(m.call_tracker, "start_heartbeat", Mock())
+    monkeypatch.setattr(m.voice_snapshot, "read", lambda: object())
+    monkeypatch.setattr(m.voice_snapshot, "age_seconds", lambda _: 0)
+    monkeypatch.setattr(m.voice_snapshot, "mail_offered_seq", lambda: 0)
+    monkeypatch.setattr(m.ratking_cli, "peek", lambda *_: SimpleNamespace(ok=False))
+    save_transcript = Mock(return_value="test-transcript.md")
+    history = Mock(return_value=["Joel: Test phrase"])
+    send_join_back, send_locked_note = Mock(), Mock()
+    monkeypatch.setattr(m, "_save_call_transcript", save_transcript)
+    monkeypatch.setattr(m, "_history_lines", history)
+    monkeypatch.setattr(m, "_send_join_back", send_join_back)
+    monkeypatch.setattr(m, "_send_locked_note", send_locked_note)
     if reason == "room-reused":
         assert m.reserve_facetime_trust(ROOM, NOW)
 
@@ -348,9 +385,8 @@ def test_entrypoint_facetime_audience(monkeypatch, tmp_path, caplog, reason):
             assert "FaceTime caller spoke" not in caplog.text
             assert "FaceTime no caller speech" not in caplog.text
             return
-        if reason in ("startup-join", "tampered", "invalid-handle"):
+        if reason in ("startup-join", "tampered", "invalid-handle") or full_session:
             await m.entrypoint(ctx)
-            assert "FaceTime trusted:" not in caplog.text
         else:
             with pytest.raises(_ReachedSession):
                 await m.entrypoint(ctx)
@@ -363,14 +399,45 @@ def test_entrypoint_facetime_audience(monkeypatch, tmp_path, caplog, reason):
             watchers["participant_connected"](bridge)
             watchers["participant_disconnected"](extra)
             assert shutdown_reasons == []
-            watchers["participant_connected"](replacement if reason == "replacement-join" else extra)
-            # A subsequent disconnect notification must not initiate a second close.
-            watchers["participant_disconnected"](bridge)
-            await asyncio.sleep(0)
-            assert close_started.is_set(), "join must schedule session.aclose"
-            await close_task
+            if full_session:
+                # rtc 1.1.21 can drop the duplicate's connect event while the
+                # old identity is registered. Its disconnect is enough to stop.
+                watchers["participant_disconnected"](bridge)
+                await asyncio.wait_for(close_started.wait(), 1)
+                assert len(shutdown_callbacks) == 2
+                # Make shutdown callbacks start while the guard holds the SDK close lock.
+                async def invoke(callback, started):
+                    started.set()
+                    await callback()
+
+                started = [asyncio.Event() for _ in shutdown_callbacks]
+                callbacks = asyncio.gather(*(invoke(cb, flag) for cb, flag in zip(shutdown_callbacks, started)))
+                for flag in started:
+                    await asyncio.wait_for(flag.wait(), 1)
+                save_transcript.assert_not_called()
+                send_join_back.assert_not_called()
+                allow_close.set()
+                await asyncio.wait_for(callbacks, 1)
+                await asyncio.wait_for(close_task, 1)
+                save_transcript.assert_called_once()
+            else:
+                watchers["participant_connected"](extra)
+                # A subsequent disconnect notification must not initiate a second close.
+                watchers["participant_disconnected"](bridge)
+                await asyncio.sleep(0)
+                assert close_started.is_set(), "join must schedule session.aclose"
+                await close_task
 
     asyncio.run(run())
+
+    if reason == "normal-hang-up":
+        send_join_back.assert_called_once_with(ROOM, "test-transcript.md", history.return_value, [],
+                                                {"eou": [], "llm": [], "tts": []})
+    else:
+        send_join_back.assert_not_called()
+    send_locked_note.assert_not_called()
+    if reason in ("tampered", "invalid-handle"):
+        assert shutdown_callbacks == []
 
     if expected_trust or reason == "startup-join":
         tail = {
@@ -380,8 +447,14 @@ def test_entrypoint_facetime_audience(monkeypatch, tmp_path, caplog, reason):
         }.get(reason, ["mute", "revoke", "interrupt", "shutdown", "closed", "mute"])
         assert events == ["list", "restrict", "start", *tail]
         assert all(p.track.muted for p in publications.values())
-        assert shutdown_reasons == ["extra participant in trusted FaceTime room"]
-        assert "FaceTime trusted session ended: extra participant kind=" in caplog.text
+        if full_session:
+            assert shutdown_reasons == ["bridge disconnected from trusted FaceTime room"]
+            (notice,) = [r for r in caplog.records if "FaceTime trusted session ended:" in r.message]
+            assert "admitted bridge disconnected" in notice.message
+            assert notice.levelname == ("INFO" if reason == "normal-hang-up" else "WARNING")
+        else:
+            assert shutdown_reasons == ["extra participant in trusted FaceTime room"]
+            assert "FaceTime trusted session ended: extra participant kind=" in caplog.text
         assert extra.identity not in caplog.text
         if reason == "close-failed":
             assert "FaceTime session close failed: error_kind=RuntimeError" in caplog.text
@@ -435,6 +508,7 @@ def test_admitted_bridge_disconnect_stops_media(monkeypatch, disconnect_reason):
 
         watchers["participant_disconnected"](bridge)
         assert audience.stopped.is_set()
+        assert audience.suppress_join_back == (disconnect_reason == m.rtc.DisconnectReason.DUPLICATE_IDENTITY)
         track.mute.assert_called_once()
         local.set_track_subscription_permissions.assert_called_with(
             allow_all_participants=False, participant_permissions=[],

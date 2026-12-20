@@ -2439,6 +2439,7 @@ class FaceTimeAudience:
     claim_ts: int
     bridge_sid: str
     stopped: asyncio.Event = field(default_factory=asyncio.Event)
+    suppress_join_back: bool = False
     session: AgentSession | None = None
     close_task: asyncio.Task[None] | None = None
 
@@ -2485,7 +2486,9 @@ async def prepare_facetime_audience(
     if abs(time.time() - claim_ts) > FACETIME_CLAIM_MAX_SKEW_S:
         return None
 
-    def stop(reason: str, detail: str) -> None:
+    def stop(reason: str, detail: str, *, level: int = logging.WARNING, suppress_join_back: bool = False) -> None:
+        if suppress_join_back:
+            audience.suppress_join_back = True
         if audience.stopped.is_set():
             return
         audience.stopped.set()
@@ -2508,16 +2511,20 @@ async def prepare_facetime_audience(
             finally:
                 if audience.session is not None:
                     audience.close_task = asyncio.create_task(_close_facetime_session(audience.session, local))
-                logger.warning("FaceTime trusted session ended: %s", detail)
+                logger.log(level, "FaceTime trusted session ended: %s", detail)
                 ctx.shutdown(reason=reason)
 
     def on_participant_connected(participant: rtc.RemoteParticipant) -> None:
         if participant.sid != audience.bridge_sid:
-            stop("extra participant in trusted FaceTime room", f"extra participant kind={participant.kind}")
+            stop("extra participant in trusted FaceTime room", f"extra participant kind={participant.kind}",
+                 suppress_join_back=True)
 
     def on_participant_disconnected(participant: rtc.RemoteParticipant) -> None:
         if participant.sid == audience.bridge_sid:
-            stop("bridge disconnected from trusted FaceTime room", "admitted bridge disconnected")
+            reason = participant.disconnect_reason
+            stop("bridge disconnected from trusted FaceTime room", f"admitted bridge disconnected reason={reason}",
+                 level=logging.INFO if reason == rtc.DisconnectReason.CLIENT_INITIATED else logging.WARNING,
+                 suppress_join_back=reason == rtc.DisconnectReason.DUPLICATE_IDENTITY)
 
     try:
         options = _room_options()
@@ -3131,6 +3138,12 @@ async def _run_connected_call(
     join_back: dict = {}
 
     async def _join_back_on_shutdown(*_args):
+        if audience is not None:
+            # The SID guard can shut down the job before the session's close
+            # handler has saved the transcript and prepared the join-back.
+            await session.aclose()
+            if audience.suppress_join_back:
+                return
         if verified and join_back.get("args"):
             await asyncio.to_thread(_send_join_back, *join_back["args"])
         elif join_back.get("locked"):
