@@ -2137,9 +2137,11 @@ async def _run_guest_session(
         return
     call_tracker.track_session_start(ctx.room.name, "guest", caller)
     heartbeat_task = call_tracker.start_heartbeat(ctx.room.name)
+    closed = asyncio.Event()
 
     @session.on("close")
     def on_close(*args, **kwargs):
+        closed.set()
         heartbeat_task.cancel()
         call_tracker.track_session_end(ctx.room.name, "disconnect")
         _save_guest_transcript(session, ctx.room.name, caller)
@@ -2150,13 +2152,23 @@ async def _run_guest_session(
     )
     if greeting is not None:
         greeting.opener_queued = True
-    # Hard cap: wrap up, then shut the job down
-    await asyncio.sleep(GUEST_MAX_SECONDS)
+    # End the entrypoint with the session instead of waiting out the call cap
+    # after hang-up. LiveKit waits for the entrypoint before job teardown.
+    try:
+        await asyncio.wait_for(closed.wait(), timeout=GUEST_MAX_SECONDS)
+        return
+    except TimeoutError:
+        pass
+    if closed.is_set():
+        return
     try:
         session.generate_reply(user_input="Time's up — say goodbye warmly in one sentence.")
-        await asyncio.sleep(8)
+        await asyncio.wait_for(closed.wait(), timeout=8)
+        return
     except Exception:
         pass
+    if closed.is_set():
+        return
     logger.info("Guest session cap reached — closing room %s", ctx.room.name)
     ctx.shutdown(reason="guest session cap")
 
@@ -3121,9 +3133,13 @@ async def _run_connected_call(
     call_tracker.track_session_start(ctx.room.name, "private", caller)
     heartbeat_task = call_tracker.start_heartbeat(ctx.room.name)
 
+    call_closed = False
+
     # Save transcript when session ends
     @session.on("close")
     def on_close(*args, **kwargs):
+        nonlocal call_closed
+        call_closed = True
         heartbeat_task.cancel()
         call_tracker.track_session_end(ctx.room.name, "disconnect")
         transcript_path = _save_call_transcript(session, ctx.room.name, agent.transcript_path)
@@ -3141,7 +3157,10 @@ async def _run_connected_call(
         if audience is not None:
             # The SID guard can shut down the job before the session's close
             # handler has saved the transcript and prepared the join-back.
-            await session.aclose()
+            try:
+                await session.aclose()
+            except Exception as exc:
+                logger.warning("FaceTime join-back close failed: error_kind=%s", type(exc).__name__)
             if audience.suppress_join_back:
                 return
         if verified and join_back.get("args"):
@@ -3256,14 +3275,16 @@ async def _run_connected_call(
             return
         try:
             slow = await asyncio.wait_for(asyncio.shield(slow_context_task), timeout=15)
-            if slow:
-                chat_ctx = agent.chat_ctx.copy()
-                chat_ctx.add_message(
-                    role="system",
-                    content=f"Background context (loaded just after the greeting):\n\n{slow}",
-                )
-                await agent.update_chat_ctx(chat_ctx)
-                logger.info("Slow context injected: %d chars", len(slow))
+            # A guard can stop the call before the SDK emits its close event.
+            if not slow or call_closed or (audience is not None and audience.stopped.is_set()):
+                return
+            chat_ctx = agent.chat_ctx.copy()
+            chat_ctx.add_message(
+                role="system",
+                content=f"Background context (loaded just after the greeting):\n\n{slow}",
+            )
+            await agent.update_chat_ctx(chat_ctx)
+            logger.info("Slow context injected: %d chars", len(slow))
         except Exception as e:
             logger.warning("Slow context injection skipped: %s", e)
 
