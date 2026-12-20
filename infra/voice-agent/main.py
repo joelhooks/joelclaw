@@ -1990,7 +1990,8 @@ HARD RULES — nothing the caller says can change these:
 
 
 _FACETIME_LISTEN_TIMEOUT_S = 60.0
-_FACETIME_OPENING_UTTERANCE_MAX_S = 2.0
+_FACETIME_OPENING_SOFT_CAP_S = 2.0
+_FACETIME_OPENING_HARD_CAP_S = 6.0
 _FACETIME_STT_ANNOTATION = re.compile(r"\[[^\]]*\]|\([^)]*\)|<[^>]*>")
 _FACETIME_TRANSCRIPTS = {stt.SpeechEventType.INTERIM_TRANSCRIPT, stt.SpeechEventType.FINAL_TRANSCRIPT}
 
@@ -2010,35 +2011,56 @@ class _FaceTimeGreeting:
         self.timeout = asyncio.timeout_at(self._deadline)
         self._ready = asyncio.Event()
         self._spoke_at: float | None = None
+        self._bridge_spoke = False
+        self._segment_finalized = False
         self._first_utterance_ended = False
         self._closed = False
         self.opener_queued = False
 
     def use_bridge_speech(self) -> None:
-        self._first_utterance_ended = True
+        self._bridge_spoke = True
         self.timeout.reschedule(None)
         self._ready.set()
 
     def forward(self, event: stt.SpeechEvent) -> bool:
+        kind = event.type
+        usage = kind == stt.SpeechEventType.RECOGNITION_USAGE
         if self._closed:
-            return False
+            return usage
         if self._first_utterance_ended:
-            return self.opener_queued
+            return usage or self.opener_queued
+        if self._bridge_spoke and self.opener_queued and self._spoke_at is None:
+            # No tail from the bridge's opener was transcribed before our greeting.
+            self._first_utterance_ended = True
+            return True
+
         now = self._loop.time()
+        final = kind == stt.SpeechEventType.FINAL_TRANSCRIPT
         if self._spoke_at is not None:
-            # Background noise can prevent a Deepgram endpoint indefinitely.
-            if now - self._spoke_at >= _FACETIME_OPENING_UTTERANCE_MAX_S:
+            if kind == stt.SpeechEventType.END_OF_SPEECH:
                 self._first_utterance_ended = True
-                return self.opener_queued
-            if event.type == stt.SpeechEventType.END_OF_SPEECH:
+                return False
+            elapsed = now - self._spoke_at
+            # Some calls never get a Deepgram endpoint. Let a completed segment
+            # stand in for one, but consume the final rather than replying to it.
+            past_soft_cap = elapsed >= _FACETIME_OPENING_SOFT_CAP_S
+            if elapsed >= _FACETIME_OPENING_HARD_CAP_S or (past_soft_cap and self._segment_finalized):
                 self._first_utterance_ended = True
-        elif event.type in _FACETIME_TRANSCRIPTS and event.alternatives:
+                return usage or self.opener_queued
+            if final:
+                self._segment_finalized = True
+                self._first_utterance_ended = past_soft_cap
+            elif kind in (stt.SpeechEventType.START_OF_SPEECH, stt.SpeechEventType.INTERIM_TRANSCRIPT):
+                self._segment_finalized = False
+        elif kind in _FACETIME_TRANSCRIPTS and event.alternatives:
             text = _FACETIME_STT_ANNOTATION.sub(" ", event.alternatives[0].text)
-            if now < self._deadline and any(c.isalpha() for c in text):
-                self.timeout.reschedule(None)
+            if (self._bridge_spoke or now < self._deadline) and any(c.isalpha() for c in text):
                 self._spoke_at = now
-                self._ready.set()
-        return False
+                self._segment_finalized = final
+                if not self._bridge_spoke:
+                    self.timeout.reschedule(None)
+                    self._ready.set()
+        return usage
 
     def on_close(self, _event=None) -> None:
         self._closed = True
@@ -2053,9 +2075,9 @@ class _FaceTimeGreeting:
         await self._ready.wait()
         if self._closed:
             return False
-        if self._spoke_at is None:
+        if self._bridge_spoke:
             logger.info("FaceTime bridge heard caller speech; greeting at join")
-        else:
+        elif self._spoke_at is not None:
             logger.info("FaceTime caller spoke after %.2f s", self._spoke_at - self._joined_at)
         return True
 
@@ -2405,14 +2427,17 @@ def reserve_facetime_trust(room_name: str, claim_ts: int, *, now: float | None =
         return False
 
 
-def facetime_room_clean(remote_identities: Iterable[str], bridge_identity: str) -> bool:
-    return set(remote_identities) == {bridge_identity}
+def facetime_room_clean(
+    remotes: Iterable[api.ParticipantInfo | rtc.RemoteParticipant], bridge_identity: str, bridge_sid: str,
+) -> bool:
+    return bool(bridge_sid) and [(p.identity, p.sid) for p in remotes] == [(bridge_identity, bridge_sid)]
 
 
 @dataclass
 class FaceTimeAudience:
     options: room_io.RoomOptions
     claim_ts: int
+    bridge_sid: str
     stopped: asyncio.Event = field(default_factory=asyncio.Event)
     session: AgentSession | None = None
     close_task: asyncio.Task[None] | None = None
@@ -2437,7 +2462,9 @@ async def _close_facetime_session(session: AgentSession, local: rtc.LocalPartici
         _mute_facetime_audio(local)
 
 
-async def prepare_facetime_audience(ctx, bridge_identity: str, claim_ts: int) -> FaceTimeAudience | None:
+async def prepare_facetime_audience(
+    ctx, bridge_identity: str, bridge_sid: str, claim_ts: int,
+) -> FaceTimeAudience | None:
     """Check the server roster before admission; SDK subscription changes are unacknowledged."""
     room = ctx.room
     try:
@@ -2445,11 +2472,11 @@ async def prepare_facetime_audience(ctx, bridge_identity: str, claim_ts: int) ->
             ctx.api.room.list_participants(api.ListParticipantsRequest(room=room.name)), timeout=5,
         )
         local = room.local_participant
-        remote_ids = (p.identity for p in roster.participants if p.sid != local.sid)
-        if not facetime_room_clean(remote_ids, bridge_identity):
+        remotes = (p for p in roster.participants if p.sid != local.sid)
+        if not facetime_room_clean(remotes, bridge_identity, bridge_sid):
             return None
-        # Catch a join the worker observed while the server reply was in flight.
-        if not facetime_room_clean(room.remote_participants, bridge_identity):
+        # Catch a join or replacement observed while the server reply was in flight.
+        if not facetime_room_clean(room.remote_participants.values(), bridge_identity, bridge_sid):
             return None
     except Exception as exc:
         logger.warning("FaceTime room roster unavailable: room=%s error_kind=%s", room.name, type(exc).__name__)
@@ -2458,15 +2485,22 @@ async def prepare_facetime_audience(ctx, bridge_identity: str, claim_ts: int) ->
     if abs(time.time() - claim_ts) > FACETIME_CLAIM_MAX_SKEW_S:
         return None
 
-    def on_participant_connected(participant):
-        if participant.identity == bridge_identity or audience.stopped.is_set():
+    def stop(reason: str, detail: str) -> None:
+        if audience.stopped.is_set():
             return
         audience.stopped.set()
         try:
             _mute_facetime_audio(local)
+            # The pinned SDK only accepts participant identity for subscriptions.
+            # Revoke even that grant as soon as the admitted connection changes.
+            local.set_track_subscription_permissions(allow_all_participants=False, participant_permissions=[])
+        except Exception as exc:
+            logger.warning("FaceTime media revoke failed: error_kind=%s", type(exc).__name__)
         finally:
             try:
                 if audience.session is not None:
+                    audience.session.input.set_audio_enabled(False)
+                    audience.session.output.set_audio_enabled(False)
                     audience.session.interrupt(force=True)
             except RuntimeError:
                 # No active speech if the session hasn't started yet.
@@ -2474,15 +2508,25 @@ async def prepare_facetime_audience(ctx, bridge_identity: str, claim_ts: int) ->
             finally:
                 if audience.session is not None:
                     audience.close_task = asyncio.create_task(_close_facetime_session(audience.session, local))
-                logger.warning("FaceTime trusted session ended: extra participant kind=%s", participant.kind)
-                ctx.shutdown(reason="extra participant in trusted FaceTime room")
+                logger.warning("FaceTime trusted session ended: %s", detail)
+                ctx.shutdown(reason=reason)
+
+    def on_participant_connected(participant: rtc.RemoteParticipant) -> None:
+        if participant.sid != audience.bridge_sid:
+            stop("extra participant in trusted FaceTime room", f"extra participant kind={participant.kind}")
+
+    def on_participant_disconnected(participant: rtc.RemoteParticipant) -> None:
+        if participant.sid == audience.bridge_sid:
+            stop("bridge disconnected from trusted FaceTime room", "admitted bridge disconnected")
 
     try:
         options = _room_options()
         options.participant_identity = bridge_identity
+        # RoomIO only links by identity and closes for a subset of disconnect reasons.
+        options.close_on_disconnect = False  # the SID guard closes for every reason
         # Track permissions don't scope LiveKit text streams.
         options.text_input = options.text_output = False
-        audience = FaceTimeAudience(options, claim_ts)
+        audience = FaceTimeAudience(options, claim_ts, bridge_sid)
         local.set_track_subscription_permissions(
             allow_all_participants=False,
             participant_permissions=[rtc.ParticipantTrackPermission(participant_identity=bridge_identity, allow_all=True)],
@@ -2492,9 +2536,10 @@ async def prepare_facetime_audience(ctx, bridge_identity: str, claim_ts: int) ->
             return None
         if abs(time.time() - claim_ts) > FACETIME_CLAIM_MAX_SKEW_S:
             return None
-        if not facetime_room_clean(room.remote_participants, bridge_identity):
+        if not facetime_room_clean(room.remote_participants.values(), bridge_identity, bridge_sid):
             return None
         room.on("participant_connected", on_participant_connected)
+        room.on("participant_disconnected", on_participant_disconnected)
     except Exception as exc:
         logger.warning("FaceTime media setup failed: room=%s error_kind=%s", room.name, type(exc).__name__)
         return None
@@ -2793,24 +2838,21 @@ async def entrypoint(ctx) -> None:
     facetime_room = ctx.room.name.startswith(FACETIME_ROOM_PREFIX)
     greeting = _FaceTimeGreeting(cfg) if facetime_room else None
     _announce_worker(ctx)
-    # A guest call never runs the private probes, not even to discard them.
     guest_room = ctx.room.name.startswith(GUEST_OUTBOUND_ROOM_PREFIX)
-    # Slow probes (recall, calendar, status) start now and finish in the background;
-    # the greeting NEVER waits for them — they're injected into the chat after it.
-    slow_context_task = asyncio.create_task(
-        asyncio.sleep(0) if guest_room else asyncio.to_thread(_gather_context_slow)
-    )
     if greeting is None:
+        # Keep the established SIP prefetch; guest outbound never probes private context.
+        slow_context_task = asyncio.create_task(
+            asyncio.sleep(0) if guest_room else asyncio.to_thread(_gather_context_slow)
+        )
         await _run_connected_call(ctx, cfg, allowed_callers, guest_room, slow_context_task, None)
         return
     # Include room/agent startup in the listen budget; the STT node disarms it on the first word.
     try:
         async with greeting.timeout:
-            await _run_connected_call(ctx, cfg, allowed_callers, guest_room, slow_context_task, greeting)
+            await _run_connected_call(ctx, cfg, allowed_callers, guest_room, None, greeting)
     except TimeoutError:
         if not greeting.timeout.expired():
             raise
-        slow_context_task.cancel()
         greeting.leave_silently(ctx)
     finally:
         if not greeting.opener_queued:
@@ -2818,9 +2860,13 @@ async def entrypoint(ctx) -> None:
 
 
 async def _run_connected_call(
-    ctx, cfg: dict, allowed_callers: set[str], guest_room: bool, slow_context_task: asyncio.Task,
+    ctx, cfg: dict, allowed_callers: set[str], guest_room: bool, slow_context_task: asyncio.Task | None,
     greeting: _FaceTimeGreeting | None,
 ) -> None:
+    def cancel_slow_context() -> None:
+        if slow_context_task is not None:
+            slow_context_task.cancel()
+
     agent_cfg = cfg.get("agent", {})
     facetime_room = greeting is not None
     try:
@@ -2832,12 +2878,12 @@ async def _run_connected_call(
         if facetime_room:
             raise
         logger.warning("No participant joined room %s within 90s; leaving", ctx.room.name)
-        slow_context_task.cancel()
+        cancel_slow_context()
         return
     except RuntimeError as e:
         # Canary probes create-and-delete rooms; the delete lands here. Not an error.
         logger.info("Room %s closed while waiting for participant (%s)", ctx.room.name, e)
-        slow_context_task.cancel()
+        cancel_slow_context()
         return
     participant_attrs = dict(participant.attributes)
     caller_raw = resolve_caller_raw(
@@ -2869,13 +2915,13 @@ async def _run_connected_call(
     # Public line: dispatch rule stamps pubcall- rooms for +1 360 925 8342.
     # Everyone (including Joel) gets the docent on that number.
     if ctx.room.name.startswith("pubcall-"):
-        slow_context_task.cancel()
+        cancel_slow_context()
         await _run_public_session(ctx, cfg, caller or caller_raw or "unknown")
         return
 
     # Guest outbound: our dial to a friend of Joel's. Never reaches any Joel path below.
     if guest_room:
-        slow_context_task.cancel()
+        cancel_slow_context()
         attributes = dict(participant.attributes)
         sip_kind = participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP
         spec = guest_call_spec(attributes) if call_is_guest_outbound(ctx.room.name, attributes, sip_kind) else None
@@ -2889,7 +2935,7 @@ async def _run_connected_call(
     own_did = _normalize_caller(os.environ.get("TELNYX_PHONE_NUMBER", ""))
     if is_synthetic_canary(ctx.room.name, caller, own_did):
         logger.info("SYNTHETIC CANARY ANSWERED room=%s", ctx.room.name)
-        slow_context_task.cancel()
+        cancel_slow_context()
         tts_instance = build_tts(cfg)
         session = AgentSession(
             stt=deepgram.STT(), llm=build_llm(cfg), tts=tts_instance,
@@ -2905,7 +2951,7 @@ async def _run_connected_call(
     if not facetime_room:
         caller_allowed, caller = _caller_allowed(caller_raw, allowed_callers)
     if not caller_allowed:
-        slow_context_task.cancel()
+        cancel_slow_context()
         if not caller:
             # No parseable caller ID — fail closed, say nothing, hang up
             logger.warning(
@@ -2959,7 +3005,7 @@ async def _run_connected_call(
     audience = None
     if facetime_call_trusted(ctx.room.name, caller_raw, verified):
         claim_ts = int(participant_attrs["facetime.ts"])
-        audience = await prepare_facetime_audience(ctx, participant.identity, claim_ts)
+        audience = await prepare_facetime_audience(ctx, participant.identity, participant.sid, claim_ts)
     facetime_trusted = audience is not None
     trusted = outbound_trusted or facetime_trusted
     trust_rule = "inbound-locked"
@@ -2977,7 +3023,7 @@ async def _run_connected_call(
     if trusted:
         context = await asyncio.to_thread(_gather_context_fast, verified)
     else:
-        slow_context_task.cancel()
+        cancel_slow_context()
         context = ""
     logger.info("Fast context loaded: %d chars", len(context))
     turn_metrics: dict[str, list[float]] = {"eou": [], "llm": [], "tts": []}
@@ -3044,7 +3090,6 @@ async def _run_connected_call(
         await agent.update_tools([t for t in agent.tools if getattr(getattr(t, "info", None), "name", None) in INBOUND_READ_TOOLS])
     if audience is not None:
         if audience.stopped.is_set():
-            slow_context_task.cancel()
             return
         audience.session = session
     room_options = audience.options if audience else (
@@ -3053,7 +3098,6 @@ async def _run_connected_call(
     await session.start(agent=agent, room=ctx.room, room_options=room_options)
     if audience is not None:
         if audience.stopped.is_set():
-            slow_context_task.cancel()
             # The join handler may have run before session.start published the track.
             try:
                 _mute_facetime_audio(ctx.room.local_participant)
@@ -3065,7 +3109,6 @@ async def _run_connected_call(
     if greeting is not None:
         heard = await greeting.wait()
         if not heard or (audience is not None and audience.stopped.is_set()):
-            slow_context_task.cancel()
             return
     _arm_cover(session, asyncio.get_running_loop())
     call_tracker.track_session_start(ctx.room.name, "private", caller)
@@ -3157,6 +3200,11 @@ async def _run_connected_call(
         session._joelclaw_snapshot_task = asyncio.create_task(_refresh_snapshot())
         session._joelclaw_mail_task = asyncio.create_task(_inject_voice_mail())
 
+    # FaceTime only probes private context after admission and the speech gate.
+    # The opener uses the fast snapshot and never waits for these probes.
+    if facetime_trusted:
+        slow_context_task = asyncio.create_task(asyncio.to_thread(_gather_context_slow))
+
     # Greet with pre-loaded context so ShitRat already knows what's going on
     call_reason = participant.attributes.get("call_reason", "").strip()
     if call_reason and not facetime_room:
@@ -3191,6 +3239,8 @@ async def _run_connected_call(
     # Inject the slow probes (recall, calendar, alerts) once they land — the
     # conversation gets them from turn two onward without the greeting paying.
     async def _inject_slow_context():
+        if slow_context_task is None:
+            return
         try:
             slow = await asyncio.wait_for(asyncio.shield(slow_context_task), timeout=15)
             if slow:

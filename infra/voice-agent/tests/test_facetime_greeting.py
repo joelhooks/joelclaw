@@ -12,26 +12,28 @@ from test_facetime_trust import IDENT, JOEL_EMAIL, JOEL_NUMBER, NOW, ROOM, SECRE
 
 
 @pytest.mark.parametrize(
-    ("path", "heard", "opens", "opener", "has_endpoint"),
+    ("path", "heard", "opens", "opener", "ending"),
     [
-        ("trusted", None, True, "exactly two beats", True),
-        ("trusted", None, True, "exactly two beats", False),
-        ("guest", "chime", True, "Ask who's calling", True),
-        ("locked", "Speech", True, m.LOCKED_OPENER, True),
-        ("locked-refused", "speech ", True, m.LOCKED_REFUSED, True),
-        ("trusted", "speech", True, "exactly two beats", True),
-        ("guest", "speech", True, "Ask who's calling", True),
-        ("locked", "speech", True, m.LOCKED_OPENER, True),
-        ("trusted", None, False, None, True),
-        ("guest", "chime", False, None, True),
-        ("locked", "unknown", False, None, True),
-        ("startup-timeout", None, False, None, True),
-        ("sip", "speech", True, m.LOCKED_OPENER, True),
-        ("sip-guest", None, True, "Ask who's calling", True),
-        ("sip-outbound", None, True, "lead with the reason", True),
+        ("trusted", None, True, "exactly two beats", "endpoint"),
+        ("trusted", None, True, "exactly two beats", "late-final"),
+        ("trusted", None, True, "exactly two beats", "usage-after-final"),
+        ("trusted", None, True, "exactly two beats", "usage-hard-cap"),
+        ("guest", "chime", True, "Ask who's calling", "endpoint"),
+        ("locked", "Speech", True, m.LOCKED_OPENER, "endpoint"),
+        ("locked-refused", "speech ", True, m.LOCKED_REFUSED, "endpoint"),
+        ("trusted", "speech", True, "exactly two beats", "endpoint"),
+        ("guest", "speech", True, "Ask who's calling", "late-final"),
+        ("locked", "speech", True, m.LOCKED_OPENER, "endpoint"),
+        ("trusted", None, False, None, None),
+        ("guest", "chime", False, None, None),
+        ("locked", "unknown", False, None, None),
+        ("startup-timeout", None, False, None, None),
+        ("sip", "speech", True, m.LOCKED_OPENER, None),
+        ("sip-guest", None, True, "Ask who's calling", None),
+        ("sip-outbound", None, True, "lead with the reason", None),
     ],
 )
-def test_greeting(monkeypatch, caplog, tmp_path, path, heard, opens, opener, has_endpoint):
+def test_greeting(monkeypatch, caplog, tmp_path, path, heard, opens, opener, ending):
     async def run():
         spoken = []
         automatic_stt = []
@@ -79,8 +81,9 @@ def test_greeting(monkeypatch, caplog, tmp_path, path, heard, opens, opener, has
         cfg = {"facetime": {"joel_handles": [JOEL_EMAIL], "listen_timeout_s": 1 if opens else 0.15},
                "security": {"allowed_callers": [JOEL_NUMBER]}}
         monkeypatch.setattr(m, "load_config", lambda: cfg)
-        opening_cap_s = 0.20
-        monkeypatch.setattr(m, "_FACETIME_OPENING_UTTERANCE_MAX_S", opening_cap_s)
+        soft_cap_s, hard_cap_s = 0.10, 0.45
+        monkeypatch.setattr(m, "_FACETIME_OPENING_SOFT_CAP_S", soft_cap_s)
+        monkeypatch.setattr(m, "_FACETIME_OPENING_HARD_CAP_S", hard_cap_s)
         monkeypatch.setenv("JOEL_PHONE_NUMBER", JOEL_NUMBER)
         monkeypatch.setattr(m, "_facetime_claim_secret", lambda: SECRET)
         monkeypatch.setattr(m.time, "time", lambda: NOW)
@@ -95,7 +98,8 @@ def test_greeting(monkeypatch, caplog, tmp_path, path, heard, opens, opener, has
         monkeypatch.setattr(m, "EnglishModel", Mock())
         monkeypatch.setattr(m, "build_system_instructions", lambda: "")
         monkeypatch.setattr(m, "_gather_context_fast", lambda _: "test context")
-        monkeypatch.setattr(m, "_gather_context_slow", lambda: "")
+        slow_probe = Mock(return_value="")
+        monkeypatch.setattr(m, "_gather_context_slow", slow_probe)
         monkeypatch.setattr(m.voice_snapshot, "read", lambda: SimpleNamespace())
         monkeypatch.setattr(m.voice_snapshot, "age_seconds", lambda _: 0)
         monkeypatch.setattr(m.ratking_cli, "peek", lambda *_: SimpleNamespace(ok=False))
@@ -113,8 +117,9 @@ def test_greeting(monkeypatch, caplog, tmp_path, path, heard, opens, opener, has
 
         async def input_event(event_kind, transcript=None):
             alternatives = [] if transcript is None else [stt.SpeechData(language="en", text=transcript)]
+            usage = stt.RecognitionUsage(audio_duration=1.0) if event_kind == kind.RECOGNITION_USAGE else None
             consumed = asyncio.Event()
-            incoming.put_nowait((stt.SpeechEvent(type=event_kind, alternatives=alternatives), consumed))
+            incoming.put_nowait((stt.SpeechEvent(type=event_kind, alternatives=alternatives, recognition_usage=usage), consumed))
             await asyncio.wait_for(consumed.wait(), 0.5)
 
         class FakeSession:
@@ -125,8 +130,9 @@ def test_greeting(monkeypatch, caplog, tmp_path, path, heard, opens, opener, has
                 return lambda handler: handler
 
             async def start(self, *, agent, room, room_options):
-                nonlocal audio_task
+                nonlocal audio_task, gate
                 if face:
+                    gate = agent.greeting
                     assert room_options.text_input is False
                     assert room_options.participant_identity == IDENT
                 else:
@@ -154,6 +160,7 @@ def test_greeting(monkeypatch, caplog, tmp_path, path, heard, opens, opener, has
 
         monkeypatch.setattr(m, "AgentSession", FakeSession)
         audio_task = None
+        gate = None
         call = asyncio.create_task(m.entrypoint(ctx))
         try:
             await asyncio.wait_for(started.wait(), 0.5)
@@ -164,7 +171,7 @@ def test_greeting(monkeypatch, caplog, tmp_path, path, heard, opens, opener, has
             elif face:
                 assert not spoken
                 for event_kind, transcript in [
-                    (kind.START_OF_SPEECH, None), (kind.INTERIM_TRANSCRIPT, ""),
+                    (kind.RECOGNITION_USAGE, None), (kind.START_OF_SPEECH, None), (kind.INTERIM_TRANSCRIPT, ""),
                     (kind.FINAL_TRANSCRIPT, "?! 123"), (kind.FINAL_TRANSCRIPT, "[ringing]"),
                     (kind.END_OF_SPEECH, None),
                 ]:
@@ -177,21 +184,38 @@ def test_greeting(monkeypatch, caplog, tmp_path, path, heard, opens, opener, has
                     await input_event(first, "Hello, test phrase?")
                     # Greeting starts without waiting for the first utterance's endpoint.
                     await asyncio.wait_for(greeting.wait(), 0.5)
-                    await input_event(kind.FINAL_TRANSCRIPT, "Hello, test phrase?")
-                    await input_event(kind.FINAL_TRANSCRIPT, "Another chunk of the opener")
-                    if has_endpoint:
-                        await input_event(kind.END_OF_SPEECH)
                 assert caplog.text.count("FaceTime greeting held until caller speech") == 1
                 assert "test phrase" not in caplog.text
             if face:
-                # No first-utterance transcript ever enters the SDK's automatic reply path.
-                assert not automatic_stt
+                if ending == "late-final":
+                    await asyncio.sleep(soft_cap_s)
+                    await input_event(kind.INTERIM_TRANSCRIPT, "Still the opening utterance")
+                    await input_event(kind.FINAL_TRANSCRIPT, "Still the opening utterance")
+                elif ending == "usage-after-final":
+                    # No endpoint; a usage tick opens the gate in silence after the soft cap.
+                    await input_event(kind.FINAL_TRANSCRIPT, "Hello, test phrase?")
+                    assert not gate._first_utterance_ended
+                    await asyncio.sleep(soft_cap_s)
+                    await input_event(kind.RECOGNITION_USAGE)
+                    assert gate._first_utterance_ended
+                elif ending == "usage-hard-cap":
+                    # No final or endpoint; a usage tick advances the gate at the hard cap.
+                    await asyncio.sleep(soft_cap_s)
+                    await input_event(kind.RECOGNITION_USAGE)
+                    assert not gate._first_utterance_ended
+                    await asyncio.sleep(hard_cap_s - soft_cap_s)
+                    await input_event(kind.RECOGNITION_USAGE)
+                    assert gate._first_utterance_ended
+                elif ending == "endpoint" and not heard_on_bridge:
+                    await input_event(kind.FINAL_TRANSCRIPT, "Hello, test phrase?")
+                    await input_event(kind.FINAL_TRANSCRIPT, "Another chunk of the opener")
+                    await input_event(kind.END_OF_SPEECH)
+                # The opener never becomes an automatic reply; only non-speech usage gets through.
+                assert all(e.type == kind.RECOGNITION_USAGE for e in automatic_stt)
+                assert len(automatic_stt) == {
+                    "usage-after-final": 2, "usage-hard-cap": 3,
+                }.get(ending, int(not heard_on_bridge))
                 if opens and path in ("guest", "trusted"):
-                    if not has_endpoint:
-                        # No endpoint at any time, not even before the next transcript.
-                        await asyncio.sleep(opening_cap_s)
-                    else:
-                        await input_event(kind.START_OF_SPEECH)
                     await input_event(kind.INTERIM_TRANSCRIPT, "A second")
                     await input_event(kind.FINAL_TRANSCRIPT, "A second turn")
                     assert [e.alternatives[0].text for e in automatic_stt if e.alternatives] == [
@@ -228,5 +252,45 @@ def test_greeting(monkeypatch, caplog, tmp_path, path, heard, opens, opener, has
             if audio_task is not None:
                 audio_task.cancel()
                 await asyncio.gather(audio_task, return_exceptions=True)
+            if face and (not opens or path != "trusted"):
+                slow_probe.assert_not_called()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("bridge_joins", [False, True])
+def test_listen_timeout_scope(monkeypatch, caplog, bridge_joins):
+    async def run():
+        monkeypatch.setattr(m, "load_config", lambda: {"facetime": {"listen_timeout_s": 0.05}})
+        monkeypatch.setattr(m, "_facetime_claim_secret", lambda: SECRET)
+        monkeypatch.setattr(m.time, "time", lambda: NOW)
+        monkeypatch.setattr(m, "_facetime_scrub_env", Mock())
+        monkeypatch.setattr(m, "_announce_worker", Mock())
+        probe = Mock()
+        monkeypatch.setattr(m, "_gather_context_slow", probe)
+        guest = AsyncMock(side_effect=TimeoutError("unrelated guest timeout"))
+        monkeypatch.setattr(m, "_run_guest_session", guest)
+
+        async def wait_for_participant():
+            if bridge_joins:
+                return SimpleNamespace(identity=IDENT, kind=m.rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD,
+                                       attributes={**attrs(caller=m.FACETIME_GUEST_CALLER), "facetime.heard": "speech"})
+            await asyncio.Future()
+
+        ctx = SimpleNamespace(connect=AsyncMock(), room=SimpleNamespace(name=ROOM), shutdown=Mock(),
+                              wait_for_participant=AsyncMock(side_effect=wait_for_participant))
+        if bridge_joins:
+            with pytest.raises(TimeoutError, match="unrelated guest timeout"):
+                await m.entrypoint(ctx)
+            guest.assert_awaited_once()
+            ctx.shutdown.assert_not_called()
+            assert "FaceTime no caller speech" not in caplog.text
+        else:
+            await asyncio.wait_for(m.entrypoint(ctx), 1)
+            ctx.wait_for_participant.assert_awaited_once()
+            guest.assert_not_awaited()
+            ctx.shutdown.assert_called_once_with(reason="no caller speech in FaceTime room")
+            assert caplog.text.count("FaceTime no caller speech in 0.05 s, leaving") == 1
+        probe.assert_not_called()
 
     asyncio.run(run())
