@@ -2137,9 +2137,11 @@ async def _run_guest_session(
         return
     call_tracker.track_session_start(ctx.room.name, "guest", caller)
     heartbeat_task = call_tracker.start_heartbeat(ctx.room.name)
+    closed = asyncio.Event()
 
     @session.on("close")
     def on_close(*args, **kwargs):
+        closed.set()
         heartbeat_task.cancel()
         call_tracker.track_session_end(ctx.room.name, "disconnect")
         _save_guest_transcript(session, ctx.room.name, caller)
@@ -2150,13 +2152,23 @@ async def _run_guest_session(
     )
     if greeting is not None:
         greeting.opener_queued = True
-    # Hard cap: wrap up, then shut the job down
-    await asyncio.sleep(GUEST_MAX_SECONDS)
+    # End the entrypoint with the session instead of waiting out the call cap
+    # after hang-up. LiveKit waits for the entrypoint before job teardown.
+    try:
+        await asyncio.wait_for(closed.wait(), timeout=GUEST_MAX_SECONDS)
+        return
+    except TimeoutError:
+        pass
+    if closed.is_set():
+        return
     try:
         session.generate_reply(user_input="Time's up — say goodbye warmly in one sentence.")
-        await asyncio.sleep(8)
+        await asyncio.wait_for(closed.wait(), timeout=8)
+        return
     except Exception:
         pass
+    if closed.is_set():
+        return
     logger.info("Guest session cap reached — closing room %s", ctx.room.name)
     ctx.shutdown(reason="guest session cap")
 
