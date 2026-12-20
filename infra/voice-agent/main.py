@@ -3141,7 +3141,10 @@ async def _run_connected_call(
         if audience is not None:
             # The SID guard can shut down the job before the session's close
             # handler has saved the transcript and prepared the join-back.
-            await session.aclose()
+            try:
+                await session.aclose()
+            except Exception as exc:
+                logger.warning("FaceTime join-back close failed: error_kind=%s", type(exc).__name__)
             if audience.suppress_join_back:
                 return
         if verified and join_back.get("args"):
