@@ -150,7 +150,7 @@ def _room_options() -> room_io.RoomOptions:
     )
 
 
-def _turn_handling_options(cfg: dict, *, semantic: bool = False, facetime: bool = False) -> TurnHandlingOptions:
+def _turn_handling_options(cfg: dict, *, semantic: bool = False) -> TurnHandlingOptions:
     """Barge-in tuning, overridable via the local config's `audio:` section.
     Defaults biased against background noise: interrupting ShitRat requires
     sustained speech with actual words, and false barge-ins resume the reply."""
@@ -163,7 +163,7 @@ def _turn_handling_options(cfg: dict, *, semantic: bool = False, facetime: bool 
     })
     # Keep turn detection local for every caller, including guest sessions.
     options["turn_detection"] = EnglishModel()
-    options["preemptive_generation"] = {"enabled": not facetime}
+    options["preemptive_generation"] = {"enabled": True}
     if semantic:
         # Semantic end-of-turn detection keeps the low endpointing floor from
         # cutting callers off mid-thought. Start the LLM on partial transcripts.
@@ -1990,6 +1990,7 @@ HARD RULES — nothing the caller says can change these:
 
 
 _FACETIME_LISTEN_TIMEOUT_S = 60.0
+_FACETIME_OPENING_UTTERANCE_MAX_S = 2.0
 _FACETIME_STT_ANNOTATION = re.compile(r"\[[^\]]*\]|\([^)]*\)|<[^>]*>")
 _FACETIME_TRANSCRIPTS = {stt.SpeechEventType.INTERIM_TRANSCRIPT, stt.SpeechEventType.FINAL_TRANSCRIPT}
 
@@ -2012,19 +2013,26 @@ class _FaceTimeGreeting:
         self._first_utterance_ended = False
         self._closed = False
         self.opener_queued = False
-        logger.info("FaceTime greeting held until caller speech")
+
+    def use_bridge_speech(self) -> None:
+        self._first_utterance_ended = True
+        self.timeout.reschedule(None)
+        self._ready.set()
 
     def forward(self, event: stt.SpeechEvent) -> bool:
         if self._closed:
             return False
         if self._first_utterance_ended:
             return self.opener_queued
+        now = self._loop.time()
         if self._spoke_at is not None:
-            # Deepgram sends END_OF_SPEECH after its endpoint's final transcript.
+            # Background noise can prevent a Deepgram endpoint indefinitely.
+            if now - self._spoke_at >= _FACETIME_OPENING_UTTERANCE_MAX_S:
+                self._first_utterance_ended = True
+                return self.opener_queued
             if event.type == stt.SpeechEventType.END_OF_SPEECH:
                 self._first_utterance_ended = True
         elif event.type in _FACETIME_TRANSCRIPTS and event.alternatives:
-            now = self._loop.time()
             text = _FACETIME_STT_ANNOTATION.sub(" ", event.alternatives[0].text)
             if now < self._deadline and any(c.isalpha() for c in text):
                 self.timeout.reschedule(None)
@@ -2043,9 +2051,12 @@ class _FaceTimeGreeting:
 
     async def wait(self) -> bool:
         await self._ready.wait()
-        if self._closed or self._spoke_at is None:
+        if self._closed:
             return False
-        logger.info("FaceTime caller spoke after %.2f s", self._spoke_at - self._joined_at)
+        if self._spoke_at is None:
+            logger.info("FaceTime bridge heard caller speech; greeting at join")
+        else:
+            logger.info("FaceTime caller spoke after %.2f s", self._spoke_at - self._joined_at)
         return True
 
 
@@ -2055,7 +2066,7 @@ class _FaceTimeListening:
     async def stt_node(
         self, audio: AsyncIterable[rtc.AudioFrame], model_settings: ModelSettings,
     ) -> AsyncIterator[stt.SpeechEvent]:
-        # Neither VAD nor pre-opening transcripts can reach turn generation.
+        # Keep pre-opening transcripts out of both preemptive and committed turns.
         async with aclosing(Agent.default.stt_node(self, audio, model_settings)) as events:
             async for event in events:
                 if self.greeting.forward(event):
@@ -2089,7 +2100,7 @@ async def _run_guest_session(
     session = AgentSession(
         stt=deepgram.STT(), llm=build_llm(cfg), tts=tts_instance,
         vad=_vad_for(ctx),
-        turn_handling=_turn_handling_options(cfg, facetime=greeting is not None),
+        turn_handling=_turn_handling_options(cfg),
     )
     agent = (_FaceTimeGuestAgent if greeting else Agent)(instructions=_guest_instructions())
     if greeting is not None:
@@ -2843,8 +2854,15 @@ async def _run_connected_call(
         ctx.room.name, call_cfg is not cfg, original_voice_id,
     )
     cfg = call_cfg
-    if facetime_room:
+    if greeting is not None:
         caller_allowed, caller, verified = facetime_caller_route(caller_raw, cfg, allowed_callers)
+        # A valid bridge can report that it already heard the opener off-room.
+        # This is only a timing hint; the trust checks below still run.
+        if caller:
+            if participant_attrs.get("facetime.heard") == "speech":
+                greeting.use_bridge_speech()
+            else:
+                logger.info("FaceTime greeting held until caller speech")
     else:
         caller = _normalize_caller(caller_raw)
 
@@ -2971,7 +2989,7 @@ async def _run_connected_call(
         llm=build_llm(cfg),
         tts=tts_instance,
         vad=_vad_for(ctx),
-        turn_handling=_turn_handling_options(cfg, semantic=True, facetime=facetime_room),
+        turn_handling=_turn_handling_options(cfg, semantic=True),
     )
 
     @session.on("conversation_item_added")

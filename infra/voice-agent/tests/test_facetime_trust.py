@@ -150,6 +150,7 @@ def test_entrypoint_facetime_audience(monkeypatch, tmp_path, caplog, reason):
         attrs_for_call = attrs(caller=JOEL_NUMBER)
     elif reason == "tampered":
         attrs_for_call["facetime.caller"] = "someone-else@example.com"
+        attrs_for_call["facetime.heard"] = "speech"
     elif reason == "invalid-handle":
         attrs_for_call = attrs(caller="Private Name 5555550142")
     elif reason == "inbound-guest":
@@ -370,6 +371,7 @@ def test_entrypoint_facetime_audience(monkeypatch, tmp_path, caplog, reason):
         }.get(reason, ["list", "start"])
         if reason in ("tampered", "invalid-handle"):
             assert shutdown_reasons == ["invalid FaceTime caller"]
+            assert "FaceTime bridge heard caller speech" not in caplog.text
         if reason == "permissions-failed":
             assert not m.FACETIME_TRUST_STATE.exists()
         if reason == "phone-not-configured":
