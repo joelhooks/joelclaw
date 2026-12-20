@@ -154,7 +154,8 @@ def test_greeting(monkeypatch, caplog, tmp_path, path, heard, opens, opener, end
                 greeting.set()
                 return SimpleNamespace(wait_for_playout=AsyncMock())
 
-            def generate_reply(self, *, user_input):
+            def generate_reply(self, *, user_input, allow_interruptions=True):
+                assert allow_interruptions is not face
                 spoken.append(("generate", user_input))
                 greeting.set()
 

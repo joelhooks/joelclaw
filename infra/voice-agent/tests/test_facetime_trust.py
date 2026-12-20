@@ -324,8 +324,8 @@ def test_entrypoint_facetime_audience(monkeypatch, tmp_path, caplog, reason):
                 for handler in self.handlers["close"]:
                     handler(None)
 
-        def generate_reply(self, *, user_input):
-            assert full_session
+        def generate_reply(self, *, user_input, allow_interruptions):
+            assert full_session and allow_interruptions is False
 
         def interrupt(self, *, force):
             assert force is True

@@ -2,6 +2,8 @@
 
 import asyncio
 import time
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from livekit.agents import llm, stt, tts, vad
@@ -92,10 +94,12 @@ class _SilentSink(io.AudioOutput):
     def __init__(self):
         super().__init__(label="test", capabilities=io.AudioOutputCapabilities(pause=False))
         self.duration = 0.0
+        self.first_audio = asyncio.Event()
 
     async def capture_frame(self, frame):
         await super().capture_frame(frame)
         self.duration += frame.duration
+        self.first_audio.set()
 
     def flush(self):
         super().flush()
@@ -125,20 +129,30 @@ def test_real_agent_session_greets_once_and_answers_next_turn(monkeypatch, late_
         session = m.AgentSession(
             stt=recognizer, vad=detector, llm=model, tts=voice, turn_handling=options,
         )
-        session.output.audio = _SilentSink()
+        session.output.audio = sink = _SilentSink()
         states = asyncio.Queue()
         replies = asyncio.Queue()
+        gate = m._FaceTimeGreeting({"facetime": {"listen_timeout_s": 2}})
+        ctx = SimpleNamespace(room=SimpleNamespace(name="facetime-test"), shutdown=Mock())
+        start = session.start
+
+        async def start_without_room(*, agent, **_):
+            await start(agent=agent, record=False)
+
+        monkeypatch.setattr(session, "start", start_without_room)
+        monkeypatch.setattr(m, "AgentSession", Mock(return_value=session))
+        for name in ("build_tts", "build_llm", "_vad_for", "call_tracker", "_save_guest_transcript"):
+            monkeypatch.setattr(m, name, Mock())
+        monkeypatch.setattr(m.deepgram, "STT", Mock())
 
         @session.on("conversation_item_added")
         def on_message(event):
-            if event.item.role == "assistant":
+            if isinstance(event.item, llm.ChatMessage) and event.item.role == "assistant":
                 replies.put_nowait(event.item.text_content)
 
         session.on("user_state_changed", lambda event: states.put_nowait(event.new_state))
-        agent = m._FaceTimeGuestAgent(instructions="Be brief.")
-        agent.greeting = gate = m._FaceTimeGreeting({"facetime": {"listen_timeout_s": 2}})
-        session.on("close", gate.on_close)
-        prompt = "Greet the caller in one short sentence."
+        handles = []
+        session.on("speech_created", lambda event: handles.append(event.speech_handle))
 
         async def vad_event(kind, expected_state):
             detector.detector.send(kind)
@@ -146,44 +160,54 @@ def test_real_agent_session_greets_once_and_answers_next_turn(monkeypatch, late_
                 while await states.get() != expected_state:
                     pass
 
-        try:
+        async def call_guest():
             async with gate.timeout:
-                await session.start(agent=agent, record=False)
-                await asyncio.wait_for(recognizer.ready.wait(), 0.5)
-                stream = recognizer.recognizer
-                await vad_event(vad.VADEventType.START_OF_SPEECH, "speaking")
-                stream.send(stt.SpeechEventType.FINAL_TRANSCRIPT, "?!")
-                await vad_event(vad.VADEventType.END_OF_SPEECH, "listening")
-                await asyncio.sleep(2 * min_delay)
-                assert model.requests == voice.requests == []
+                await m._run_guest_session(ctx, {}, m.FACETIME_GUEST_CALLER, greeting=gate)
 
-                await vad_event(vad.VADEventType.START_OF_SPEECH, "speaking")
-                stream.send(stt.SpeechEventType.INTERIM_TRANSCRIPT, "Hello?")
-                assert await gate.wait()
-                assert model.requests == voice.requests == []
-                handle = session.generate_reply(user_input=prompt)
-                gate.opener_queued = True
-                if late_final:
-                    await asyncio.sleep(soft_cap)
-                stream.send(stt.SpeechEventType.FINAL_TRANSCRIPT, "Hello?")
-                if not late_final:
-                    stream.send(stt.SpeechEventType.END_OF_SPEECH)
-                await vad_event(vad.VADEventType.END_OF_SPEECH, "listening")
-                await asyncio.wait_for(handle.wait_for_playout(), 1)
-                assert await asyncio.wait_for(replies.get(), 1) == "Hello there."
-                await asyncio.sleep(2 * min_delay)
-                assert replies.empty()
-                assert len(model.requests) == 1 and prompt in model.requests[0]
-                assert voice.requests == ["Hello there."]
+        call = asyncio.create_task(call_guest())
+        try:
+            await asyncio.wait_for(recognizer.ready.wait(), 0.5)
+            stream = recognizer.recognizer
+            await vad_event(vad.VADEventType.START_OF_SPEECH, "speaking")
+            stream.send(stt.SpeechEventType.FINAL_TRANSCRIPT, "?!")
+            await vad_event(vad.VADEventType.END_OF_SPEECH, "listening")
+            await asyncio.sleep(2 * min_delay)
+            assert model.requests == voice.requests == []
 
-                await vad_event(vad.VADEventType.START_OF_SPEECH, "speaking")
-                question = "What is next?"
-                stream.send(stt.SpeechEventType.FINAL_TRANSCRIPT, question)
-                await vad_event(vad.VADEventType.END_OF_SPEECH, "listening")
-                assert await asyncio.wait_for(replies.get(), 1) == "Hello there."
-                assert len(model.requests) == 2 and question in model.requests[1]
-                assert voice.requests == ["Hello there.", "Hello there."]
+            await vad_event(vad.VADEventType.START_OF_SPEECH, "speaking")
+            stream.send(stt.SpeechEventType.INTERIM_TRANSCRIPT, "Hello?")
+            # No STT final, endpoint, or VAD silence: require already audible output.
+            await asyncio.wait_for(sink.first_audio.wait(), 0.5)
+            assert session.user_state == "speaking"
+            assert len(handles) == 1 and not handles[0].allow_interruptions
+            if late_final:
+                await asyncio.sleep(soft_cap)
+            stream.send(stt.SpeechEventType.FINAL_TRANSCRIPT, "Hello?")
+            if not late_final:
+                stream.send(stt.SpeechEventType.END_OF_SPEECH)
+            await vad_event(vad.VADEventType.END_OF_SPEECH, "listening")
+            await asyncio.wait_for(handles[0].wait_for_playout(), 1)
+            assert await asyncio.wait_for(replies.get(), 1) == "Hello there."
+            await asyncio.sleep(2 * min_delay)
+            assert replies.empty()
+            assert len(model.requests) == 1
+            assert any("Ask who's calling" in piece for piece in model.requests[0])
+            assert voice.requests == ["Hello there."]
+
+            await vad_event(vad.VADEventType.START_OF_SPEECH, "speaking")
+            question = "What is next?"
+            stream.send(stt.SpeechEventType.FINAL_TRANSCRIPT, question)
+            await vad_event(vad.VADEventType.END_OF_SPEECH, "listening")
+            assert await asyncio.wait_for(replies.get(), 1) == "Hello there."
+            assert len(model.requests) == 2 and question in model.requests[1]
+            assert len(handles) == 2 and handles[1].allow_interruptions
+            assert voice.requests == ["Hello there.", "Hello there."]
         finally:
             await session.aclose()
+            if not call.done():
+                call.cancel()
+            (result,) = await asyncio.gather(call, return_exceptions=True)
+            if isinstance(result, Exception):
+                raise result
 
     asyncio.run(run())

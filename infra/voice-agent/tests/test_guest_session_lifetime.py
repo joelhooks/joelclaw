@@ -23,7 +23,8 @@ def test_guest_entrypoint_returns_when_session_closes(monkeypatch, during_goodby
                 return handler
             return register
 
-        def generate_reply(*, user_input):
+        def generate_reply(*, user_input, allow_interruptions=True):
+            assert allow_interruptions is (not facetime or bool(replies))
             replies.append(user_input)
             if len(replies) == reply_count:
                 ready.set()

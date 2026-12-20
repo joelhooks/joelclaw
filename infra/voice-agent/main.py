@@ -2081,6 +2081,12 @@ class _FaceTimeGreeting:
             logger.info("FaceTime caller spoke after %.2f s", self._spoke_at - self._joined_at)
         return True
 
+    def queue_opener(self, session: AgentSession, prompt: str) -> None:
+        # The caller's first utterance is already being drained by forward().
+        # Don't make this one reply also wait for LiveKit's VAD silence.
+        session.generate_reply(user_input=prompt, allow_interruptions=False)
+        self.opener_queued = True
+
 
 class _FaceTimeListening:
     greeting: _FaceTimeGreeting
@@ -2146,12 +2152,14 @@ async def _run_guest_session(
         call_tracker.track_session_end(ctx.room.name, "disconnect")
         _save_guest_transcript(session, ctx.room.name, caller)
 
-    session.generate_reply(
-        user_input="A caller just connected. Greet them: you're ShitRat, Joel's rat — "
+    prompt = (
+        "A caller just connected. Greet them: you're ShitRat, Joel's rat — "
         "Joel's not on this line. Ask who's calling and have a friendly chat."
     )
     if greeting is not None:
-        greeting.opener_queued = True
+        greeting.queue_opener(session, prompt)
+    else:
+        session.generate_reply(user_input=prompt)
     # End the entrypoint with the session instead of waiting out the call cap
     # after hang-up. LiveKit waits for the entrypoint before job teardown.
     try:
@@ -3292,9 +3300,10 @@ async def _run_connected_call(
             f"or ask any question that would need your tools to answer. Joel sets the "
             f"direction; you wait for it."
         )
-    session.generate_reply(user_input=context_prompt)
     if greeting is not None:
-        greeting.opener_queued = True
+        greeting.queue_opener(session, context_prompt)
+    else:
+        session.generate_reply(user_input=context_prompt)
 
     # Inject the slow probes (recall, calendar, alerts) once they land — the
     # conversation gets them from turn two onward without the greeting paying.
