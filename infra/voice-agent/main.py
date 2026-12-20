@@ -3121,9 +3121,13 @@ async def _run_connected_call(
     call_tracker.track_session_start(ctx.room.name, "private", caller)
     heartbeat_task = call_tracker.start_heartbeat(ctx.room.name)
 
+    call_closed = False
+
     # Save transcript when session ends
     @session.on("close")
     def on_close(*args, **kwargs):
+        nonlocal call_closed
+        call_closed = True
         heartbeat_task.cancel()
         call_tracker.track_session_end(ctx.room.name, "disconnect")
         transcript_path = _save_call_transcript(session, ctx.room.name, agent.transcript_path)
@@ -3259,14 +3263,16 @@ async def _run_connected_call(
             return
         try:
             slow = await asyncio.wait_for(asyncio.shield(slow_context_task), timeout=15)
-            if slow:
-                chat_ctx = agent.chat_ctx.copy()
-                chat_ctx.add_message(
-                    role="system",
-                    content=f"Background context (loaded just after the greeting):\n\n{slow}",
-                )
-                await agent.update_chat_ctx(chat_ctx)
-                logger.info("Slow context injected: %d chars", len(slow))
+            # A guard can stop the call before the SDK emits its close event.
+            if not slow or call_closed or (audience is not None and audience.stopped.is_set()):
+                return
+            chat_ctx = agent.chat_ctx.copy()
+            chat_ctx.add_message(
+                role="system",
+                content=f"Background context (loaded just after the greeting):\n\n{slow}",
+            )
+            await agent.update_chat_ctx(chat_ctx)
+            logger.info("Slow context injected: %d chars", len(slow))
         except Exception as e:
             logger.warning("Slow context injection skipped: %s", e)
 

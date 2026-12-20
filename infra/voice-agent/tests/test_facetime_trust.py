@@ -144,12 +144,14 @@ class _ReachedSession(Exception):
     "reason", ["trusted", "phone-configured", "phone-not-configured", "permissions-failed",
                "server-extra", "local-extra", "server-replacement", "local-replacement", "roster-error",
                "room-reused", "tampered", "invalid-handle", "inbound-guest", "startup-join", "listening-join",
-               "post-start-join", "replacement-join", "normal-hang-up", "join-back-close-failed", "close-failed"],
+               "post-start-join", "replacement-join", "normal-hang-up", "join-back-close-failed",
+               "session-close", "close-failed"],
 )
 def test_entrypoint_facetime_audience(monkeypatch, tmp_path, caplog, reason):
     late_publish = reason in ("post-start-join", "close-failed")
     normal_hangup = reason in ("normal-hang-up", "join-back-close-failed")
-    full_session = reason == "replacement-join" or normal_hangup
+    late_context = reason in ("replacement-join", "session-close")
+    full_session = late_context or normal_hangup
     expected_trust = late_publish or full_session or reason in ("trusted", "phone-configured", "listening-join")
     events = []
     watchers = {}
@@ -229,6 +231,8 @@ def test_entrypoint_facetime_audience(monkeypatch, tmp_path, caplog, reason):
     publish_task = None
     close_started = asyncio.Event()
     allow_close = asyncio.Event()
+    probe_started = asyncio.Event()
+    release_probe = asyncio.Event()
     session_started = asyncio.Event()
     close_task = None
     session = None
@@ -313,7 +317,8 @@ def test_entrypoint_facetime_audience(monkeypatch, tmp_path, caplog, reason):
                         raise RuntimeError("test close failure")
                 else:
                     await asyncio.sleep(0)
-                    assert track.muted
+                    if reason != "session-close":
+                        assert track.muted
                 self.closed = True
                 events.append("closed")
                 for handler in self.handlers["close"]:
@@ -327,12 +332,15 @@ def test_entrypoint_facetime_audience(monkeypatch, tmp_path, caplog, reason):
             assert self.input_enabled is False and self.output_enabled is False
             events.append("interrupt")
 
+    update_chat_ctx = AsyncMock()
+
     class FakeAgent:
         tools = []
         actions = []
 
         def __init__(self, *_, **__):
-            pass
+            self.chat_ctx = Mock()
+            self.update_chat_ctx = update_chat_ctx
 
         async def update_tools(self, _):
             pass
@@ -353,6 +361,17 @@ def test_entrypoint_facetime_audience(monkeypatch, tmp_path, caplog, reason):
     slow_probe = Mock(return_value="")
     monkeypatch.setattr(m, "_gather_context_fast", lambda _: "")
     monkeypatch.setattr(m, "_gather_context_slow", slow_probe)
+    if late_context:
+        to_thread = asyncio.to_thread
+
+        async def delay_probe(func, *args, **kwargs):
+            if func is slow_probe:
+                probe_started.set()
+                await release_probe.wait()
+                return "private slow context"
+            return await to_thread(func, *args, **kwargs)
+
+        monkeypatch.setattr(m.asyncio, "to_thread", delay_probe)
     monkeypatch.setattr(m, "FACETIME_TRUST_STATE", tmp_path / "facetime-trusted.json")
     monkeypatch.setattr(m, "load_config", lambda: cfg)
     monkeypatch.setenv("JOEL_PHONE_NUMBER", JOEL_NUMBER)
@@ -400,6 +419,15 @@ def test_entrypoint_facetime_audience(monkeypatch, tmp_path, caplog, reason):
             assert caplog.text.count("FaceTime trusted: room=") == 1
             masked_caller = "…0142" if reason == "phone-configured" else "e:j…@example.com"
             assert f"caller={masked_caller}" in caplog.text
+            if late_context:
+                await asyncio.wait_for(probe_started.wait(), 1)
+            if reason == "session-close":
+                allow_close.set()
+                await session.aclose()
+                release_probe.set()
+                await asyncio.wait_for(session._joelclaw_inject_task, 1)
+                update_chat_ctx.assert_not_awaited()
+                return
             watchers["participant_connected"](bridge)
             watchers["participant_disconnected"](extra)
             assert shutdown_reasons == []
@@ -409,6 +437,12 @@ def test_entrypoint_facetime_audience(monkeypatch, tmp_path, caplog, reason):
                 watchers["participant_disconnected"](bridge)
                 await asyncio.wait_for(close_started.wait(), 1)
                 assert len(shutdown_callbacks) == 2
+                if late_context:
+                    # Revoke has run, but the SDK close event is still blocked.
+                    release_probe.set()
+                    await asyncio.wait_for(session._joelclaw_inject_task, 1)
+                    save_transcript.assert_not_called()
+                    update_chat_ctx.assert_not_awaited()
                 if reason == "join-back-close-failed":
                     # The first close saved the transcript. A retry failure must
                     # not discard the join-back that is already ready to send.
@@ -452,7 +486,11 @@ def test_entrypoint_facetime_audience(monkeypatch, tmp_path, caplog, reason):
     if reason in ("tampered", "invalid-handle"):
         assert shutdown_callbacks == []
 
-    if expected_trust or reason == "startup-join":
+    if reason == "session-close":
+        assert events == ["list", "restrict", "start", "closed"]
+        assert shutdown_reasons == []
+        save_transcript.assert_called_once()
+    elif expected_trust or reason == "startup-join":
         tail = {
             "startup-join": ["revoke", "interrupt", "shutdown", "mute", "closed", "mute"],
             "post-start-join": ["revoke", "interrupt", "shutdown", "published", "closed", "mute"],
