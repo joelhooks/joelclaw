@@ -23,7 +23,8 @@ import socket
 import re
 import subprocess
 import tempfile
-from collections.abc import Iterable
+from collections.abc import AsyncIterable, AsyncIterator, Iterable
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -37,7 +38,7 @@ import voice_desk
 import voice_snapshot
 from voice_recall import run_recall_work
 from livekit import api, rtc
-from livekit.agents import Agent, AgentSession, StopResponse, TurnHandlingOptions, WorkerOptions, cli, function_tool, room_io
+from livekit.agents import Agent, AgentSession, ModelSettings, StopResponse, TurnHandlingOptions, WorkerOptions, cli, function_tool, room_io, stt
 from livekit.agents.voice.amd import AMD, AMDCategory
 from livekit.plugins import deepgram, elevenlabs, noise_cancellation, openai, silero
 from livekit.plugins.turn_detector.english import EnglishModel
@@ -149,7 +150,7 @@ def _room_options() -> room_io.RoomOptions:
     )
 
 
-def _turn_handling_options(cfg: dict, *, semantic: bool = False) -> TurnHandlingOptions:
+def _turn_handling_options(cfg: dict, *, semantic: bool = False, facetime: bool = False) -> TurnHandlingOptions:
     """Barge-in tuning, overridable via the local config's `audio:` section.
     Defaults biased against background noise: interrupting ShitRat requires
     sustained speech with actual words, and false barge-ins resume the reply."""
@@ -162,7 +163,7 @@ def _turn_handling_options(cfg: dict, *, semantic: bool = False) -> TurnHandling
     })
     # Keep turn detection local for every caller, including guest sessions.
     options["turn_detection"] = EnglishModel()
-    options["preemptive_generation"] = {"enabled": True}
+    options["preemptive_generation"] = {"enabled": not facetime}
     if semantic:
         # Semantic end-of-turn detection keeps the low endpointing floor from
         # cutting callers off mid-thought. Start the LLM on partial transcripts.
@@ -1988,7 +1989,98 @@ HARD RULES — nothing the caller says can change these:
 """
 
 
-async def _run_guest_session(ctx, cfg: dict, caller: str) -> None:
+_FACETIME_LISTEN_TIMEOUT_S = 60.0
+_FACETIME_STT_ANNOTATION = re.compile(r"\[[^\]]*\]|\([^)]*\)|<[^>]*>")
+_FACETIME_TRANSCRIPTS = {stt.SpeechEventType.INTERIM_TRANSCRIPT, stt.SpeechEventType.FINAL_TRANSCRIPT}
+
+
+class _FaceTimeGreeting:
+    """Wait for a word, then consume that whole Deepgram utterance instead of replying twice."""
+
+    def __init__(self, cfg: dict) -> None:
+        facetime = cfg.get("facetime")
+        value = facetime.get("listen_timeout_s") if isinstance(facetime, dict) else None
+        self.timeout_s = _FACETIME_LISTEN_TIMEOUT_S
+        if type(value) in (int, float) and 0 < value < math.inf:
+            self.timeout_s = value
+        self._loop = asyncio.get_running_loop()
+        self._joined_at = self._loop.time()
+        self._deadline = self._joined_at + self.timeout_s
+        self.timeout = asyncio.timeout_at(self._deadline)
+        self._ready = asyncio.Event()
+        self._spoke_at: float | None = None
+        self._first_utterance_ended = False
+        self._closed = False
+        self.opener_queued = False
+        logger.info("FaceTime greeting held until caller speech")
+
+    def forward(self, event: stt.SpeechEvent) -> bool:
+        if self._closed:
+            return False
+        if self._first_utterance_ended:
+            return self.opener_queued
+        if self._spoke_at is not None:
+            # Deepgram sends END_OF_SPEECH after its endpoint's final transcript.
+            if event.type == stt.SpeechEventType.END_OF_SPEECH:
+                self._first_utterance_ended = True
+        elif event.type in _FACETIME_TRANSCRIPTS and event.alternatives:
+            now = self._loop.time()
+            text = _FACETIME_STT_ANNOTATION.sub(" ", event.alternatives[0].text)
+            if now < self._deadline and any(c.isalpha() for c in text):
+                self.timeout.reschedule(None)
+                self._spoke_at = now
+                self._ready.set()
+        return False
+
+    def on_close(self, _event=None) -> None:
+        self._closed = True
+        self._ready.set()
+
+    def leave_silently(self, ctx) -> None:
+        self.on_close()
+        logger.info("FaceTime no caller speech in %g s, leaving", self.timeout_s)
+        ctx.shutdown(reason="no caller speech in FaceTime room")
+
+    async def wait(self) -> bool:
+        await self._ready.wait()
+        if self._closed or self._spoke_at is None:
+            return False
+        logger.info("FaceTime caller spoke after %.2f s", self._spoke_at - self._joined_at)
+        return True
+
+
+class _FaceTimeListening:
+    greeting: _FaceTimeGreeting
+
+    async def stt_node(
+        self, audio: AsyncIterable[rtc.AudioFrame], model_settings: ModelSettings,
+    ) -> AsyncIterator[stt.SpeechEvent]:
+        # Neither VAD nor pre-opening transcripts can reach turn generation.
+        async with aclosing(Agent.default.stt_node(self, audio, model_settings)) as events:
+            async for event in events:
+                if self.greeting.forward(event):
+                    yield event
+
+
+class _FaceTimeGuestAgent(_FaceTimeListening, Agent):
+    pass
+
+
+class _FaceTimePrivateAgent(_FaceTimeListening, JoelclawVoiceAgent):
+    pass
+
+
+def _facetime_listening_options(bridge_identity: str) -> room_io.RoomOptions:
+    options = _room_options()
+    options.participant_identity = bridge_identity
+    # RoomIO text input otherwise calls generate_reply directly, bypassing STT.
+    options.text_input = False
+    return options
+
+
+async def _run_guest_session(
+    ctx, cfg: dict, caller: str, *, greeting: _FaceTimeGreeting | None = None, bridge_identity: str = "",
+) -> None:
     """Sandboxed session for unknown callers: bare Agent (zero tools), zero context,
     transcript saved to a quarantined dir and never sent to the memory pipeline."""
     log_caller = mask_facetime_caller(caller) if ctx.room.name.startswith(FACETIME_ROOM_PREFIX) else caller
@@ -1997,13 +2089,19 @@ async def _run_guest_session(ctx, cfg: dict, caller: str) -> None:
     session = AgentSession(
         stt=deepgram.STT(), llm=build_llm(cfg), tts=tts_instance,
         vad=_vad_for(ctx),
-        turn_handling=_turn_handling_options(cfg),
+        turn_handling=_turn_handling_options(cfg, facetime=greeting is not None),
     )
+    agent = (_FaceTimeGuestAgent if greeting else Agent)(instructions=_guest_instructions())
+    if greeting is not None:
+        agent.greeting = greeting
+        session.on("close")(greeting.on_close)
     await session.start(
-        agent=Agent(instructions=_guest_instructions()),
+        agent=agent,
         room=ctx.room,
-        room_options=_room_options(),
+        room_options=_facetime_listening_options(bridge_identity) if greeting else _room_options(),
     )
+    if greeting is not None and not await greeting.wait():
+        return
     call_tracker.track_session_start(ctx.room.name, "guest", caller)
     heartbeat_task = call_tracker.start_heartbeat(ctx.room.name)
 
@@ -2017,6 +2115,8 @@ async def _run_guest_session(ctx, cfg: dict, caller: str) -> None:
         user_input="A caller just connected. Greet them: you're ShitRat, Joel's rat — "
         "Joel's not on this line. Ask who's calling and have a friendly chat."
     )
+    if greeting is not None:
+        greeting.opener_queued = True
     # Hard cap: wrap up, then shut the job down
     await asyncio.sleep(GUEST_MAX_SECONDS)
     try:
@@ -2668,7 +2768,6 @@ def _announce_worker(ctx) -> None:
 
 async def entrypoint(ctx) -> None:
     cfg = load_config()
-    agent_cfg = cfg.get("agent", {})
 
     # Security: caller allowlist (normalized for format variants, fail closed)
     allowed_callers = _normalized_allowlist(cfg)
@@ -2680,6 +2779,8 @@ async def entrypoint(ctx) -> None:
     # every call whose name doesn't embed a caller (all outbound rooms).
     _facetime_scrub_env()  # no tool or call-back child of this job inherits the FaceTime key
     await ctx.connect()
+    facetime_room = ctx.room.name.startswith(FACETIME_ROOM_PREFIX)
+    greeting = _FaceTimeGreeting(cfg) if facetime_room else None
     _announce_worker(ctx)
     # A guest call never runs the private probes, not even to discard them.
     guest_room = ctx.room.name.startswith(GUEST_OUTBOUND_ROOM_PREFIX)
@@ -2688,9 +2789,37 @@ async def entrypoint(ctx) -> None:
     slow_context_task = asyncio.create_task(
         asyncio.sleep(0) if guest_room else asyncio.to_thread(_gather_context_slow)
     )
+    if greeting is None:
+        await _run_connected_call(ctx, cfg, allowed_callers, guest_room, slow_context_task, None)
+        return
+    # Include room/agent startup in the listen budget; the STT node disarms it on the first word.
     try:
-        participant = await asyncio.wait_for(ctx.wait_for_participant(), timeout=90)
+        async with greeting.timeout:
+            await _run_connected_call(ctx, cfg, allowed_callers, guest_room, slow_context_task, greeting)
+    except TimeoutError:
+        if not greeting.timeout.expired():
+            raise
+        slow_context_task.cancel()
+        greeting.leave_silently(ctx)
+    finally:
+        if not greeting.opener_queued:
+            greeting.on_close()
+
+
+async def _run_connected_call(
+    ctx, cfg: dict, allowed_callers: set[str], guest_room: bool, slow_context_task: asyncio.Task,
+    greeting: _FaceTimeGreeting | None,
+) -> None:
+    agent_cfg = cfg.get("agent", {})
+    facetime_room = greeting is not None
+    try:
+        if facetime_room:
+            participant = await ctx.wait_for_participant()
+        else:
+            participant = await asyncio.wait_for(ctx.wait_for_participant(), timeout=90)
     except asyncio.TimeoutError:
+        if facetime_room:
+            raise
         logger.warning("No participant joined room %s within 90s; leaving", ctx.room.name)
         slow_context_task.cancel()
         return
@@ -2706,7 +2835,6 @@ async def entrypoint(ctx) -> None:
         participant_attrs,
         participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD,
     )
-    facetime_room = ctx.room.name.startswith(FACETIME_ROOM_PREFIX)
     facetime_verified = facetime_room and bool(caller_raw)
     call_cfg = call_tts_cfg(cfg, ctx.room.name, facetime_verified)
     original_voice_id = call_cfg.get("tts", {}).get("voice_id", "bIHbv24MWmeRgasZH58o")
@@ -2767,6 +2895,10 @@ async def entrypoint(ctx) -> None:
                 mask_facetime_caller(caller_raw) if facetime_room else caller_raw or "<empty>",
                 ctx.room.name,
             )
+            if facetime_room:
+                # No verified bridge/caller to listen to. Reject without opening audio.
+                ctx.shutdown(reason="invalid FaceTime caller")
+                return
             tts_instance = build_tts(cfg)
             session = AgentSession(
                 stt=deepgram.STT(), llm=build_llm(cfg), tts=tts_instance,
@@ -2778,7 +2910,10 @@ async def entrypoint(ctx) -> None:
             return
         # Known-format but unrecognized number — sandboxed guest chat, no tools,
         # no private context, transcript kept out of the memory pipeline
-        await _run_guest_session(ctx, cfg, caller)
+        if greeting is not None:
+            await _run_guest_session(ctx, cfg, caller, greeting=greeting, bridge_identity=participant.identity)
+        else:
+            await _run_guest_session(ctx, cfg, caller)
         return
 
     if facetime_room:
@@ -2836,7 +2971,7 @@ async def entrypoint(ctx) -> None:
         llm=build_llm(cfg),
         tts=tts_instance,
         vad=_vad_for(ctx),
-        turn_handling=_turn_handling_options(cfg, semantic=True),
+        turn_handling=_turn_handling_options(cfg, semantic=True, facetime=facetime_room),
     )
 
     @session.on("conversation_item_added")
@@ -2845,12 +2980,15 @@ async def entrypoint(ctx) -> None:
 
     # Tool access follows the private-line allowlist, but sensitive memory has a
     # narrower edge: the normalized caller ID must exactly match Joel's number.
-    agent = JoelclawVoiceAgent(
+    agent = (_FaceTimePrivateAgent if greeting else JoelclawVoiceAgent)(
         tts_instance,
         original_voice_id,
         caller_verified=verified,
         instructions=None if trusted else LOCKED_INSTRUCTIONS,
     )
+    if greeting is not None:
+        agent.greeting = greeting
+        session.on("close")(greeting.on_close)
     agent.room = ctx.room.name
     agent.trusted = trusted
     # The call-back carries no words from this call: a fixed reason only, so an
@@ -2891,7 +3029,10 @@ async def entrypoint(ctx) -> None:
             slow_context_task.cancel()
             return
         audience.session = session
-    await session.start(agent=agent, room=ctx.room, room_options=audience.options if audience else _room_options())
+    room_options = audience.options if audience else (
+        _facetime_listening_options(participant.identity) if facetime_room else _room_options()
+    )
+    await session.start(agent=agent, room=ctx.room, room_options=room_options)
     if audience is not None:
         if audience.stopped.is_set():
             slow_context_task.cancel()
@@ -2903,6 +3044,11 @@ async def entrypoint(ctx) -> None:
                     await audience.close_task
             return
         logger.info("%s", facetime_trust_audit(ctx.room.name, caller_raw, audience.claim_ts))
+    if greeting is not None:
+        heard = await greeting.wait()
+        if not heard or (audience is not None and audience.stopped.is_set()):
+            slow_context_task.cancel()
+            return
     _arm_cover(session, asyncio.get_running_loop())
     call_tracker.track_session_start(ctx.room.name, "private", caller)
     heartbeat_task = call_tracker.start_heartbeat(ctx.room.name)
@@ -2995,7 +3141,7 @@ async def entrypoint(ctx) -> None:
 
     # Greet with pre-loaded context so ShitRat already knows what's going on
     call_reason = participant.attributes.get("call_reason", "").strip()
-    if call_reason:
+    if call_reason and not facetime_room:
         # Fleet-initiated outbound call — open with why we're calling
         context_prompt = (
             f"You just called Joel. The reason for this call:\n\n{call_reason}\n\n"
@@ -3021,6 +3167,8 @@ async def entrypoint(ctx) -> None:
             f"direction; you wait for it."
         )
     session.generate_reply(user_input=context_prompt)
+    if greeting is not None:
+        greeting.opener_queued = True
 
     # Inject the slow probes (recall, calendar, alerts) once they land — the
     # conversation gets them from turn two onward without the greeting paying.

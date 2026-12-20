@@ -18,6 +18,8 @@ tts:
 facetime:
   # Opt in to private FaceTime calls per email address or phone number in local config only.
   joel_handles: []
+  # Leave silently if Deepgram has not heard a word this many seconds after joining.
+  listen_timeout_s: 60
   tts:
     # ShitRat's voice for verified FaceTime calls. Unset falls back to tts.voice_id.
     voice_id: "DYkrAHD8iwork3YSUBbs"
