@@ -123,7 +123,10 @@ class GuestSessionTest(unittest.TestCase):
         amd = MagicMock()
         amd.return_value.__aenter__ = AsyncMock(return_value=detector)
         amd.return_value.__aexit__ = AsyncMock(return_value=False)
-        ctx = SimpleNamespace(room=SimpleNamespace(name=ROOM), delete_room=AsyncMock(), shutdown=MagicMock())
+        ctx = SimpleNamespace(
+            room=SimpleNamespace(name=ROOM, on=MagicMock(), off=MagicMock()),
+            delete_room=AsyncMock(), shutdown=MagicMock(),
+        )
         with patch.object(main, "AgentSession", return_value=session), \
              patch.object(main, "AMD", amd), \
              patch.multiple(main, build_tts=MagicMock(), build_llm=MagicMock(), _vad_for=MagicMock(),

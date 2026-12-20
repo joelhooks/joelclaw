@@ -2737,26 +2737,53 @@ async def _run_guest_outbound_session(ctx, cfg: dict, spec: dict) -> None:
         instructions=_guest_outbound_instructions(spec["name"], spec["brief"], _guest_public_context())
     )
 
+    ended = asyncio.Event()
+    amd_note: dict = {}
+
     def _hang_up() -> None:
+        if ended.is_set():
+            return
         task = asyncio.ensure_future(ctx.delete_room())
         task.add_done_callback(lambda t: t.cancelled() or (t.exception() and logger.info("Guest hang-up: %s", t.exception())))
 
-    agent.hang_up = _hang_up
-    await session.start(agent=agent, room=ctx.room, room_options=_room_options())
-    who = f"outbound guest {spec['name']}"
-    call_tracker.track_session_start(ctx.room.name, "guest-outbound", who)
-    heartbeat_task = call_tracker.start_heartbeat(ctx.room.name)
-    closed = asyncio.Event()
+    def on_room_disconnected(*_args):
+        ended.set()
 
-    amd_note: dict = {}
+    # Room deletion can start job teardown before AgentSession emits close.
+    # Let either event end the call flow; save the transcript only on session close.
+    ctx.room.on("disconnected", on_room_disconnected)
+    try:
+        agent.hang_up = _hang_up
+        await session.start(agent=agent, room=ctx.room, room_options=_room_options())
+        who = f"outbound guest {spec['name']}"
+        call_tracker.track_session_start(ctx.room.name, "guest-outbound", who)
+        heartbeat_task = call_tracker.start_heartbeat(ctx.room.name)
 
-    @session.on("close")
-    def on_close(*args, **kwargs):
-        closed.set()
-        heartbeat_task.cancel()
-        call_tracker.track_session_end(ctx.room.name, "disconnect")
-        _save_guest_transcript(session, ctx.room.name, who, amd_note)
+        @session.on("close")
+        def on_close(*_args):
+            ended.set()
+            heartbeat_task.cancel()
+            call_tracker.track_session_end(ctx.room.name, "disconnect")
+            _save_guest_transcript(session, ctx.room.name, who, amd_note)
 
+        if ended.is_set():
+            return
+        flow = asyncio.create_task(_run_guest_outbound_flow(ctx, session, agent, spec, amd_note, ended))
+        disconnect = asyncio.create_task(ended.wait())
+        try:
+            done, _ = await asyncio.wait((flow, disconnect), return_when=asyncio.FIRST_COMPLETED)
+            if flow in done:
+                await flow
+        finally:
+            for task in (flow, disconnect):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(flow, disconnect, return_exceptions=True)
+    finally:
+        ctx.room.off("disconnected", on_room_disconnected)
+
+
+async def _run_guest_outbound_flow(ctx, session, agent, spec: dict, amd_note: dict, ended: asyncio.Event) -> None:
     # Person or recording? The session's own STT and LLM classify the greeting.
     try:
         async with AMD(
@@ -2776,13 +2803,12 @@ async def _run_guest_outbound_session(ctx, cfg: dict, spec: dict) -> None:
         logger.warning("Guest AMD failed (%s); treating as uncertain", type(e).__name__)
         category = "uncertain"
         amd_note.update(category=category, reason=f"amd failed: {type(e).__name__}")
-    if closed.is_set():
-        logger.info("Guest outbound: call ended before a verdict room=%s", ctx.room.name)
+    if ended.is_set():
         return
     action, text = guest_greeting_plan(category, spec)
     logger.info("Guest outbound action=%s room=%s", action, ctx.room.name)
     if action == "hangup":
-        _hang_up()
+        agent.hang_up()
         return
     agent.uncertain = category == "uncertain"
     agent.opened = True
@@ -2791,7 +2817,7 @@ async def _run_guest_outbound_session(ctx, cfg: dict, spec: dict) -> None:
     if action == "voicemail":
         await handle
         await asyncio.sleep(1.0)
-        _hang_up()
+        agent.hang_up()
         return
     if category == "uncertain":
         # Could be a recording AMD misread: no human words soon after the opener, hang up.
@@ -2799,24 +2825,26 @@ async def _run_guest_outbound_session(ctx, cfg: dict, spec: dict) -> None:
         try:
             await asyncio.wait_for(agent.first_turn_done.wait(), timeout=GUEST_UNCERTAIN_WAIT_S)
         except asyncio.TimeoutError:
-            logger.info("Guest outbound: no caller words %.0fs after the opener; hanging up room=%s",
-                        GUEST_UNCERTAIN_WAIT_S, ctx.room.name)
-            _hang_up()
+            if not ended.is_set():
+                logger.info("Guest outbound: no caller words %.0fs after the opener; hanging up room=%s",
+                            GUEST_UNCERTAIN_WAIT_S, ctx.room.name)
+                agent.hang_up()
             return
         if agent.greeting_rejected:
             return
-    try:
-        await asyncio.wait_for(closed.wait(), timeout=GUEST_MAX_SECONDS)
+    if ended.is_set():
         return
-    except asyncio.TimeoutError:
-        pass
+    await asyncio.sleep(GUEST_MAX_SECONDS)
+    if ended.is_set():
+        return
     try:
         session.generate_reply(user_input="Time's up. Thank them and say goodbye in one sentence.")
         await asyncio.sleep(8)
     except Exception:
         pass
-    logger.info("Guest outbound cap reached — closing room %s", ctx.room.name)
-    ctx.shutdown(reason="guest outbound cap")
+    if not ended.is_set():
+        logger.info("Guest outbound cap reached — closing room %s", ctx.room.name)
+        ctx.shutdown(reason="guest outbound cap")
 
 
 WORKER_HOST_ATTRIBUTE = "joelclaw.worker_host"
