@@ -18,6 +18,9 @@ tts:
 facetime:
   # Opt in to private FaceTime calls per email address or phone number in local config only.
   joel_handles: []
+  # Seconds from the agent connecting to the room, including bridge/agent startup.
+  # Leave silently if neither the bridge nor Deepgram has heard caller speech by then.
+  listen_timeout_s: 60
   tts:
     # ShitRat's voice for verified FaceTime calls. Unset falls back to tts.voice_id.
     voice_id: "DYkrAHD8iwork3YSUBbs"
