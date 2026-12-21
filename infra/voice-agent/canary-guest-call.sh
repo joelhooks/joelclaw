@@ -1,15 +1,15 @@
 #!/bin/bash
-# Answered guest-call canary: dial OUR OWN Telnyx number as a guest call and prove the agent speaks.
+# Answered guest-call canary: dial OUR OWN Telnyx number and prove both speech directions.
 #
 # Usage: canary-guest-call.sh --place-call [--timeout 75]
 #   Off by default: without --place-call it prints the plan and exits 2. It takes no number;
 #   the destination is always our own line, answered by our own synthetic-canary agent.
-#   Costs one short outbound call plus its inbound leg (the room is deleted as soon as the
-#   agent is heard, and the call is capped at 120 s).
+#   Costs one short outbound call plus its inbound leg. The room is deleted after the
+#   audio and caller-final checks, and the call is capped at 120 s.
 #
-# Prints one JSON line: result, answered, agent_spoke, first_speech_after_s, worker_host
-# (which worker took the room) and agent_identity (agent-<job id>, grep it in that worker's log).
-# Exit 0 = the agent spoke, 1 = silent or never connected, 2 = setup or plan only.
+# Prints one JSON line: result, first_audio_result, caller_turn_heard, room, worker_host,
+# and agent_identity (agent-<job id>, grep it in that worker's log).
+# Exit 0 = both speech checks passed, 1 = a check failed, 2 = setup or plan only.
 set -euo pipefail
 
 VOICE_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"

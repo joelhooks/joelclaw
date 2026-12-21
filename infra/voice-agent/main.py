@@ -33,6 +33,7 @@ import yaml
 import call_tracker
 import pronounce
 import flagg_remote
+from guest_canary_contract import CANARY_CALLER_REPLY, CANARY_GUEST_OPENER, matches_canary_line
 import ratking_cli
 import voice_desk
 import voice_snapshot
@@ -2448,6 +2449,19 @@ def is_synthetic_canary(room_name: str, caller: str, own_did: str) -> bool:
     return bool(own_did) and caller == own_did
 
 
+class _SyntheticCanaryAgent(Agent):
+    def __init__(self) -> None:
+        super().__init__(instructions="You are a voice canary.")
+        self._caller_reply_sent = False
+
+    async def on_user_turn_completed(self, turn_ctx, new_message) -> None:
+        text = new_message.text_content if new_message is not None else ""
+        if not self._caller_reply_sent and matches_canary_line(text or "", CANARY_GUEST_OPENER):
+            self._caller_reply_sent = True
+            self.session.say(CANARY_CALLER_REPLY)
+        raise StopResponse()
+
+
 def resolve_caller_raw(room_name: str, identity: str, attributes: dict, standard_kind: bool) -> str:
     """Raw caller for any room. FaceTime rooms never fall back to SIP attributes or the room name."""
     if room_name.startswith(FACETIME_ROOM_PREFIX):
@@ -3114,7 +3128,12 @@ async def _run_connected_call(
             stt=deepgram.STT(), llm=build_llm(cfg), tts=tts_instance,
             vad=_vad_for(ctx),
         )
-        await session.start(agent=Agent(instructions="You are a voice canary."), room=ctx.room)
+        if participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP:
+            await session.start(agent=_SyntheticCanaryAgent(), room=ctx.room, room_options=room_io.RoomOptions(
+                participant_identity=participant.identity, text_input=False,
+            ))
+        else:
+            await session.start(agent=Agent(instructions="You are a voice canary."), room=ctx.room)
         call_tracker.track_session_start(ctx.room.name, "synthetic", caller)
         session.generate_reply(user_input="Say exactly: 'Canary check confirmed. All systems nominal.' Then stop talking.")
         await asyncio.sleep(4)

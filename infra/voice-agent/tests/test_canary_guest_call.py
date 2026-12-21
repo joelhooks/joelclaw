@@ -1,8 +1,13 @@
 import array
+import asyncio
 import math
 import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from livekit import api, rtc
+from livekit.agents import llm
 
 import canary_guest_call as canary
 import main
@@ -56,3 +61,157 @@ def test_verdict_fails_closed_when_nothing_was_heard() -> None:
 
 def test_worker_host_is_a_short_name() -> None:
     assert main.worker_host() and "." not in main.worker_host()
+
+
+@pytest.mark.parametrize("route", ["own-number", "other-allowlisted", "other-unlisted"])
+def test_fixed_canary_answer_is_only_on_exact_opener_one_time_on_own_sip_leg(monkeypatch, route):
+    async def run():
+        own, allowlisted, unlisted = "+15555550111", "+15555550112", "+15555550113"
+        number = {"own-number": own, "other-allowlisted": allowlisted, "other-unlisted": unlisted}[route]
+        monkeypatch.setenv("TELNYX_PHONE_NUMBER", own)
+        participant = SimpleNamespace(identity="sip-caller", kind=rtc.ParticipantKind.PARTICIPANT_KIND_SIP,
+                                      attributes={"sip.phoneNumber": number})
+        ctx = SimpleNamespace(room=SimpleNamespace(name="voice-canary-answer-test"),
+                              wait_for_participant=AsyncMock(return_value=participant))
+        session = SimpleNamespace(start=AsyncMock(), say=Mock(), generate_reply=Mock())
+        monkeypatch.setattr(main, "AgentSession", Mock(return_value=session))
+        for name in ("_vad_for", "build_tts", "build_llm", "call_tracker"):
+            monkeypatch.setattr(main, name, Mock())
+        monkeypatch.setattr(main.deepgram, "STT", Mock())
+        opener = canary.CANARY_SPEC["guest_opener"]
+        phrase = "I can hear you clearly, thanks for checking the line."
+
+        class NormalSipPath(Exception):
+            pass
+
+        caller_allowed = main._caller_allowed
+
+        def stop_at_normal_sip(caller, allowed):
+            assert caller_allowed(caller, allowed)[0] is (route == "other-allowlisted")
+            raise NormalSipPath
+
+        monkeypatch.setattr(main, "_caller_allowed", stop_at_normal_sip)
+        run_call = main._run_connected_call(ctx, {}, main._normalized_allowlist({"security": {"allowed_callers": [allowlisted]}}),
+                                            False, None, None)
+        if route != "own-number":
+            with pytest.raises(NormalSipPath):
+                await run_call
+            session.start.assert_not_awaited()
+            session.say.assert_not_called()
+            return
+
+        # Do not wait out the synthetic branch's teardown grace in this unit test.
+        monkeypatch.setattr(main.asyncio, "sleep", AsyncMock())
+        await run_call
+        start_options = session.start.await_args.kwargs["room_options"]
+        assert start_options.text_input is False and start_options.participant_identity == participant.identity
+        agent = session.start.await_args.kwargs["agent"]
+        monkeypatch.setattr(type(agent), "session", property(lambda _: session))
+        recognized = opener.replace("ShitRat's", "Shit Rat’s").replace(",", "").upper()
+        for heard in ("This is not the guest canary.", f"{opener} And something extra.", recognized, opener):
+            message = llm.ChatMessage(role="user", content=[heard])
+            with pytest.raises(main.StopResponse):
+                await agent.on_user_turn_completed(None, message)
+        session.say.assert_called_once_with(phrase)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("identity, kind, track_id, final, expected", [
+    ("guest", rtc.ParticipantKind.PARTICIPANT_KIND_SIP, "TR_sip", "true", True),
+    ("guest", rtc.ParticipantKind.PARTICIPANT_KIND_SIP, "TR_agent", "true", False),
+    ("guest", rtc.ParticipantKind.PARTICIPANT_KIND_SIP, "TR_sip", "false", False),
+    ("guest", rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD, "TR_sip", "true", False),
+    ("agent-test", rtc.ParticipantKind.PARTICIPANT_KIND_SIP, "TR_sip", "true", False),
+])
+def test_caller_final_requires_the_sip_audio_track(identity, kind, track_id, final, expected):
+    publication = SimpleNamespace(kind=rtc.TrackKind.KIND_AUDIO)
+    participant = SimpleNamespace(identity=identity, kind=kind, track_publications={"TR_sip": publication})
+    attributes = {"lk.transcribed_track_id": track_id, "lk.transcription_final": final}
+    assert canary.is_caller_final(participant, attributes) is expected
+
+
+@pytest.mark.parametrize("caller_turn", [False, True])
+def test_first_audio_pass_does_not_hide_caller_turn_timeout(monkeypatch, caller_turn):
+    async def run():
+        obs = canary.Observation(room="r", started_at=time.monotonic())
+        obs.meter.add(4000, 0.31, time.monotonic())
+        heard_audio, heard_caller_turn = asyncio.Event(), asyncio.Event()
+        heard_audio.set()
+        monkeypatch.setattr(canary, "CALLER_TURN_TIMEOUT_S", 0.02)
+        monkeypatch.setattr(canary, "CALLER_TURN_COMMIT_GRACE_S", 0)
+        if caller_turn:
+            obs.caller_turn_heard = True
+            heard_caller_turn.set()
+        await canary.wait_for_call_proof(obs, heard_audio, heard_caller_turn, 1)
+        verdict = obs.verdict()
+        assert verdict["first_audio_result"] == "pass"
+        assert verdict["caller_turn_heard"] is caller_turn
+        assert verdict["result"] == ("pass" if caller_turn else "fail")
+        assert (verdict["error"] is None) is caller_turn
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("final_kind", ["matching", "wrong-text", "other-track"])
+def test_canary_listens_for_matching_caller_final_before_deleting_room(monkeypatch, final_kind):
+    async def run():
+        events = {}
+        caller = SimpleNamespace(
+            identity="guest", kind=rtc.ParticipantKind.PARTICIPANT_KIND_SIP,
+            attributes={"sip.callStatus": "active"},
+            track_publications={"TR_sip": SimpleNamespace(kind=rtc.TrackKind.KIND_AUDIO)},
+        )
+        agent = SimpleNamespace(identity="agent-test", attributes={})
+        room = SimpleNamespace(
+            remote_participants={caller.identity: caller, agent.identity: agent},
+            on=lambda event: lambda handler: events.setdefault(event, handler),
+            register_text_stream_handler=lambda topic, handler: events.setdefault(topic, handler),
+            disconnect=AsyncMock(),
+        )
+        track = SimpleNamespace(kind=rtc.TrackKind.KIND_AUDIO)
+        read_final = asyncio.Event()
+
+        async def final_text():
+            read_final.set()
+            if final_kind == "wrong-text":
+                return "This is not the synthetic reply."
+            return "I can hear you clearly. Thanks for checking the line."
+
+        async def connect(*_, **__):
+            events["track_subscribed"](track, None, agent)
+            reader = SimpleNamespace(info=SimpleNamespace(attributes={
+                "lk.transcribed_track_id": "TR_other" if final_kind == "other-track" else "TR_sip",
+                "lk.transcription_final": "true",
+            }), read_all=final_text)
+            events[canary.TRANSCRIPTION_TOPIC](reader, caller.identity)
+
+        async def audio_events(*_, **__):
+            for _ in range(16):
+                yield SimpleNamespace(frame=SimpleNamespace(data=_tone(4000, 320), sample_rate=16000,
+                                                            samples_per_channel=320))
+
+        async def delete_room(request):
+            assert request.room.startswith(canary.ROOM_PREFIX)
+            assert read_final.is_set() is (final_kind != "other-track")
+
+        room.connect = connect
+        client = SimpleNamespace(
+            sip=SimpleNamespace(create_sip_participant=AsyncMock()),
+            room=SimpleNamespace(delete_room=AsyncMock(side_effect=delete_room)), aclose=AsyncMock(),
+        )
+        monkeypatch.setattr(api, "LiveKitAPI", lambda *_: client)
+        monkeypatch.setattr(rtc, "Room", lambda: room)
+        monkeypatch.setattr(rtc, "AudioStream", audio_events)
+        monkeypatch.setattr(canary, "CALLER_TURN_TIMEOUT_S", 0.02)
+        monkeypatch.setattr(canary, "CALLER_TURN_COMMIT_GRACE_S", 0)
+        for var in ("LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET"):
+            monkeypatch.setenv(var, "unit-test-placeholder" * 2)
+        verdict = await canary.run("+15555550111", 1)
+        client.room.delete_room.assert_awaited_once()
+        assert verdict["first_audio_result"] == "pass"
+        assert verdict["caller_turn_heard"] is (final_kind == "matching")
+        assert verdict["result"] == ("pass" if final_kind == "matching" else "fail")
+        assert verdict["agent_text"] is None
+
+    asyncio.run(run())
