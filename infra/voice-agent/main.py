@@ -39,7 +39,7 @@ import voice_desk
 import voice_snapshot
 from voice_recall import run_recall_work
 from livekit import api, rtc
-from livekit.agents import Agent, AgentSession, ModelSettings, StopResponse, TurnHandlingOptions, WorkerOptions, cli, function_tool, room_io, stt
+from livekit.agents import NOT_GIVEN, Agent, AgentSession, ModelSettings, StopResponse, TurnHandlingOptions, WorkerOptions, cli, function_tool, room_io, stt
 from livekit.agents.voice import SpeechHandle
 from livekit.agents.voice.amd import AMD, AMDCategory
 from livekit.plugins import deepgram, elevenlabs, noise_cancellation, openai, silero
@@ -2233,6 +2233,8 @@ async def _run_guest_session(
         stt=deepgram.STT(), llm=build_llm(cfg), tts=tts_instance,
         vad=_vad_for(ctx),
         turn_handling=_turn_handling_options(cfg, facetime=greeting is not None),
+        # LiveKit's AEC warmup otherwise substitutes silence at the first playout.
+        aec_warmup_duration=None if greeting is not None else NOT_GIVEN,
     )
     agent = (_FaceTimeGuestAgent if greeting else Agent)(instructions=_guest_instructions())
     if greeting is not None:
@@ -3228,6 +3230,7 @@ async def _run_connected_call(
         tts=tts_instance,
         vad=_vad_for(ctx),
         turn_handling=_turn_handling_options(cfg, semantic=True, facetime=greeting is not None),
+        aec_warmup_duration=None if greeting is not None else NOT_GIVEN,
     )
 
     @session.on("conversation_item_added")

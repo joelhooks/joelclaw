@@ -102,6 +102,8 @@ class _SilentSink(io.AudioOutput):
 
     async def capture_frame(self, frame):
         await super().capture_frame(frame)
+        if not self.duration:
+            self.on_playback_started(created_at=time.time())
         self.duration += frame.duration
         self.first_audio.set()
 
@@ -243,6 +245,7 @@ def test_real_sdk_stt_input_during_uninterruptible_speech(monkeypatch, facetime)
         sessions = []
         sdk_session = m.AgentSession
         sink = _SilentSink(hold_opener=True)
+        speaking = asyncio.Event()
 
         def start_pinned_session(**kwargs):
             session = sdk_session(**kwargs)
@@ -250,8 +253,19 @@ def test_real_sdk_stt_input_during_uninterruptible_speech(monkeypatch, facetime)
             session.output.audio = sink
             start = session.start
 
+            @session.on("agent_state_changed")
+            def on_agent_state_changed(event):
+                if event.new_state == "speaking":
+                    speaking.set()
+
             async def start_without_room(*, agent, **_):
                 await start(agent=agent, record=False)
+                session._on_room_io_participant_linked(SimpleNamespace(
+                    sid="PA_test", identity="test-caller",
+                    kind=(rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD if facetime
+                          else rtc.ParticipantKind.PARTICIPANT_KIND_SIP),
+                    attributes={} if facetime else {"sip.ruleID": "test"},
+                ))
                 if not facetime:
                     # Use a non-interruptible utterance on the actual SIP
                     # options so the comparison exercises the same SDK gate.
@@ -283,9 +297,10 @@ def test_real_sdk_stt_input_during_uninterruptible_speech(monkeypatch, facetime)
 
         call = asyncio.create_task(call_guest())
         try:
-            await asyncio.wait_for(sink.flushed.wait(), 1)
+            await asyncio.wait_for(speaking.wait(), 1)
             await asyncio.wait_for(recognizer.ready.wait(), 1)
             (session,) = sessions
+            assert session.agent_state == "speaking"
             handle = session.current_speech
             assert handle is not None and not handle.allow_interruptions and not handle.done()
             received = asyncio.Queue()
@@ -300,6 +315,7 @@ def test_real_sdk_stt_input_during_uninterruptible_speech(monkeypatch, facetime)
             session._activity.push_audio(rtc.AudioFrame(pcm, sample_rate=16000, num_channels=1,
                                                        samples_per_channel=320))
             assert await asyncio.wait_for(received.get(), 1) == (pcm if facetime else bytes(len(pcm)))
+            assert (session._aec_warmup_timer is None) is facetime
             assert not handle.done()
         finally:
             sink.finish_playout()
