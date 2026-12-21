@@ -17,11 +17,11 @@ class JoelNoteTest(unittest.TestCase):
 
         def ok(cmd, **_):
             calls.append(cmd)
-            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"ok": True, "status": 200}) + "\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"ok": True, "status": "delivered", "guid": "fixture"}) + "\n", stderr="")
 
         def bad(cmd, **_):
             calls.append(cmd)
-            return subprocess.CompletedProcess(cmd, 1, stdout=json.dumps({"ok": False, "status": 500}), stderr="")
+            return subprocess.CompletedProcess(cmd, 1, stdout=json.dumps({"ok": False, "status": "not sent"}), stderr="")
 
         with tempfile.TemporaryDirectory() as d, patch.object(joel_note, "SENT_DIR", Path(d)):
             self.assertFalse(joel_note.send("room-a", "hello", runner=bad)["ok"])
@@ -41,7 +41,7 @@ class JoelNoteTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as d, patch.object(joel_note, "SENT_DIR", Path(d)):
             self.assertFalse(joel_note.send("room-b", "hi", runner=junk)["ok"])
-            self.assertFalse(joel_note.key_path("room-b").exists())
+            self.assertTrue(joel_note.key_path("room-b").exists())
 
     def test_a_claimed_event_is_never_sent_twice(self) -> None:
         calls = []
@@ -52,7 +52,7 @@ class JoelNoteTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as d, patch.object(joel_note, "SENT_DIR", Path(d)):
             joel_note.key_path("room-c").write_text("")  # another run holds the claim
-            self.assertEqual(joel_note.send("room-c", "hi", runner=ok).get("skipped"), "already sent for this event")
+            self.assertEqual(joel_note.send("room-c", "hi", runner=ok).get("status"), "unknown")
         self.assertEqual(calls, [])
 
     def test_plain_words(self) -> None:

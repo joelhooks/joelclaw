@@ -351,13 +351,24 @@ def _run(cmd: list[str], timeout: int = 30) -> str:
     argv, stdin = flagg_remote.wrap(cmd)
     try:
         result = subprocess.run(
-            # Remote: one ssh round trip on top; the gate gives up at 25 s itself.
+            # Allow the remote gate 95 seconds for Messages, 25 for other tools.
             argv, input=stdin, capture_output=True, text=True,
             timeout=timeout if stdin is None else max(timeout, 10),
             env=os.environ.copy() if stdin is not None else _tool_env(),
         )
         if stdin is not None and result.returncode == 255:
             return FLAGG_UNREACHABLE
+        if stdin is not None and result.returncode == flagg_remote.GATE_REFUSED and cmd[1:2] == [str(MESSAGE_SHITRAT)]:
+            return json.dumps({"ok": False, "status": "not sent"})
+        if cmd[1:2] == [str(MESSAGE_SHITRAT)]:
+            try:
+                receipt = json.loads(result.stdout)
+            except ValueError:
+                return "Unknown delivery"
+            expected = {0: "delivered", 1: "not sent"}.get(result.returncode)
+            if not expected or not isinstance(receipt, dict) or receipt.get("status") != expected:
+                return "Unknown delivery"
+            return result.stdout.strip()[:2000]
         if result.returncode != 0:
             return f"Command failed: {result.stderr.strip()[:200]}"
         return result.stdout.strip()[:2000]  # cap output for LLM context
@@ -793,18 +804,24 @@ class JoelclawVoiceAgent(Agent):
         cmd = [ratking_cli._node(), str(MESSAGE_SHITRAT), "--kind", "link" if link else "update"]
         if link:
             cmd += ["--link", link]
-        out = await asyncio.to_thread(_run, cmd + [message], 3)
-        self._settle_tool_output(out, "text_joel", message, link)
-        failed = out.startswith(("FAILED", "Command", "Error"))
+        if not flagg_remote.remote_host():
+            cmd += ["--as", "switchboard/voice"]
+        out = await asyncio.to_thread(_run, cmd + [message], 105)
         try:
             result = json.loads(out)
         except (ValueError, TypeError):
             result = None
-        if isinstance(result, dict) and result.get("ok") is False:
-            failed = True
+        if (isinstance(result, dict) and result.get("ok") is True and result.get("status") == "delivered"
+                and isinstance(result.get("guid"), str) and result["guid"].strip()):
+            self._settle_tool_output(out, "text_joel", message, link)
+            self.actions.append({"type": "text_joel", "status": "delivered"})
+            return "Texted Joel."
+        if isinstance(result, dict) and result.get("status") == "not sent" and result.get("ok") is False:
             self._release_tool_request("text_joel", message, link)
-        self.actions.append({"type": "text_joel", "status": "failed" if failed else "delivered", "detail": out[:160]})
-        return f"FAILED: {out}" if failed else "Texted Joel."
+            self.actions.append({"type": "text_joel", "status": "failed"})
+            return "FAILED: text not sent."
+        self.actions.append({"type": "text_joel", "status": "unknown"})
+        return self._tool_repeat_message("text_joel", message, link)
 
     @function_tool
     async def list_voices(self) -> str:

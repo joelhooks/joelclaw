@@ -784,6 +784,7 @@ describe("wiki edition build", () => {
       const sends: Array<[string, unknown]> = [];
       const steps: string[] = [];
       const ctx = {
+        runId: "fixture-build-run",
         step: {
           run: async (id: string, fn: () => Promise<unknown>) => {
             steps.push(id);
@@ -800,6 +801,7 @@ describe("wiki edition build", () => {
       else await expect(handler(ctx)).resolves.toMatchObject({ status: "blocked" });
       // A failed edition copies no source runs, so its receipt counts none.
       expect(notifyJoel).toHaveBeenLastCalledWith({
+        runId: "fixture-build-run",
         kind: "needs_joel",
         source: "wiki-edition-build",
         message: expect.stringContaining(`blocked source runs: ${failure ? 0 : 1}`),

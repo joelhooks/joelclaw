@@ -401,7 +401,7 @@ export const wikiEditionBuild = inngest.createFunction(
     concurrency: { limit: 1 },
   },
   [{ cron: "TZ=America/Los_Angeles 0 6 * * *" }, { event: "wiki/edition.build.requested" }],
-  async ({ step }) => {
+  async ({ step, runId }) => {
     const buildEdition = await step.run(
       "build-edition",
       (): Promise<BuildStepResult> => runBuildEdition(),
@@ -490,6 +490,7 @@ export const wikiEditionBuild = inngest.createFunction(
     if (failed || blockedRuns.length > 0) {
       await step.run("notify-wiki-edition-build-receipt", () =>
         notifyJoel({
+          runId,
           kind: "needs_joel",
           source: "wiki-edition-build",
           message: buildNotification({

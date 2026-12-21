@@ -7,7 +7,7 @@ keeps anything from an unverified inbound call out of the text.
     joel_note.py --key ROOM --kind needs_joel "message"
 
 Prints the message-shitrat receipt (JSON). Exit 0 delivered or already sent,
-1 not sent.
+1 not sent, 3 unknown (do not resend).
 """
 
 from __future__ import annotations
@@ -70,7 +70,13 @@ def send(key: str, message: str, kind: str = "needs_joel", runner=subprocess.run
         SENT_DIR.mkdir(parents=True, exist_ok=True)
         fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     except FileExistsError:
-        return {"ok": True, "skipped": "already sent for this event"}
+        try:
+            previous = json.loads(marker.read_text())
+        except (ValueError, OSError):
+            previous = {}
+        if isinstance(previous, dict) and previous.get("ok") is True:
+            return {"ok": True, "skipped": "already sent for this event"}
+        return {"ok": False, "status": "unknown", "error": "Event held; check Messages."}
     except OSError as e:
         return {"ok": False, "error": f"claim failed: {e}"[:200]}
     receipt: dict = {"ok": False}
@@ -78,18 +84,25 @@ def send(key: str, message: str, kind: str = "needs_joel", runner=subprocess.run
         env = tool_env()
         node = shutil.which("node", path=env["PATH"]) or "node"
         out = runner(
-            [node, str(SCRIPT), "--kind", kind, "--agent", "ShitRat call line", plain(message)],
-            capture_output=True, text=True, timeout=30, env=env,
+            [node, str(SCRIPT), "--as", "switchboard/voice", "--kind", kind, "--agent", "ShitRat call line", plain(message)],
+            capture_output=True, text=True, timeout=95, env=env,
         )
-        receipt = last_receipt(out.stdout)
-    except (OSError, subprocess.TimeoutExpired, ValueError) as e:
-        receipt = {"ok": False, "error": f"{type(e).__name__}: {e}"[:200]}
+        result = last_receipt(out.stdout)
+        if out.returncode == 1 and result.get("ok") is False and result.get("status") == "not sent":
+            receipt = result
+        elif out.returncode == 0 and result.get("ok") is True and result.get("status") == "delivered" and isinstance(result.get("guid"), str) and result["guid"].strip():
+            receipt = result
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        pass
     finally:
         try:
-            if receipt.get("ok"):
+            if not receipt.get("ok") and receipt.get("status") != "not sent":
+                receipt = {"ok": False, "status": "unknown", "error": "Check Messages; do not resend."}
+                print(receipt["error"], file=sys.stderr)
+            if receipt.get("status") != "not sent":
                 os.write(fd, json.dumps(receipt).encode())
             os.close(fd)
-            if not receipt.get("ok"):
+            if receipt.get("status") == "not sent":
                 marker.unlink(missing_ok=True)  # a failed send can be retried
         except OSError:
             pass
@@ -104,7 +117,7 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     receipt = send(args.key, args.message, args.kind)
     print(json.dumps(receipt))
-    return 0 if receipt.get("ok") else 1
+    return 0 if receipt.get("ok") else 3 if receipt.get("status") == "unknown" else 1
 
 
 if __name__ == "__main__":

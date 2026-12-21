@@ -1,28 +1,24 @@
+import { execFile } from "node:child_process";
+import { mkdir, unlink, writeFile } from "node:fs/promises";
 import { isIP } from "node:net";
-import { leaseSecretStrict } from "./voice-canary";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
 export type NotifyJoelInput = {
   kind: "ask" | "update" | "link" | "needs_joel";
   message: string;
   links?: string[];
   source: string;
+  runId?: string;
 };
 
-type NotifyJoelDependencies = {
-  leaseSecret: (name: string) => string | undefined;
-  fetch: (url: string, init: RequestInit) => Promise<Response>;
-};
-
-export class NotifyJoelError extends Error {
-  override readonly name = "NotifyJoelError";
-
-  constructor(
-    readonly code: "missing_secret" | "request_failed" | "http_error",
-    message: string,
-    readonly status?: number,
-  ) {
-    super(message);
-  }
+type Result = { code: number | null; stdout: string };
+function run(args: string[]): Promise<Result> {
+  return new Promise((resolve) => {
+    execFile("node", args, { timeout: 95_000, encoding: "utf8" }, (error, stdout) => {
+      resolve({ code: !error ? 0 : typeof error.code === "number" ? error.code : null, stdout });
+    });
+  });
 }
 
 /** Keep actionable basenames, not machine names or directory layouts. */
@@ -65,49 +61,51 @@ export function redactJoelMessage(message: string): string {
 
 export async function notifyJoel(
   input: NotifyJoelInput,
-  dependencies: NotifyJoelDependencies = {
-    leaseSecret: leaseSecretStrict,
-    fetch: globalThis.fetch,
-  },
+  execute = run,
+  state = join(homedir(), ".local/state/joelclaw/wiki-notices"),
 ): Promise<void> {
-  const lease = (name: string): string => {
-    try {
-      const value = dependencies.leaseSecret(name)?.trim();
-      if (value && !value.startsWith("{")) return value;
-    } catch {
-      // CLI errors can include secret material. Never propagate their output.
-    }
-    throw new NotifyJoelError("missing_secret", `Notification secret unavailable: ${name}`);
-  };
+  const wiki = input.source === "wiki-edition-build";
+  const sender = wiki ? "joelclaw/wiki-notices" : process.env.RATKING_NAME;
+  if (!sender || sender === "off") throw new Error("Joel notice not sent: no sender");
+  const args = [
+    join(homedir(), "Code/joelhooks/dark-wizard/scripts/message-shitrat.mjs"),
+    "--as", sender, "--kind", input.kind,
+    ...(input.links ?? []).flatMap((link) => ["--link", link]),
+    redactJoelMessage(input.message),
+  ];
 
-  // No cache or local-file fallback: every send needs fresh leases (10s CLI timeout).
-  const url = lease("shitrat_grok_bot_webhook_url");
-  const key = lease("shitrat_grok_bot_webhook_sender_key");
-  let response: Response;
+  // Inngest can replay a failed step or lose its result after dispatch. One attempt
+  // per build run unless the CLI explicitly confirms a safe retry.
+  if (wiki) {
+    if (!input.runId || !/^[a-z0-9_-]{1,128}$/i.test(input.runId)) {
+      throw new Error("Joel notice not sent: missing build run ID");
+    }
+    await mkdir(state, { recursive: true, mode: 0o700 });
+    try {
+      await writeFile(join(state, input.runId), "", { flag: "wx", mode: 0o600 });
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "EEXIST") {
+        throw new Error("Joel notice already attempted for this run; check Messages");
+      }
+      throw error;
+    }
+  }
+  const { code, stdout } = await execute(args);
+  let receipt: unknown;
   try {
-    response = await dependencies.fetch(url, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        source: input.source,
-        event: input.kind,
-        message: redactJoelMessage(input.message),
-        links: input.links ?? [],
-        agent: "system-bus",
-        ts: new Date().toISOString(),
-      }),
-      signal: AbortSignal.timeout(10_000),
-      redirect: "error",
-    });
+    receipt = JSON.parse(stdout);
   } catch {
-    // Do not expose the webhook URL, sender key, or response body in retry logs.
-    throw new NotifyJoelError("request_failed", "Joel notification request failed or timed out");
+    receipt = null;
   }
-  if (!response.ok) {
-    throw new NotifyJoelError(
-      "http_error",
-      `Joel notification rejected (HTTP ${response.status})`,
-      response.status,
-    );
+  if (receipt && typeof receipt === "object" && "status" in receipt && "ok" in receipt) {
+    if (code === 0 && receipt.ok === true && receipt.status === "delivered" &&
+        "guid" in receipt && typeof receipt.guid === "string" && receipt.guid.trim()) return;
+    if (code === 1 && receipt.ok === false && receipt.status === "not sent") {
+      if (wiki && input.runId && "safeToRetry" in receipt && receipt.safeToRetry === true) {
+        await unlink(join(state, input.runId));
+      }
+      throw new Error("Joel notice not sent");
+    }
   }
+  throw new Error("Joel notice delivery unknown; check Messages before retrying");
 }

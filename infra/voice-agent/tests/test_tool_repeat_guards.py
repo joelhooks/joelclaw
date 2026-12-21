@@ -24,7 +24,7 @@ class ToolRepeatGuardsTest(unittest.IsolatedAsyncioTestCase):
         agent = self.agent()
         for tool, args in self.requests(agent):
             with self.subTest(tool=tool.__name__), \
-                 patch.object(main.asyncio, "to_thread", AsyncMock(return_value={"ok": True} if tool.__name__ == "slack_reply" else "original result")) as action:
+                 patch.object(main.asyncio, "to_thread", AsyncMock(return_value={"ok": True} if tool.__name__ == "slack_reply" else '{"ok":true,"status":"delivered","guid":"test"}' if tool.__name__ == "text_joel" else "original result")) as action:
                 first = await tool(*args)
                 self.assertEqual(first, {
                     "text_joel": "Texted Joel.", "call_joel": "original result",
@@ -77,8 +77,8 @@ class ToolRepeatGuardsTest(unittest.IsolatedAsyncioTestCase):
                 slack = tool.__name__ == "slack_reply"
                 with self.subTest(tool=tool.__name__, failure=failure), patch.object(
                     main.asyncio, "to_thread", AsyncMock(side_effect=[
-                        {"ok": False, "error": "refused"} if slack else failure,
-                        {"ok": True} if slack else "ok",
+                        {"ok": False, "error": "refused"} if slack else '{"ok":false,"status":"not sent","safeToRetry":true}' if tool.__name__ == "text_joel" else failure,
+                        {"ok": True} if slack else '{"ok":true,"status":"delivered","guid":"test"}' if tool.__name__ == "text_joel" else "ok",
                     ])
                 ) as action:
                     await tool(*args)
@@ -87,10 +87,18 @@ class ToolRepeatGuardsTest(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("Already attempted", await tool(*args))
                     self.assertEqual(action.await_count, 2)
 
+    async def test_unconfirmed_text_stays_held(self):
+        for reply in ('{"ok":true}', '{"ok":false,"status":"unknown"}', 'bad', 'Command failed: refused'):
+            agent = self.agent()
+            with patch.object(main.asyncio, "to_thread", AsyncMock(return_value=reply)) as action:
+                for _ in range(2):
+                    self.assertIn("may have gone through", await agent.text_joel("hello"))
+                action.assert_awaited_once()
+
     async def test_text_non_ok_result_allows_retry(self):
         agent = self.agent()
         with patch.object(main.asyncio, "to_thread", AsyncMock(side_effect=[
-            '{"ok": false, "error": "refused"}', '{"ok": true}',
+            '{"ok":false,"status":"not sent","safeToRetry":true}', '{"ok":true,"status":"delivered","guid":"test"}',
         ])) as action:
             self.assertTrue((await agent.text_joel("hello")).startswith("FAILED:"))
             self.assertEqual(await agent.text_joel("hello"), "Texted Joel.")

@@ -97,10 +97,14 @@ class SchemaTest(unittest.TestCase):
             self.assertEqual(resolved[0], gate.EXE[exe])
             if exe == "node":
                 self.assertEqual(resolved[1], MSG)
-                self.assertEqual(resolved[2:-1], real[2:-1])
+                self.assertEqual(resolved[2:-1], ["--as", "switchboard/voice", *real[2:-1]])
                 self.assertEqual(resolved[-1], gate.NOTE_PREFIX + real[-1])  # can't pose as anyone
             else:
                 self.assertEqual(resolved[1:], real[1:])
+
+    def test_no_remote_sender_override(self):
+        with self.assertRaises(gate.Refused):
+            gate.resolve(["node-script", "message-shitrat", "--kind", "update", "--as", "other", "hi"])
 
     def test_refuses_outward_agentic_and_free_form_calls(self) -> None:
         for argv in REFUSED:

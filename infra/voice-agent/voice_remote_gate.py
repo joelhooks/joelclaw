@@ -266,7 +266,7 @@ def resolve(argv: list[str]) -> list[str]:
     if tool == "node-script":
         script, args = rest[0], rest[1:]
         if script == "message-shitrat":
-            args = [*args[:-1], NOTE_PREFIX + args[-1]]  # the text is always last
+            args = ["--as", "switchboard/voice", *args[:-1], NOTE_PREFIX + args[-1]]  # the text is always last
         return [EXE["node"], str(NODE_SCRIPTS[script]), *args]
     if tool == "brain-git":
         return [EXE["git"], "-C", str(BRAIN), *rest]
@@ -343,7 +343,7 @@ def run(real: list[str]) -> tuple[int, str, str]:
         env=tool_env(real), cwd=str(HOME), start_new_session=True,
     )
     try:
-        out, err = proc.communicate(timeout=TIMEOUT_S)
+        out, err = proc.communicate(timeout=95 if real[1:2] == [str(NODE_SCRIPTS["message-shitrat"])] else TIMEOUT_S)
     except subprocess.TimeoutExpired:
         with contextlib.suppress(ProcessLookupError):
             os.killpg(proc.pid, signal.SIGKILL)  # the whole group, grandchildren too
