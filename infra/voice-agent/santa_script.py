@@ -60,6 +60,10 @@ class SantaScript:
             return None
         self._nudged = False
         if tokens[-1] == "repeat":
+            if self._turn is Turn.HANDOFF:
+                # Someone took over but didn't answer yet. They get a full
+                # first-name prompt and their own quiet nudge.
+                self._turn = Turn.NAME
             return self.question
         if tokens[-1] != "answer":
             return None

@@ -15,6 +15,20 @@ def test_two_kids_can_take_turns_and_the_speech_provider_never_gets_their_words(
         assert private_word not in " ".join(spoken).casefold()
 
 
+def test_each_child_gets_a_fresh_quiet_nudge():
+    script = santa.SantaScript()
+    assert script.on_silence() == santa.ASK_NAME
+    assert script.on_turn("answer") == santa.ASK_WISH
+    assert script.on_silence() == santa.REPEAT_WISH
+    assert script.on_turn("answer") == santa.NEXT_KID
+    assert script.on_turn("repeat") == santa.ASK_NAME
+    assert script.quiet_seconds == 15
+    assert script.on_silence() == santa.ASK_NAME
+    assert script.on_turn("answer") == santa.ASK_WISH
+    assert script.on_silence() == santa.REPEAT_WISH
+    assert script.on_silence() == santa.GOODBYE
+
+
 def test_silence_repeats_once_and_then_ends_without_advancing():
     script = santa.SantaScript()
     assert script.quiet_seconds == 15
@@ -37,7 +51,6 @@ def test_quiet_after_handoff_gets_one_goodbye_and_no_more_replies():
     assert script.on_turn("answer") == santa.ASK_WISH
     assert script.on_turn("answer") == santa.NEXT_KID
     assert script.quiet_seconds == 30
-    assert script.on_turn("repeat") == santa.ASK_NAME
     assert script.on_silence() == santa.GOODBYE
     assert santa.GOODBYE in santa.LINES
     assert script.on_silence() is None

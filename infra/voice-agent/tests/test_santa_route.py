@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import re
 import time
 from types import SimpleNamespace
@@ -29,10 +30,17 @@ def window(monkeypatch, tmp_path):
     return window
 
 
+@pytest.fixture(autouse=True)
+def restore_test_process_logging(monkeypatch):
+    previous = logging.root.manager.disable
+    monkeypatch.setattr(m.multiprocessing, "parent_process", lambda: object())
+    yield
+    logging.disable(previous)
+
+
 @pytest.mark.parametrize("name", [
-    "facetime-123456789", "facetime-12345678901", "facetime-1234567890-suffix", "facetime--",
     "facetime-smoke-signed-1234567890", "facetime-smoke-forged-1234567890", "facetime-smoke-chime-t1-1234567890",
-    "canary-worker-1234567890", "canary-verify-guest-1234567890", "canary-verify-1234567890",
+    "facetime-canary-1234567890", "canary-worker-1234567890", "canary-verify-guest-1234567890", "canary-verify-1234567890",
     "canary-synthetic-1234567890", "call-outbound-guest-canary-1234567890", "call-_test_1234567890",
 ])
 def test_smokes_canaries_and_non_bridge_names_never_use_santa(monkeypatch, window, name):
@@ -41,11 +49,33 @@ def test_smokes_canaries_and_non_bridge_names_never_use_santa(monkeypatch, windo
 
     async def run():
         ctx = SimpleNamespace(room=SimpleNamespace(name=name), shutdown=Mock())
-        assert not await m._maybe_run_santa(ctx, {}, SimpleNamespace(), m.FACETIME_GUEST_CALLER, m._FaceTimeGreeting({}))
+        caller = m.FACETIME_GUEST_CALLER if name.startswith("facetime-") else ""
+        assert not await m._maybe_run_santa(ctx, {}, SimpleNamespace(), caller, m._FaceTimeGreeting({}), set())
         ctx.shutdown.assert_not_called()
 
     asyncio.run(run())
     run_santa.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("name", "caller", "reason"), [
+    ("facetime-123456789", m.FACETIME_GUEST_CALLER, "invalid_room"),
+    ("facetime-12345678901", m.FACETIME_GUEST_CALLER, "invalid_room"),
+    ("facetime-1234567890-suffix", m.FACETIME_GUEST_CALLER, "invalid_room"),
+    ("facetime--", m.FACETIME_GUEST_CALLER, "invalid_room"),
+    (ROOM, "signed-but-not-a-handle", "invalid_caller"),
+])
+def test_armed_malformed_face_time_refuses_instead_of_falling_through(window, capsys, name, caller, reason):
+    async def run():
+        ctx = SimpleNamespace(room=SimpleNamespace(name=name), shutdown=Mock())
+        gate = m._FaceTimeGreeting({})
+        assert not await m._maybe_run_santa(ctx, {}, SimpleNamespace(), caller, gate, set())
+        window.arm()
+        capsys.readouterr()
+        assert await m._maybe_run_santa(ctx, {}, SimpleNamespace(), caller, gate, set())
+        ctx.shutdown.assert_called_once_with(reason="Santa session refused")
+
+    asyncio.run(run())
+    assert receipts(capsys) == [f"Santa refused reason={reason}"]
 
 
 class PrivateGuardReached(Exception):
@@ -55,12 +85,15 @@ class PrivateGuardReached(Exception):
 @pytest.mark.parametrize(("handle", "verified", "armed", "route"), [
     ("+15555550100", True, True, "santa"),
     ("+1 (555) 555-0100", True, True, "santa"),
-    ("guest@example.test", True, True, "santa"),
+    ("Guest@Example.test", True, True, "santa"),
+    ("signed-but-not-a-handle", True, True, "reject"),
     ("guest@example.test", True, False, "guest"),
     ("joel@example.test", True, True, "private"),
+    ("+15555550102", True, True, "allowlist"),
     ("+15555550100", False, True, "reject"),
 ])
-def test_entrypoint_routes_verified_guest_and_announces_host_before_santa(monkeypatch, window, handle, verified, armed, route):
+def test_entrypoint_routes_verified_guest_and_announces_host_before_santa(monkeypatch, window, caplog, handle, verified, armed, route):
+    caplog.set_level(logging.INFO)
     if armed:
         window.arm()
     lookup = Mock(side_effect=AssertionError("private lookup before Santa admission"))
@@ -68,7 +101,10 @@ def test_entrypoint_routes_verified_guest_and_announces_host_before_santa(monkey
     monkeypatch.setattr(m, "_gather_context_fast", lookup)
     publish = AsyncMock()
 
-    async def read_tag(*_):
+    async def read_tag(_ctx, _cfg, _participant, greeting, *, job_started):
+        assert isinstance(greeting, m._FaceTimeGreeting) and job_started <= asyncio.get_running_loop().time()
+        assert handle.casefold() not in caplog.text.casefold()
+        assert "facetime.caller" not in caplog.text
         await asyncio.sleep(0)
         publish.assert_awaited_once_with({"joelclaw.worker_host": "voice-test-host"})
         lookup.assert_not_called()
@@ -77,7 +113,11 @@ def test_entrypoint_routes_verified_guest_and_announces_host_before_santa(monkey
     monkeypatch.setattr(m, "_run_guest_session", default_guest := AsyncMock())
     monkeypatch.setattr(m, "prepare_facetime_audience", private := AsyncMock(side_effect=PrivateGuardReached))
     monkeypatch.setattr(m, "worker_host", lambda: "voice-test-host")
-    monkeypatch.setattr(m, "load_config", lambda: {"facetime": {"joel_handles": ["joel@example.test"]}})
+    config = {"security": {"allowed_callers": ["+15555550102"]}}
+    if route == "private":
+        config["facetime"] = {"joel_handles": ["joel@example.test"]}
+    monkeypatch.setattr(m, "load_config", lambda: config)
+    monkeypatch.setattr(m, "build_tts", Mock(side_effect=PrivateGuardReached))
     monkeypatch.delenv("CREDENTIALS_DIRECTORY", raising=False)
     monkeypatch.setattr(m, "_facetime_secret_cache", "test-key")
     identity, now = "facetime-bridge-test", int(time.time())
@@ -87,7 +127,7 @@ def test_entrypoint_routes_verified_guest_and_announces_host_before_santa(monkey
     room = SimpleNamespace(name=ROOM, local_participant=SimpleNamespace(set_attributes=publish))
     ctx = SimpleNamespace(room=room, connect=AsyncMock(), shutdown=Mock(),
                           wait_for_participant=AsyncMock(return_value=participant))
-    if route == "private":
+    if route in ("private", "allowlist"):
         with pytest.raises(PrivateGuardReached):
             asyncio.run(m.entrypoint(ctx))
     else:
@@ -107,7 +147,7 @@ def test_broken_state_fails_closed_but_missing_file_is_unarmed(monkeypatch, wind
 
     async def run():
         ctx = SimpleNamespace(room=SimpleNamespace(name=ROOM), shutdown=Mock())
-        assert await m._maybe_run_santa(ctx, {}, SimpleNamespace(), "guest@example.test", m._FaceTimeGreeting({})) is broken
+        assert await m._maybe_run_santa(ctx, {}, SimpleNamespace(), "guest@example.test", m._FaceTimeGreeting({}), set()) is broken
         assert ctx.shutdown.call_count == int(broken)
         run_santa.assert_not_awaited()
 
@@ -118,7 +158,8 @@ def test_broken_state_fails_closed_but_missing_file_is_unarmed(monkeypatch, wind
 def job():
     participant = SimpleNamespace(identity="test-caller-12345678", sid="PA_test")
     room = SimpleNamespace(name=ROOM, is_recording=False, remote_participants={participant.identity: participant},
-                           local_participant=SimpleNamespace(set_track_subscription_permissions=Mock(), track_publications={}),
+                           local_participant=SimpleNamespace(set_track_subscription_permissions=Mock(), set_attributes=AsyncMock(),
+                                                            track_publications={}),
                            on=Mock(), off=Mock())
     listing = SimpleNamespace(rooms=[SimpleNamespace(name=room.name, active_recording=False)])
     api = SimpleNamespace(room=SimpleNamespace(list_rooms=AsyncMock(return_value=listing), delete_room=AsyncMock()))
@@ -149,9 +190,68 @@ def test_quiet_refusals_never_start_providers(monkeypatch, capsys, scenario, rea
     stt.assert_not_called()
     tts.assert_not_called()
     ctx.shutdown.assert_called_once_with(reason="Santa session ended")
-    ctx.api.room.delete_room.assert_not_called()
+    if reason == "recording":
+        ctx.api.room.delete_room.assert_awaited_once_with(m.api.DeleteRoomRequest(room=ROOM))
+    else:
+        ctx.api.room.delete_room.assert_not_awaited()
     assert ctx.room.on.call_args_list == ctx.room.off.call_args_list
     assert receipts(capsys) == [f"Santa refused reason={reason}"]
+
+
+def test_unisolated_executor_refuses_before_audio(monkeypatch, capsys):
+    participant, ctx, _ = job()
+    monkeypatch.setattr(m.multiprocessing, "parent_process", lambda: None)
+    prior = logging.root.manager.disable
+
+    async def run():
+        await m._run_santa_session(ctx, {}, participant, m._FaceTimeGreeting({}))
+
+    asyncio.run(run())
+    assert logging.root.manager.disable == prior
+    ctx.room.on.assert_not_called()
+    ctx.api.room.list_rooms.assert_not_awaited()
+    ctx.shutdown.assert_called_once_with(reason="Santa session refused")
+    assert receipts(capsys) == ["Santa refused reason=executor_not_isolated"]
+
+
+def test_job_deadline_starts_before_the_opener(monkeypatch, capsys):
+    participant, ctx, _ = job()
+    monkeypatch.setattr(m, "AgentSession", factory := Mock())
+
+    async def run():
+        job_started = asyncio.get_running_loop().time() - m.SANTA_MAX_SECONDS
+        await m._run_santa_session(ctx, {}, participant, m._FaceTimeGreeting({}), job_started=job_started)
+
+    asyncio.run(run())
+    factory.assert_not_called()
+    ctx.api.room.delete_room.assert_awaited_once()
+    assert receipts(capsys) == []
+
+
+def test_pre_start_recording_signal_prevents_session_start(monkeypatch, capsys):
+    participant, ctx, _ = job()
+    handlers = {}
+    ctx.room.on.side_effect = lambda name, fn: handlers.setdefault(name, fn)
+    session = SimpleNamespace(on=Mock(), start=AsyncMock(), aclose=AsyncMock(), input=Mock(), output=Mock(), interrupt=Mock())
+
+    def construct(**_):
+        ctx.room.is_recording = True
+        handlers["room_updated"]()
+        return session
+
+    monkeypatch.setattr(m, "AgentSession", construct)
+    monkeypatch.setattr(m, "_santa_stt", Mock())
+    monkeypatch.setattr(m, "_vad_for", Mock())
+    monkeypatch.setattr(m.elevenlabs, "TTS", Mock())
+
+    async def run():
+        await m._run_santa_session(ctx, {}, participant, m._FaceTimeGreeting({}))
+
+    asyncio.run(run())
+    session.start.assert_not_called()
+    session.aclose.assert_awaited_once()
+    ctx.api.room.delete_room.assert_awaited_once()
+    assert receipts(capsys) == ["Santa refused reason=recording"]
 
 
 def test_santa_failure_reports_one_error_type_without_sdk_log_context(capsys):

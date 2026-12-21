@@ -243,12 +243,20 @@ def test_real_agent_session_greets_once_and_answers_next_turn(monkeypatch, late_
 @pytest.mark.parametrize("ending", ["hangup", "handoff", "quiet_twice", "cap", "recording", "cancel"])
 def test_santa_pinned_session_keeps_words_out_of_tts_logs_and_persistence(monkeypatch, caplog, capsys, tmp_path, ending):
     async def run():
-        monkeypatch.setenv("HOME", str(tmp_path))
-        log_disable = logging.root.manager.disable
+        home, state, cwd, temp = (tmp_path / name for name in ("home", "state", "work", "temp"))
+        for path in (home, state, cwd, temp):
+            path.mkdir()
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("TMPDIR", str(temp))
+        monkeypatch.chdir(cwd)
+        monkeypatch.setattr(m.santa_window, "STATE_DIR", state)
+        monkeypatch.setattr(m.santa_window.SantaWindow.__init__, "__defaults__", (state,))
+        monkeypatch.setattr(m.santa_window.tempfile, "tempdir", str(temp))
+        monkeypatch.setattr(m.multiprocessing, "parent_process", lambda: object())
         if ending in ("handoff", "quiet_twice"):
             monkeypatch.setattr(santa_script.SantaScript, "quiet_seconds", property(lambda _: 0.1))
         if ending == "cap":
-            monkeypatch.setattr(m, "GUEST_MAX_SECONDS", 0.5)
+            monkeypatch.setattr(m, "SANTA_MAX_SECONDS", 0.8)
             monkeypatch.setattr(m, "SANTA_GOODBYE_GRACE_S", 0.2)
         recognizer, detector, voice = _STT(), _VAD(), _TTS()
         monkeypatch.setattr(m.deepgram, "STT", stt_factory := Mock(return_value=recognizer))
@@ -263,6 +271,7 @@ def test_santa_pinned_session_keeps_words_out_of_tts_logs_and_persistence(monkey
         states = asyncio.Queue()
         replies = asyncio.Queue()
         transcripts = []
+        interrupts = []
         close_entered = asyncio.Event()
         close_continue = asyncio.Event()
 
@@ -279,6 +288,13 @@ def test_santa_pinned_session_keeps_words_out_of_tts_logs_and_persistence(monkey
                 await start(agent=agent, record=record)
 
             session.start = start_without_room
+            interrupt = session.interrupt
+
+            def note_interrupt(**kwargs):
+                interrupts.append(kwargs)
+                return interrupt(**kwargs)
+
+            session.interrupt = note_interrupt
             close = session.aclose
 
             async def held_close():
@@ -299,7 +315,8 @@ def test_santa_pinned_session_keeps_words_out_of_tts_logs_and_persistence(monkey
         room = SimpleNamespace(
             name="facetime-1900000000", is_recording=False,
             remote_participants={participant.identity: participant},
-            local_participant=SimpleNamespace(set_track_subscription_permissions=Mock(), track_publications={}),
+            local_participant=SimpleNamespace(set_track_subscription_permissions=Mock(), set_attributes=AsyncMock(),
+                                              track_publications={}),
             on=lambda name, handler: listeners.setdefault(name, handler),
             off=lambda name, handler: listeners.pop(name),
         )
@@ -313,7 +330,8 @@ def test_santa_pinned_session_keeps_words_out_of_tts_logs_and_persistence(monkey
         async def call():
             async with gate.timeout:
                 gate.use_bridge_speech()
-                await m._run_santa_session(ctx, {}, participant, gate)
+                started = asyncio.get_running_loop().time() - (0.3 if ending == "cap" else 0)
+                await m._run_santa_session(ctx, {}, participant, gate, job_started=started)
 
         async def wait_state(state):
             async with asyncio.timeout(1):
@@ -377,6 +395,9 @@ def test_santa_pinned_session_keeps_words_out_of_tts_logs_and_persistence(monkey
             else:
                 ctx.api.room.delete_room.assert_awaited_once_with(m.api.DeleteRoomRequest(room=room.name))
             assert " ".join(voice.requests) == " ".join(expected)
+            room.local_participant.set_attributes.assert_awaited_once_with({"joelclaw.mode": "santa"})
+            if ending == "cap":
+                assert not interrupts
             agent, record, options = starts[0]
             assert not agent.tools and record is False
             assert options.text_input is options.text_output is False
@@ -384,7 +405,7 @@ def test_santa_pinned_session_keeps_words_out_of_tts_logs_and_persistence(monkey
             stt_factory.assert_called_once_with(mip_opt_out=True)
             for spy in blocked.values():
                 spy.assert_not_called()
-            assert not list(tmp_path.rglob("*"))
+            assert all(not list(path.rglob("*")) for path in (home, state, cwd, temp))
             streams = capsys.readouterr()
             combined = streams.out + streams.err + caplog.text
             assert "Junibell" not in combined and "moonboat" not in combined
@@ -392,7 +413,7 @@ def test_santa_pinned_session_keeps_words_out_of_tts_logs_and_persistence(monkey
             assert streams.out.count("Santa call happened duration_minutes=") == 1
             assert ("Santa session ended reason=recording" in streams.out) is (ending == "recording")
             assert ("Santa session error type=CancelledError" in streams.out) is (ending == "cancel")
-            assert logging.root.manager.disable == log_disable
+            assert logging.root.manager.disable == logging.CRITICAL
             assert listeners == {}
         finally:
             close_continue.set()
@@ -400,7 +421,11 @@ def test_santa_pinned_session_keeps_words_out_of_tts_logs_and_persistence(monkey
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-    asyncio.run(run())
+    previous = logging.root.manager.disable
+    try:
+        asyncio.run(run())
+    finally:
+        logging.disable(previous)
 
 
 @pytest.mark.parametrize("facetime", [True, False], ids=["facetime", "inbound-sip"])

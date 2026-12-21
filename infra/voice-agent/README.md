@@ -99,7 +99,9 @@ handles, smoke/canary rooms, and all SIP calls keep their existing routes. There
 no SIP Santa arm. A window is not a reservation for a particular family. It defaults
 to 30 minutes, can be as short as one minute, and cannot renew or exceed 120 minutes.
 Calls keep the mode chosen at admission. `status` or the next eligible admission
-prunes expired state and logs expiry.
+prunes expired state. A signed guest claim with an unsupported handle or a malformed
+`facetime-` room is refused while armed rather than sent to the normal guest path.
+The configured normal allowlist keeps its existing route too.
 
 Install `santa-state.conf` as the `voice-agent.service.d/santa-state.conf` drop-in:
 
@@ -120,7 +122,8 @@ uv run --frozen python santa_window.py disarm
 ```
 
 `arm` and `status` require the local service to be active and verify its user and
-private `StateDirectory`. `disarm` works with the service stopped. This is not a count
+private `StateDirectory`. `disarm` also works with the service stopped or a corrupt window file. Each command
+reports one JSON object. This is not a count
 of LiveKit registrations. The desk inventories dispatch workers before arming:
 a worker outside this window could otherwise pick up on the normal recorded path.
 
@@ -136,9 +139,11 @@ Santa emits content-free refusal/error lines and one duration receipt per opened
 without SDK room/participant log context. Transport metadata is separate.
 
 After a wish, the next child has 30 seconds to take over. Earlier in the script,
-Santa nudges once and says goodbye on the second quiet spell. At the guest cap,
-Santa reserves the last few seconds for the same goodbye. After playout (or the
-backstop), the worker deletes the LiveKit room to stop provider audio. The Mini
+Santa nudges once per question and resets the nudge for each child. Santa caps the
+call at 480 seconds from job entry, before the Mini's 600-second cap from dial.
+The goodbye measured 4.703 seconds in the shipped FaceTime voice; the worker
+reserves that plus three seconds. After playout (or the backstop), the worker deletes
+the LiveKit room to stop provider audio. The Mini
 bridge does not turn that into a FaceTime hang-up; the goodbye asks the grown-up
 to hang up.
 
@@ -150,8 +155,9 @@ operator environment with the usual LiveKit credentials, read each room without 
 uv run --frozen python santa_observer.py "facetime-$ROOM_EPOCH" --worker-host "$EXPECTED_WORKER_HOST"
 ```
 
-The observer uses server `ListParticipants`, not a second media participant. It checks
-the reported host and agent state, not the opener. Separately hear the Santa opener,
+The observer uses the server APIs, not a second media participant. It checks the
+reported host, agent state, and `joelclaw.mode=santa`. It watches until the room
+ends and fails if it sees another agent. Separately hear the Santa opener,
 replies and goodbye. Require the expected worker on every call, opt-out on the request,
 one duration receipt per opened call, and no retained call content or side effects.
 Audit LiveKit egress, provider account settings and bridge recording separately.

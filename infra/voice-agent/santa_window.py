@@ -1,4 +1,4 @@
-"""Worker-local Santa window for verified inbound FaceTime guests only."""
+"""Worker-local Santa window for verified inbound and outbound FaceTime guests."""
 
 import argparse
 import fcntl
@@ -33,9 +33,14 @@ def log(message: str, *, level: str = "INFO") -> None:
 
 
 class SantaWindow:
-    def __init__(self, directory: Path = STATE_DIR) -> None:
+    def __init__(self, directory: Path = STATE_DIR, *, emit_events: bool = True) -> None:
         self.directory = directory
         self.state_path = directory / "window.json"
+        self.emit_events = emit_events
+
+    def _event(self, event: str) -> None:
+        if self.emit_events:
+            log(f"Santa window event={event}")
 
     @contextmanager
     def _locked(self):
@@ -91,7 +96,7 @@ class SantaWindow:
             raise ValueError("Santa window clock is too far in the future")
         if now >= state["expires"]:
             self._write({})
-            log("Santa window event=expired")
+            self._event("expired")
             return {}
         return state
 
@@ -106,7 +111,7 @@ class SantaWindow:
                 raise ValueError("window already armed; disarm before replacing")
             expires = now + minutes * 60
             self._write({"armed": now, "expires": expires})
-            log("Santa window event=armed")
+            self._event("armed")
             return expires
 
     def admit(self, *, now: float | None = None) -> bool:
@@ -115,9 +120,10 @@ class SantaWindow:
 
     def disarm(self) -> None:
         with self._locked() as present:
-            if present and self._read():
+            if present:
+                # Replace even malformed state; disarm is the recovery path.
                 self._write({})
-                log("Santa window event=disarmed")
+                self._event("disarmed")
 
     def status(self) -> float | None:
         with self._locked() as present:
@@ -149,9 +155,12 @@ def main() -> None:
     active = unit.get("ActiveState") == "active"
     service = {"worker_host": socket.gethostname().split(".", 1)[0] or "unknown",
                "local_voice_service_active": active, "note": WORKER_CHECK}
+    def exit_failed(reason: str) -> None:
+        print(json.dumps({**service, "result": "error", "reason": reason}), flush=True)
+        parser.exit(2)
+
     if args.command != "disarm" and not active:
-        print(json.dumps(service))
-        parser.exit(2, "Santa window unavailable: local voice-agent.service is not confirmed active.\n")
+        exit_failed("service_not_active")
     try:
         uid = pwd.getpwnam(unit.get("User", "")).pw_uid
         state = STATE_DIR.stat()
@@ -159,18 +168,20 @@ def main() -> None:
                 or not STATE_DIR.is_dir() or STATE_DIRECTORY not in unit.get("StateDirectory", "").split()):
             raise ValueError("wrong user, directory or permissions")
     except (KeyError, OSError, ValueError):
-        print(json.dumps(service))
-        parser.exit(2, "Santa window unavailable: run as the service user with its private StateDirectory configured.\n")
+        exit_failed("state_directory_or_service_user")
 
-    window = SantaWindow(STATE_DIR)
+    window = SantaWindow(STATE_DIR, emit_events=False)
     try:
         if args.command == "arm":
-            window.arm(minutes=args.minutes)
+            expires = window.arm(minutes=args.minutes)
         elif args.command == "disarm":
             window.disarm()
-        print(json.dumps({**service, "expires_unix": window.status()}))
+            expires = None
+        else:
+            expires = window.status()
+        print(json.dumps({**service, "result": "ok", "expires_unix": expires}), flush=True)
     except (OSError, ValueError):
-        parser.exit(2, "Santa window command failed; check local state or arguments.\n")
+        exit_failed("state_or_arguments")
 
 
 if __name__ == "__main__":

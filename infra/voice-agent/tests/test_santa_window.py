@@ -82,7 +82,9 @@ def invoke(monkeypatch, window, capsys):
                 assert check.call_args.args[0] == [
                     "systemctl", "show", "voice-agent.service", "--property=ActiveState,User,StateDirectory",
                 ]
-        return json.loads(capsys.readouterr().out.splitlines()[-1])
+        result = capsys.readouterr()
+        assert not result.err and len(result.out.splitlines()) == 1
+        return json.loads(result.out)
 
     return cli
 
@@ -94,6 +96,7 @@ def test_cli_arm_status_disarm(invoke, window):
     assert "desk" in armed["note"] and "only dispatch worker" in armed["note"]
     assert window.admit()
     assert armed == invoke("status")
+    window.state_path.write_text("{corrupt and unreadable json")
     disarmed = invoke("disarm", active=False)
     assert disarmed["local_voice_service_active"] is False
     assert disarmed["expires_unix"] is None
@@ -111,8 +114,10 @@ def test_cli_refuses_without_verified_service_user_and_state_directory(invoke, w
         invoke(command, active=failure != "inactive",
                state_dir="something-else" if failure == "wrong_directory" else santa.STATE_DIRECTORY)
     output = capsys.readouterr()
-    assert "unavailable" in output.err
+    assert not output.err
     report = json.loads(output.out)
+    assert report["result"] == "error"
+    assert report["reason"] == ("service_not_active" if failure == "inactive" else "state_directory_or_service_user")
     assert report["worker_host"] == "voice-test"
     assert report["local_voice_service_active"] is (failure != "inactive")
     assert not window.state_path.exists()
