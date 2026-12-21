@@ -33,9 +33,9 @@ A replacement admitted under the same identity can receive audio during the sign
 
 ### When FaceTime greets
 
-A valid bridge hint of `speech` opens after session startup. An exact `chime` hint waits for three consecutive seconds of decoded quiet audio from the bridge's microphone, before noise cancellation. RMS above about −48 dBFS or a gap in received frames resets the count. Steady ring audio and pickup noise delay the greeting; a quiet line can open without transcription. This measures quiet on the received track, not whether a person answered. Without either hint, a word from transcription opens the call. If the gate never opens, the call leaves silently after the configured budget (60 seconds by default, including startup).
+A valid bridge hint of `speech` opens after session startup. An exact `chime` hint waits for three consecutive seconds of decoded quiet audio from the bridge's microphone, before noise cancellation. RMS above about −48 dBFS or a gap in received frames resets the count. A transcribed word can also open the call after six seconds from the bridge join, or immediately if that quiet stream fails or ends. Steady ringing is not quiet, but a four-second gap between rings can meet the quiet threshold. Without either hint, a transcribed word opens the call. If the gate never opens, the call leaves silently after the configured budget (60 seconds by default, including startup).
 
-The FaceTime opener can play without waiting for LiveKit to call the line silent a second time. Opening transcripts are still drained to prevent a duplicate reply. Normal turns are still interruptible.
+The FaceTime opener can play without waiting for LiveKit to call the line silent a second time. Opening transcripts are still drained to prevent a duplicate reply. Recognized turns that overlap the greeting wait for playout before the normal, interruptible reply.
 
 ## Run
 

@@ -91,10 +91,12 @@ class _TTS(tts.TTS):
 
 
 class _SilentSink(io.AudioOutput):
-    def __init__(self):
+    def __init__(self, *, hold_opener=False):
         super().__init__(label="test", capabilities=io.AudioOutputCapabilities(pause=False))
         self.duration = 0.0
         self.first_audio = asyncio.Event()
+        self.flushed = asyncio.Event()
+        self.hold_opener = hold_opener
 
     async def capture_frame(self, frame):
         await super().capture_frame(frame)
@@ -103,6 +105,12 @@ class _SilentSink(io.AudioOutput):
 
     def flush(self):
         super().flush()
+        self.flushed.set()
+        if not self.hold_opener:
+            self.finish_playout()
+
+    def finish_playout(self):
+        self.hold_opener = False
         if self.duration:
             self.on_playback_finished(playback_position=self.duration, interrupted=False)
             self.duration = 0.0
@@ -115,7 +123,8 @@ class _SilentSink(io.AudioOutput):
 
 
 @pytest.mark.parametrize("late_final", [False, True], ids=["short-hello", "no-stt-endpoint"])
-def test_real_agent_session_greets_once_and_answers_next_turn(monkeypatch, late_final):
+@pytest.mark.parametrize("overlap", [False, True], ids=["after-greeting", "over-greeting"])
+def test_real_agent_session_greets_once_and_answers_next_turn(monkeypatch, late_final, overlap):
     async def run():
         # Exercise the SDK's VAD-driven turn scheduling without downloading the semantic model.
         monkeypatch.setattr(m, "EnglishModel", lambda: "vad")
@@ -129,7 +138,7 @@ def test_real_agent_session_greets_once_and_answers_next_turn(monkeypatch, late_
         session = m.AgentSession(
             stt=recognizer, vad=detector, llm=model, tts=voice, turn_handling=options,
         )
-        session.output.audio = sink = _SilentSink()
+        session.output.audio = sink = _SilentSink(hold_opener=overlap)
         states = asyncio.Queue()
         replies = asyncio.Queue()
         gate = m._FaceTimeGreeting({"facetime": {"listen_timeout_s": 2}})
@@ -186,18 +195,29 @@ def test_real_agent_session_greets_once_and_answers_next_turn(monkeypatch, late_
             if not late_final:
                 stream.send(stt.SpeechEventType.END_OF_SPEECH)
             await vad_event(vad.VADEventType.END_OF_SPEECH, "listening")
+            question = "It's Sam."
+
+            async def caller_turn():
+                await vad_event(vad.VADEventType.START_OF_SPEECH, "speaking")
+                stream.send(stt.SpeechEventType.FINAL_TRANSCRIPT, question)
+                await vad_event(vad.VADEventType.END_OF_SPEECH, "listening")
+
+            if overlap:
+                await asyncio.wait_for(sink.flushed.wait(), 0.5)
+                assert session.current_speech is handles[0] and not handles[0].done()
+                await caller_turn()
+                await asyncio.sleep(2 * min_delay)
+                assert not handles[0].done()
+                sink.finish_playout()
             await asyncio.wait_for(handles[0].wait_for_playout(), 1)
             assert await asyncio.wait_for(replies.get(), 1) == "Hello there."
-            await asyncio.sleep(2 * min_delay)
-            assert replies.empty()
-            assert len(model.requests) == 1
             assert any("Ask who's calling" in piece for piece in model.requests[0])
-            assert voice.requests == ["Hello there."]
-
-            await vad_event(vad.VADEventType.START_OF_SPEECH, "speaking")
-            question = "What is next?"
-            stream.send(stt.SpeechEventType.FINAL_TRANSCRIPT, question)
-            await vad_event(vad.VADEventType.END_OF_SPEECH, "listening")
+            if not overlap:
+                await asyncio.sleep(2 * min_delay)
+                assert replies.empty()
+                assert len(model.requests) == 1
+                assert voice.requests == ["Hello there."]
+                await caller_turn()
             assert await asyncio.wait_for(replies.get(), 1) == "Hello there."
             assert len(model.requests) == 2 and question in model.requests[1]
             assert len(handles) == 2 and handles[1].allow_interruptions

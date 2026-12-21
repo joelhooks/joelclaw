@@ -247,7 +247,7 @@ def test_greeting(monkeypatch, caplog, tmp_path, path, heard, opens, opener, end
             if not opens:
                 await asyncio.wait_for(call, 0.5)
                 assert len(shutdowns) == 1
-                missing = "quiet after chime" if chime else "caller speech"
+                missing = "quiet or caller speech after chime" if chime else "caller speech"
                 assert caplog.text.count(f"FaceTime no {missing} in 0.15 s, leaving") == 1
                 assert "FaceTime caller spoke" not in caplog.text
                 assert not spoken and not hangups and not spawn.called

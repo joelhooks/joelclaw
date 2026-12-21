@@ -39,6 +39,7 @@ import voice_snapshot
 from voice_recall import run_recall_work
 from livekit import api, rtc
 from livekit.agents import Agent, AgentSession, ModelSettings, StopResponse, TurnHandlingOptions, WorkerOptions, cli, function_tool, room_io, stt
+from livekit.agents.voice import SpeechHandle
 from livekit.agents.voice.amd import AMD, AMDCategory
 from livekit.plugins import deepgram, elevenlabs, noise_cancellation, openai, silero
 from livekit.plugins.turn_detector.english import EnglishModel
@@ -1993,6 +1994,7 @@ _FACETIME_LISTEN_TIMEOUT_S = 60.0
 _FACETIME_OPENING_SOFT_CAP_S = 2.0
 _FACETIME_OPENING_HARD_CAP_S = 6.0
 _FACETIME_CHIME_QUIET_S = 3.0
+_FACETIME_CHIME_WORD_FALLBACK_S = 6.0
 _FACETIME_CHIME_QUIET_RMS = 128  # about -48 dBFS for signed 16-bit PCM
 _FACETIME_CHIME_FRAME_GAP_S = 0.25
 _FACETIME_STT_ANNOTATION = re.compile(r"\[[^\]]*\]|\([^)]*\)|<[^>]*>")
@@ -2016,7 +2018,9 @@ class _FaceTimeGreeting:
         self._spoke_at: float | None = None
         self._bridge_spoke = False
         self._chime_bridge: rtc.RemoteParticipant | None = None
+        self._chime_words_at = self._joined_at
         self._chime_quiet = False
+        self._opener: SpeechHandle | None = None
         self._segment_finalized = False
         self._first_utterance_ended = False
         self._closed = False
@@ -2029,6 +2033,17 @@ class _FaceTimeGreeting:
 
     def use_chime_quiet(self, participant: rtc.RemoteParticipant) -> None:
         self._chime_bridge = participant
+        self._chime_words_at = self._loop.time() + _FACETIME_CHIME_WORD_FALLBACK_S
+
+    def _open_on_word_if_allowed(self) -> None:
+        if self._closed or self._ready.is_set() or self._spoke_at is None:
+            return
+        now = self._loop.time()
+        if self._chime_words_at <= now < self._deadline:
+            # For chime, wait() still has to stop the raw PCM listener before greeting.
+            if self._chime_bridge is None:
+                self.timeout.reschedule(None)
+            self._ready.set()
 
     async def _listen_for_chime_quiet(self, participant: rtc.RemoteParticipant) -> None:
         rate = 16_000
@@ -2043,7 +2058,7 @@ class _FaceTimeGreeting:
             )) as stream:
                 async for event in stream:
                     now = self._loop.time()
-                    if self._closed or now >= self._deadline:
+                    if self._ready.is_set() or now >= self._deadline:
                         return
                     if now - last_frame_at > _FACETIME_CHIME_FRAME_GAP_S:
                         quiet_samples = 0
@@ -2071,6 +2086,9 @@ class _FaceTimeGreeting:
                     return
         except Exception as exc:
             logger.warning("FaceTime chime audio unavailable (%s)", type(exc).__name__)
+        if not self._chime_quiet:
+            self._chime_words_at = self._loop.time()
+            self._open_on_word_if_allowed()
 
     def forward(self, event: stt.SpeechEvent) -> bool:
         kind = event.type
@@ -2107,9 +2125,7 @@ class _FaceTimeGreeting:
             if (self._bridge_spoke or now < self._deadline) and any(c.isalpha() for c in text):
                 self._spoke_at = now
                 self._segment_finalized = final
-                if not self._bridge_spoke and self._chime_bridge is None:
-                    self.timeout.reschedule(None)
-                    self._ready.set()
+                self._open_on_word_if_allowed()
         return usage
 
     def on_close(self, _event=None) -> None:
@@ -2119,8 +2135,8 @@ class _FaceTimeGreeting:
     def leave_silently(self, ctx) -> None:
         self.on_close()
         if self._chime_bridge is not None:
-            logger.info("FaceTime no quiet after chime in %g s, leaving", self.timeout_s)
-            ctx.shutdown(reason="no quiet after FaceTime chime")
+            logger.info("FaceTime no quiet or caller speech after chime in %g s, leaving", self.timeout_s)
+            ctx.shutdown(reason="no quiet or caller speech after FaceTime chime")
         else:
             logger.info("FaceTime no caller speech in %g s, leaving", self.timeout_s)
             ctx.shutdown(reason="no caller speech in FaceTime room")
@@ -2129,9 +2145,12 @@ class _FaceTimeGreeting:
         if self._chime_bridge is not None and not self._ready.is_set():
             async with asyncio.TaskGroup() as tasks:
                 listener = tasks.create_task(self._listen_for_chime_quiet(self._chime_bridge))
+                # A word heard during the quiet window still counts at the deadline.
+                word_timer = self._loop.call_at(self._chime_words_at, self._open_on_word_if_allowed)
                 try:
                     await self._ready.wait()
                 finally:
+                    word_timer.cancel()
                     if not self._chime_quiet:
                         listener.cancel()
         else:
@@ -2144,14 +2163,29 @@ class _FaceTimeGreeting:
             self.timeout.reschedule(None)
             logger.info("FaceTime chime followed by %.0f s of quiet; greeting", _FACETIME_CHIME_QUIET_S)
         elif self._spoke_at is not None:
-            logger.info("FaceTime caller spoke after %.2f s", self._spoke_at - self._joined_at)
+            if self._chime_bridge is not None:
+                self.timeout.reschedule(None)
+                logger.info("FaceTime chime fallback; greeting on caller speech")
+            else:
+                logger.info("FaceTime caller spoke after %.2f s", self._spoke_at - self._joined_at)
         return True
 
     def queue_opener(self, session: AgentSession, prompt: str) -> None:
         # The caller's first utterance is already being drained by forward().
         # Don't make this one reply also wait for LiveKit's VAD silence.
-        session.generate_reply(user_input=prompt, allow_interruptions=False)
+        self._opener = session.generate_reply(user_input=prompt, allow_interruptions=False)
         self.opener_queued = True
+
+    async def wait_for_opener(self, event: stt.SpeechEvent) -> bool:
+        if event.type == stt.SpeechEventType.RECOGNITION_USAGE:
+            return True
+        if (opener := self._opener) is not None and not opener.done():
+            # LiveKit drops a completed turn while this non-interruptible speech
+            # is current. Hold the first eligible event at the STT iterator and
+            # let the normal SDK turn path catch up after playback.
+            logger.info("FaceTime post-opening input held until greeting playout")
+            await opener.wait_for_playout()
+        return not self._closed
 
 
 class _FaceTimeListening:
@@ -2163,7 +2197,7 @@ class _FaceTimeListening:
         # Keep pre-opening transcripts out of both preemptive and committed turns.
         async with aclosing(Agent.default.stt_node(self, audio, model_settings)) as events:
             async for event in events:
-                if self.greeting.forward(event):
+                if self.greeting.forward(event) and await self.greeting.wait_for_opener(event):
                     yield event
 
 
@@ -2967,7 +3001,7 @@ async def entrypoint(ctx) -> None:
         )
         await _run_connected_call(ctx, cfg, allowed_callers, guest_room, slow_context_task, None)
         return
-    # Include room/agent startup in the listen budget; the STT node disarms it on the first word.
+    # Include room/agent startup in the listen budget; the greeting gate disarms it when ready.
     try:
         async with greeting.timeout:
             await _run_connected_call(ctx, cfg, allowed_callers, guest_room, None, greeting)

@@ -70,9 +70,10 @@ def test_only_three_continuous_seconds_of_received_quiet_open_a_chime_call(monke
         gate = m._FaceTimeGreeting({"facetime": {"listen_timeout_s": 1}})
         gate.use_chime_quiet(bridge)
         quiet = pcm_frame(SILENCE)
-        now = asyncio.get_running_loop().time()
+        loop = asyncio.get_running_loop()
+        now = loop.time()
         if signal == "frame-gap":
-            monkeypatch.setattr(gate, "_loop", SimpleNamespace(time=lambda: now))
+            monkeypatch.setattr(gate, "_loop", SimpleNamespace(time=lambda: now, call_at=loop.call_at))
         async with gate.timeout:
             call = asyncio.create_task(gate.wait())
             try:
@@ -113,6 +114,55 @@ def test_only_three_continuous_seconds_of_received_quiet_open_a_chime_call(monke
                         type=stt.SpeechEventType.FINAL_TRANSCRIPT,
                         alternatives=[stt.SpeechData(language="en", text="My next question")],
                     ))
+            finally:
+                if not call.done():
+                    call.cancel()
+                    await asyncio.gather(call, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["unavailable", "eof", "word-before-cap", "word-after-cap"])
+def test_chime_falls_back_to_words(monkeypatch, mode):
+    async def run():
+        audio = Audio()
+        exhausted = asyncio.Event()
+        monkeypatch.setattr(m, "_FACETIME_CHIME_WORD_FALLBACK_S", 0.08)
+
+        class EndedAudio(Audio):
+            async def __aiter__(self):
+                exhausted.set()
+                return
+                yield  # async iterator with no frames
+
+        def open_audio(**_):
+            if mode == "unavailable":
+                exhausted.set()
+                raise RuntimeError("fixture stream unavailable")
+            return EndedAudio() if mode == "eof" else audio
+
+        monkeypatch.setattr(m.rtc.AudioStream, "from_participant", open_audio)
+        gate = m._FaceTimeGreeting({"facetime": {"listen_timeout_s": 1}})
+        gate.use_chime_quiet(Mock())
+        word = stt.SpeechEvent(
+            type=stt.SpeechEventType.FINAL_TRANSCRIPT,
+            alternatives=[stt.SpeechData(language="en", text="Hello there")],
+        )
+        async with gate.timeout:
+            call = asyncio.create_task(gate.wait())
+            try:
+                if mode in {"unavailable", "eof"}:
+                    await asyncio.wait_for(exhausted.wait(), 0.5)
+                else:
+                    await audio.send([pcm_frame(RING)] * (QUIET_FRAMES * 2))
+                    if mode == "word-after-cap":
+                        await asyncio.sleep(0.1)
+                assert not call.done()  # An unavailable/noisy line alone isn't speech.
+                assert not gate.forward(word)  # The word which opens is still drained.
+                if mode == "word-before-cap":
+                    assert gate.timeout.when() is not None
+                assert await asyncio.wait_for(call, 0.5)
+                assert gate.timeout.when() is None
             finally:
                 if not call.done():
                     call.cancel()
