@@ -1,11 +1,13 @@
 """Exercise the pinned AgentSession's turn pipeline without RoomIO or providers."""
 
 import asyncio
+import struct
 import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from livekit import rtc
 from livekit.agents import llm, stt, tts, vad
 from livekit.agents.voice import io
 
@@ -224,6 +226,85 @@ def test_real_agent_session_greets_once_and_answers_next_turn(monkeypatch, late_
             assert voice.requests == ["Hello there.", "Hello there."]
         finally:
             await session.aclose()
+            if not call.done():
+                call.cancel()
+            (result,) = await asyncio.gather(call, return_exceptions=True)
+            if isinstance(result, Exception):
+                raise result
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("facetime", [True, False], ids=["facetime", "inbound-sip"])
+def test_real_sdk_stt_input_during_uninterruptible_speech(monkeypatch, facetime):
+    async def run():
+        monkeypatch.setattr(m, "EnglishModel", lambda: "vad")
+        recognizer = _STT()
+        sessions = []
+        sdk_session = m.AgentSession
+        sink = _SilentSink(hold_opener=True)
+
+        def start_pinned_session(**kwargs):
+            session = sdk_session(**kwargs)
+            sessions.append(session)
+            session.output.audio = sink
+            start = session.start
+
+            async def start_without_room(*, agent, **_):
+                await start(agent=agent, record=False)
+                if not facetime:
+                    # Use a non-interruptible utterance on the actual SIP
+                    # options so the comparison exercises the same SDK gate.
+                    session.say("Hello", allow_interruptions=False)
+
+            session.start = start_without_room
+            if not facetime:
+                session.generate_reply = Mock()  # Skip the unrelated SIP opener.
+            return session
+
+        monkeypatch.setattr(m, "AgentSession", start_pinned_session)
+        monkeypatch.setattr(m.deepgram, "STT", lambda: recognizer)
+        monkeypatch.setattr(m, "build_llm", lambda _: _LLM())
+        monkeypatch.setattr(m, "build_tts", lambda _: _TTS())
+        monkeypatch.setattr(m, "_vad_for", lambda _: _VAD())
+        monkeypatch.setattr(m, "call_tracker", Mock())
+        monkeypatch.setattr(m, "_save_guest_transcript", Mock())
+        gate = m._FaceTimeGreeting({}) if facetime else None
+        room = "facetime-frames-test" if facetime else "voice-frames-test"
+        ctx = SimpleNamespace(room=SimpleNamespace(name=room), shutdown=Mock())
+
+        async def call_guest():
+            if gate is None:
+                await m._run_guest_session(ctx, {}, "+15555550101")
+                return
+            async with gate.timeout:
+                gate.use_bridge_speech()
+                await m._run_guest_session(ctx, {}, m.FACETIME_GUEST_CALLER, greeting=gate)
+
+        call = asyncio.create_task(call_guest())
+        try:
+            await asyncio.wait_for(sink.flushed.wait(), 1)
+            await asyncio.wait_for(recognizer.ready.wait(), 1)
+            (session,) = sessions
+            handle = session.current_speech
+            assert handle is not None and not handle.allow_interruptions and not handle.done()
+            received = asyncio.Queue()
+            push_frame = recognizer.recognizer.push_frame
+
+            def capture_stt_frame(frame):
+                received.put_nowait(bytes(frame.data))
+                push_frame(frame)
+
+            monkeypatch.setattr(recognizer.recognizer, "push_frame", capture_stt_frame)
+            pcm = struct.pack("<320h", *([2048, -2048] * 160))
+            session._activity.push_audio(rtc.AudioFrame(pcm, sample_rate=16000, num_channels=1,
+                                                       samples_per_channel=320))
+            assert await asyncio.wait_for(received.get(), 1) == (pcm if facetime else bytes(len(pcm)))
+            assert not handle.done()
+        finally:
+            sink.finish_playout()
+            if sessions:
+                await sessions[0].aclose()
             if not call.done():
                 call.cancel()
             (result,) = await asyncio.gather(call, return_exceptions=True)

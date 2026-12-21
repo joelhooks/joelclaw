@@ -151,7 +151,7 @@ def _room_options() -> room_io.RoomOptions:
     )
 
 
-def _turn_handling_options(cfg: dict, *, semantic: bool = False) -> TurnHandlingOptions:
+def _turn_handling_options(cfg: dict, *, semantic: bool = False, facetime: bool = False) -> TurnHandlingOptions:
     """Barge-in tuning, overridable via the local config's `audio:` section.
     Defaults biased against background noise: interrupting ShitRat requires
     sustained speech with actual words, and false barge-ins resume the reply."""
@@ -162,6 +162,9 @@ def _turn_handling_options(cfg: dict, *, semantic: bool = False) -> TurnHandling
         "false_interruption_timeout": float(audio.get("false_interruption_timeout", 2.0)),
         "resume_false_interruption": bool(audio.get("resume_false_interruption", True)),
     })
+    if facetime:
+        # The opener cannot be interrupted, but its overlap with caller speech still needs STT.
+        options["interruption"]["discard_audio_if_uninterruptible"] = False
     # Keep turn detection local for every caller, including guest sessions.
     options["turn_detection"] = EnglishModel()
     options["preemptive_generation"] = {"enabled": True}
@@ -2228,7 +2231,7 @@ async def _run_guest_session(
     session = AgentSession(
         stt=deepgram.STT(), llm=build_llm(cfg), tts=tts_instance,
         vad=_vad_for(ctx),
-        turn_handling=_turn_handling_options(cfg),
+        turn_handling=_turn_handling_options(cfg, facetime=greeting is not None),
     )
     agent = (_FaceTimeGuestAgent if greeting else Agent)(instructions=_guest_instructions())
     if greeting is not None:
@@ -3194,7 +3197,7 @@ async def _run_connected_call(
         llm=build_llm(cfg),
         tts=tts_instance,
         vad=_vad_for(ctx),
-        turn_handling=_turn_handling_options(cfg, semantic=True),
+        turn_handling=_turn_handling_options(cfg, semantic=True, facetime=greeting is not None),
     )
 
     @session.on("conversation_item_added")
