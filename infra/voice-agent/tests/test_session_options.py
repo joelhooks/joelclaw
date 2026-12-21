@@ -140,7 +140,7 @@ def test_sessions_use_modern_options():
             starts.append(node)
         if isinstance(node.func, ast.Attribute) and node.func.attr == "on" and node.args:
             subscriptions.append(node.args[0])
-    assert sum(any(k.arg == "turn_handling" for k in n.keywords) for n in sessions) == 4
+    assert sum(any(k.arg == "turn_handling" for k in n.keywords) for n in sessions) == 5
     # The own-number SIP canary also pins its input participant and disables text input.
     assert sum(any(k.arg == "room_options" for k in n.keywords) for n in starts) == 5
     assert not any(k.arg == "room_input_options" for n in starts for k in n.keywords)

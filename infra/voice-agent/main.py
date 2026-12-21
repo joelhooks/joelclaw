@@ -3129,6 +3129,7 @@ async def _run_connected_call(
         session = AgentSession(
             stt=deepgram.STT(), llm=build_llm(cfg), tts=tts_instance,
             vad=_vad_for(ctx),
+            turn_handling=_turn_handling_options(cfg),
         )
         if participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP:
             await session.start(agent=_SyntheticCanaryAgent(), room=ctx.room, room_options=room_io.RoomOptions(

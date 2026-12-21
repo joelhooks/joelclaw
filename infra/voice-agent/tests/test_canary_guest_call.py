@@ -74,7 +74,10 @@ def test_fixed_canary_answer_is_only_on_exact_opener_one_time_on_own_sip_leg(mon
         ctx = SimpleNamespace(room=SimpleNamespace(name="voice-canary-answer-test"),
                               wait_for_participant=AsyncMock(return_value=participant))
         session = SimpleNamespace(start=AsyncMock(), say=Mock(), generate_reply=Mock())
-        monkeypatch.setattr(main, "AgentSession", Mock(return_value=session))
+        session_factory = Mock(return_value=session)
+        monkeypatch.setattr(main, "AgentSession", session_factory)
+        detector = Mock()
+        monkeypatch.setattr(main, "EnglishModel", lambda: detector)
         for name in ("_vad_for", "build_tts", "build_llm", "call_tracker"):
             monkeypatch.setattr(main, name, Mock())
         monkeypatch.setattr(main.deepgram, "STT", Mock())
@@ -103,6 +106,7 @@ def test_fixed_canary_answer_is_only_on_exact_opener_one_time_on_own_sip_leg(mon
         # Do not wait out the synthetic branch's teardown grace in this unit test.
         monkeypatch.setattr(main.asyncio, "sleep", AsyncMock())
         await run_call
+        assert session_factory.call_args.kwargs["turn_handling"]["turn_detection"] is detector
         start_options = session.start.await_args.kwargs["room_options"]
         assert start_options.text_input is False and start_options.participant_identity == participant.identity
         agent = session.start.await_args.kwargs["agent"]
