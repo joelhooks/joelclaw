@@ -2316,8 +2316,9 @@ def _save_guest_transcript(
     except Exception as exc:
         error_type = type(exc).__name__
     finally:
-        logger.info("Guest transcript outcome room=%s job=%s outcome=%s caller_turns=%s agent_turns=%s error_type=%s",
-                    room_name, job_id, outcome, caller_turns, agent_turns, error_type)
+        level = logging.ERROR if outcome == "error" else logging.INFO
+        logger.log(level, "Guest transcript outcome room=%s job=%s outcome=%s caller_turns=%s agent_turns=%s error_type=%s",
+                   room_name, job_id, outcome, caller_turns, agent_turns, error_type)
 
 
 # --- Guest outbound: a call we place to one of Joel's friends, on his behalf ---

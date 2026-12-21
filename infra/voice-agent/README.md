@@ -82,7 +82,11 @@ consecutive finals, so a recognizer pause does not fail the check. No match mean
 fails, even if the opener was audible. A match sets `caller_turn_heard`; the observer gives
 the turn a short time to commit, then deletes the room. The call is capped at 120 s.
 
-The JSON names the room, worker host and agent identity (`agent-<job id>`). The deploy executor
-uses those to verify exactly one `Guest transcript outcome` line in the outbound job's log:
+The JSON names the room, worker host and agent identity (`agent-<job id>`). On a timeout,
+use `outbound_action_log_regex` to find the decision for that room in the outbound job's log.
+`action=voicemail` or `action=hangup` means the guest opener was never selected;
+`action=opener` means it was selected and the handshake did not finish.
+
+The deploy executor also verifies exactly one `Guest transcript outcome` line in that log:
 `outcome=saved` with `caller_turns` at least one, no skip or error, and exactly one file with
 matching room metadata. The observer does not read the worker's journal or transcripts.

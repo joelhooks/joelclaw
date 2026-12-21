@@ -1,6 +1,7 @@
 import array
 import asyncio
 import math
+import re
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -162,6 +163,11 @@ def test_first_audio_pass_does_not_hide_caller_turn_timeout(monkeypatch, caller_
         assert verdict["caller_turn_heard"] is caller_turn
         assert verdict["result"] == ("pass" if caller_turn else "fail")
         assert (verdict["error"] is None) is caller_turn
+        if not caller_turn:
+            hint = verdict["outbound_action_log_regex"]
+            for action in ("voicemail", "hangup", "opener"):
+                assert re.search(hint, f"Guest outbound action={action} room=r")
+                assert not re.search(hint, f"Guest outbound action={action} room=r-other")
 
     asyncio.run(run())
 

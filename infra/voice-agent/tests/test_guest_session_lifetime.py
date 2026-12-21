@@ -191,7 +191,7 @@ def test_guest_transcript_non_save_outcomes_are_counted_without_text(monkeypatch
     m._save_guest_transcript(SimpleNamespace(history=history), "call-outbound-guest-test", "Test", job_id="AJ_test")
 
     (outcome,) = [r for r in caplog.records if r.getMessage().startswith("Guest transcript ")]
-    assert outcome.levelname == "INFO"
+    assert outcome.levelname == ("ERROR" if cannot_write else "INFO")
     if cannot_write:
         assert outcome.getMessage() == (
             "Guest transcript outcome room=call-outbound-guest-test job=AJ_test outcome=error "

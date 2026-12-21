@@ -23,6 +23,7 @@ import asyncio
 import json
 import math
 import os
+import re
 import sys
 import time
 from dataclasses import dataclass, field
@@ -123,6 +124,7 @@ class Observation:
             "answered": self.answered,
             "agent_identity": self.agent_identity or None,
             "worker_host": self.worker_host or None,
+            "outbound_action_log_regex": rf"Guest outbound action=(opener|voicemail|hangup) room={re.escape(self.room)}( |$)",
             "agent_spoke": spoke,
             "voiced_s": round(self.meter.voiced_s, 2),
             "first_speech_after_s": round(first - self.started_at, 2) if first else None,
