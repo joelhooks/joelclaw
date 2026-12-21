@@ -23,7 +23,7 @@ import socket
 import re
 import subprocess
 import tempfile
-from collections.abc import AsyncIterable, AsyncIterator, Iterable
+from collections.abc import AsyncIterable, AsyncIterator, Callable, Iterable
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -41,7 +41,7 @@ import voice_desk
 import voice_snapshot
 from voice_recall import run_recall_work
 from livekit import api, rtc
-from livekit.agents import NOT_GIVEN, Agent, AgentSession, JobExecutorType, ModelSettings, StopResponse, TurnHandlingOptions, WorkerOptions, cli, function_tool, room_io, stt
+from livekit.agents import NOT_GIVEN, Agent, AgentSession, ModelSettings, StopResponse, TurnHandlingOptions, WorkerOptions, cli, function_tool, room_io, stt
 from livekit.agents.voice import SpeechHandle
 from livekit.agents.voice.amd import AMD, AMDCategory
 from livekit.plugins import deepgram, elevenlabs, noise_cancellation, openai, silero
@@ -2031,6 +2031,7 @@ class _FaceTimeGreeting:
         self._first_utterance_ended = False
         self._closed = False
         self.opener_queued = False
+        self.santa_selected = False
 
     def use_bridge_speech(self) -> None:
         self._bridge_spoke = True
@@ -2292,19 +2293,28 @@ async def _run_guest_session(
     ctx.shutdown(reason="guest session cap")
 
 
+SANTA_GOODBYE_GRACE_S = 8.0
+SANTA_CLEANUP_TIMEOUT_S = 5.0
+
+
 class _SantaAgent(Agent):
-    def __init__(self, greeting: _FaceTimeGreeting | None) -> None:
+    def __init__(self, greeting: _FaceTimeGreeting, finish: Callable[[], None],
+                 fail: Callable[[Exception], None]) -> None:
         super().__init__(instructions="")
         self.script = santa_script.SantaScript()
         self.greeting = greeting
+        self._finish = finish
+        self._fail = fail
         self.opened = False
+        self._speech: SpeechHandle | None = None
+        self._quiet: asyncio.TimerHandle | None = None
+        self._goodbye: asyncio.TimerHandle | None = None
 
     async def stt_node(self, audio: AsyncIterable[rtc.AudioFrame], model_settings: ModelSettings):
         async with aclosing(Agent.default.stt_node(self, audio, model_settings)) as events:
             async for event in events:
-                if self.greeting is not None:
-                    if not self.greeting.forward(event) or not await self.greeting.wait_for_opener(event):
-                        continue
+                if not self.greeting.forward(event) or not await self.greeting.wait_for_opener(event):
+                    continue
                 if event.type == stt.SpeechEventType.FINAL_TRANSCRIPT and event.alternatives:
                     if signal := santa_script.turn_signal(event.alternatives[0].text):
                         # No provider word offsets or raw text reach SDK history/traces.
@@ -2318,11 +2328,59 @@ class _SantaAgent(Agent):
     def speak(self, line: str) -> SpeechHandle:
         if line not in santa_script.LINES:
             raise ValueError("Santa output must be a fixed line")
-        return self.session.say(line, allow_interruptions=False)
+        self._cancel_quiet()
+        handle = self.session.say(line, allow_interruptions=False)
+        self._speech = handle
+        if line == santa_script.GOODBYE:
+            # Once queued, goodbye is terminal even if a child talks over it.
+            self._goodbye = asyncio.get_running_loop().call_later(SANTA_GOODBYE_GRACE_S, self._finish)
+            handle.add_done_callback(lambda _: self._finish())
+        else:
+            handle.add_done_callback(self._after_playout)
+        return handle
+
+    def _cancel_quiet(self) -> None:
+        if self._quiet is not None:
+            self._quiet.cancel()
+            self._quiet = None
+
+    def _check_quiet(self) -> None:
+        self._cancel_quiet()
+        if (self.opened and self._goodbye is None and self.session.user_state != "speaking"
+                and (self._speech is None or self._speech.done())):
+            self._quiet = asyncio.get_running_loop().call_later(self.script.quiet_seconds, self._on_quiet)
+
+    def _after_playout(self, handle: SpeechHandle) -> None:
+        if handle is self._speech:
+            self._check_quiet()
+
+    def state_changed(self, _event) -> None:
+        self._check_quiet()
+
+    def _try_speak(self, line: str | None) -> None:
+        if line is not None:
+            try:
+                self.speak(line)
+            except Exception as exc:
+                self._fail(exc)
+
+    def _on_quiet(self) -> None:
+        if self.opened:
+            self._try_speak(self.script.on_silence())
+
+    def cap_goodbye(self) -> None:
+        if self.opened:
+            self._try_speak(self.script.finish())
+
+    def stop(self) -> None:
+        self.opened = False
+        self._cancel_quiet()
+        if self._goodbye is not None:
+            self._goodbye.cancel()
 
     async def on_user_turn_completed(self, turn_ctx, new_message) -> None:
-        if self.opened and (line := self.script.on_turn(new_message.text_content or "")):
-            self.speak(line)
+        if self.opened:
+            self._try_speak(self.script.on_turn(new_message.text_content or ""))
         raise StopResponse()
 
 
@@ -2330,121 +2388,181 @@ def _santa_stt(**transport) -> deepgram.STT:
     return deepgram.STT(mip_opt_out=True, **transport)
 
 
-async def _run_santa_session(ctx, cfg: dict, participant, greeting: _FaceTimeGreeting | None) -> None:
-    """Dedicated guest session: never use the normal trackers, model, or save hooks."""
+async def _run_santa_session(ctx, cfg: dict, participant, greeting: _FaceTimeGreeting) -> None:
+    """Dedicated FaceTime guest session with no trackers, model, or save hooks."""
     room = ctx.room
+    loop = asyncio.get_running_loop()
     closed = asyncio.Event()
-    session = None
-    started = None
-    stopped = None
-    error_type = None
+    session = agent = cap = None
+    started = stopped = None
+    refusal = error_type = None
+    drop_room = recording = False
     listeners = []
     call_timeout = asyncio.timeout(GUEST_MAX_SECONDS)
 
-    def note_error(exc) -> None:
+    def note_error(exc: BaseException) -> None:
         nonlocal error_type
         if error_type is None:
-            error_type = type(exc).__name__
+            kind = type(exc).__name__
+            safe_kind = re.fullmatch(r"[A-Za-z_]\w{0,63}", kind, re.ASCII) and not re.search(r"\d{7}", kind)
+            error_type = kind if safe_kind else "Exception"
 
-    def stop(*_args) -> None:
-        nonlocal stopped
-        if stopped is None:
-            stopped = time.monotonic()
-        if greeting is not None:
-            greeting.on_close()
+    def stop(*_args, drop: bool = False) -> None:
+        nonlocal stopped, drop_room
+        drop_room |= drop
+        if closed.is_set():
+            return
+        stopped = loop.time()
+        greeting.on_close()
+        if agent is not None:
+            agent.stop()
         closed.set()
+
+    def fail(exc: Exception) -> None:
+        note_error(exc)
+        stop(drop=started is not None)
+
+    def revoke() -> None:
+        if session is None:
+            return
+        _mute_facetime_audio(room.local_participant)
+        try:
+            session.input.set_audio_enabled(False)
+            session.output.set_audio_enabled(False)
+            session.interrupt(force=True)
+        except RuntimeError:
+            pass  # Not started, or already closed.
+
+    def refuse(reason: str) -> None:
+        nonlocal refusal
+        if refusal is None and started is None:
+            refusal = reason
+        stop(drop=started is not None)
+        revoke()
 
     def on_join(remote) -> None:
         if remote.sid != participant.sid:
-            stop()
-            _mute_facetime_audio(room.local_participant)
-            if session is not None:
-                session.input.set_audio_enabled(False)
-                session.output.set_audio_enabled(False)
+            refuse("second_participant")
 
     def on_leave(remote) -> None:
         if remote.sid == participant.sid:
             stop()
 
-    # Each worker job gets a separate process. SDK/provider exceptions can carry raw
-    # text, so suppress ordinary Python logs until the no-record session is closed.
+    def on_room_update() -> None:
+        nonlocal recording
+        if room.is_recording and not closed.is_set():
+            recording = started is not None
+            refuse("recording")
+
+    async def cleanup() -> None:
+        if drop_room:
+            try:
+                revoke()
+            except Exception as exc:
+                note_error(exc)
+            try:
+                async with asyncio.timeout(SANTA_CLEANUP_TIMEOUT_S):
+                    await ctx.api.room.delete_room(api.DeleteRoomRequest(room=room.name))
+            except Exception as exc:
+                note_error(exc)
+        if session is not None:
+            try:
+                async with asyncio.timeout(SANTA_CLEANUP_TIMEOUT_S):
+                    await session.aclose()
+            except Exception as exc:
+                note_error(exc)
+
+    # Pinned LiveKit uses a separate job process on Linux. SDK/provider exceptions
+    # can contain raw text; never send them through the SDK's log-forwarding queue.
     previous_log_level = logging.root.manager.disable
     logging.disable(logging.CRITICAL)
     try:
         for event, handler in (("participant_connected", on_join), ("participant_disconnected", on_leave),
-                               ("disconnected", stop)):
+                               ("disconnected", stop), ("room_updated", on_room_update)):
             room.on(event, handler)
             listeners.append((event, handler))
-        if room.is_recording or not facetime_room_clean(room.remote_participants.values(), participant.identity, participant.sid):
+        on_room_update()
+        if closed.is_set():
+            return
+        if not facetime_room_clean(room.remote_participants.values(), participant.identity, participant.sid):
+            refuse("second_participant")
             return
         async with asyncio.timeout(5):
             listing = await ctx.api.room.list_rooms(api.ListRoomsRequest(names=[room.name]))
-        if (closed.is_set() or room.is_recording or len(listing.rooms) != 1
-                or listing.rooms[0].name != room.name or listing.rooms[0].active_recording):
+        if closed.is_set():
+            return
+        if len(listing.rooms) != 1 or listing.rooms[0].name != room.name:
+            refuse("listing_mismatch")
+            return
+        if room.is_recording or listing.rooms[0].active_recording:
+            refuse("recording")
             return
         room.local_participant.set_track_subscription_permissions(
             allow_all_participants=False,
             participant_permissions=[rtc.ParticipantTrackPermission(participant_identity=participant.identity, allow_all=True)],
         )
-        options = _room_options()
-        options.participant_identity = participant.identity
-        options.text_input = options.text_output = False
-        private_tts_cfg = _shitrat_tts_cfg(cfg).get("tts", {})
+        options = _facetime_listening_options(participant.identity)
+        options.text_output = False
+        tts_cfg = call_tts_cfg(cfg, room.name, True).get("tts", {})
         voice = elevenlabs.TTS(
-            voice_id=private_tts_cfg.get("voice_id", "bIHbv24MWmeRgasZH58o"),
-            model=private_tts_cfg.get("model", "eleven_turbo_v2_5"),
-            voice_settings=elevenlabs.VoiceSettings(**voice_settings_from(private_tts_cfg)),
+            voice_id=tts_cfg.get("voice_id", "bIHbv24MWmeRgasZH58o"),
+            model=tts_cfg.get("model", "eleven_turbo_v2_5"),
+            voice_settings=elevenlabs.VoiceSettings(**voice_settings_from(tts_cfg)),
         )
         session = AgentSession(
             stt=_santa_stt(), tts=voice, vad=_vad_for(ctx),
             turn_handling={"turn_detection": "vad", "preemptive_generation": {"enabled": False}},
-            user_away_timeout=15.0,
-            discard_audio_if_uninterruptible=greeting is None,
-            aec_warmup_duration=None if greeting is not None else NOT_GIVEN,
+            user_away_timeout=None, discard_audio_if_uninterruptible=False, aec_warmup_duration=None,
         )
-        agent = _SantaAgent(greeting)
-
-        @session.on("user_state_changed")
-        def on_silence(event) -> None:
-            if event.new_state != "away" or not agent.opened or closed.is_set():
-                return
-            if line := agent.script.on_silence():
-                try:
-                    handle = agent.speak(line)
-                    if line == santa_script.GOODBYE:
-                        handle.add_done_callback(stop)
-                except Exception as exc:
-                    note_error(exc)
-                    stop()
+        agent = _SantaAgent(greeting, lambda: stop(drop=True), fail)
+        session.on("user_state_changed", agent.state_changed)
 
         @session.on("close")
         def on_session_close(event) -> None:
             if event.error is not None:
                 note_error(event.error)
-            stop()
+            stop(drop=event.error is not None and started is not None)
 
         async with call_timeout:
             await session.start(agent=agent, room=room, room_options=options, record=False)
-            if closed.is_set() or (greeting is not None and not await greeting.wait()):
+            if closed.is_set() or not await greeting.wait():
+                refuse("greeting_failed")
                 return
-            opener = agent.speak(santa_script.OPENING)
-            if greeting is not None:
-                greeting.track_opener(opener)
+            greeting.track_opener(agent.speak(santa_script.OPENING))
             agent.opened = True
-            started = time.monotonic()
+            started = loop.time()
+            # Leave time for the last fixed line without extending the guest cap.
+            cap = loop.call_at(call_timeout.when() - SANTA_GOODBYE_GRACE_S, agent.cap_goodbye)
             await closed.wait()
     except TimeoutError as exc:
-        if not call_timeout.expired():
+        if call_timeout.expired():
+            stop(drop=True)
+        else:
+            fail(exc)
+    except asyncio.CancelledError as exc:
+        if greeting.timeout.expired() and started is None:
+            refuse("greeting_failed")
+        else:
             note_error(exc)
+            stop(drop=started is not None)
+        raise
     except Exception as exc:
-        note_error(exc)
+        fail(exc)
     finally:
         stop()
+        if cap is not None:
+            cap.cancel()
+        cleanup_task = asyncio.create_task(cleanup())
+        cancelled = None
         try:
-            if session is not None:
-                await session.aclose()
-        except Exception as exc:
-            note_error(exc)
+            while not cleanup_task.done():
+                try:
+                    await asyncio.shield(cleanup_task)
+                except asyncio.CancelledError as exc:
+                    # A second caller cancellation must not cancel aclose or skip the receipt.
+                    cancelled = exc
+                    note_error(exc)
+            cleanup_task.result()
         finally:
             for event, handler in listeners:
                 try:
@@ -2452,45 +2570,38 @@ async def _run_santa_session(ctx, cfg: dict, participant, greeting: _FaceTimeGre
                 except Exception as exc:
                     note_error(exc)
             logging.disable(previous_log_level)
+            if refusal is not None:
+                santa_window.log(f"Santa refused reason={refusal}")
+            if recording:
+                santa_window.log("Santa session ended reason=recording")
             if error_type is not None:
-                logger.error("Santa session error type=%s", error_type)
+                santa_window.log(f"Santa session error type={error_type}", level="ERROR")
             if started is not None and stopped is not None:
-                logger.info("Santa call happened duration_minutes=%.1f", max(0, stopped - started) / 60)
+                santa_window.log(f"Santa call happened duration_minutes={max(0, stopped - started) / 60:.1f}")
             ctx.shutdown(reason="Santa session ended")
+        if cancelled is not None:
+            raise cancelled
 
 
-async def _maybe_run_santa(ctx, cfg: dict, participant, caller_raw: str, allowed_callers: set[str],
-                           greeting: _FaceTimeGreeting | None) -> bool:
-    if greeting is not None:
-        # Match the same verified marker as normal guest routing, including its
-        # accepted display formatting. Never use an unsigned caller attribute.
-        if _canonical_facetime_handle(caller_raw) != _canonical_facetime_handle(FACETIME_GUEST_CALLER):
-            return False
-        channel, phone = "facetime", ""
-    else:
-        if (participant.kind != rtc.ParticipantKind.PARTICIPANT_KIND_SIP
-                or ctx.room.name.startswith(("pubcall-", GUEST_OUTBOUND_ROOM_PREFIX, OUTBOUND_ROOM_PREFIX))
-                or not participant.attributes.get("sip.ruleID")):
-            return False
-        phone = santa_window.canonical_phone(participant.attributes.get("sip.phoneNumber", ""))
-        if (not phone or _caller_allowed(phone, allowed_callers)[0] or _caller_is_verified_joel(phone)
-                or _normalize_caller(phone) == _normalize_caller(os.environ.get("TELNYX_PHONE_NUMBER", ""))):
-            return False
-        channel = "sip"
+async def _maybe_run_santa(ctx, cfg: dict, participant, caller_raw: str, greeting: _FaceTimeGreeting) -> bool:
+    # The bridge uses this room shape both ways. Only verified guest handles
+    # get Santa; Joel's local opt-ins still go through the existing private guards.
+    _, caller, is_joel = facetime_caller_route(caller_raw, cfg, set())
+    if not santa_window.bridge_room(ctx.room.name) or not caller or is_joel:
+        return False
     try:
-        if not await asyncio.to_thread(santa_window.SantaWindow().admit, channel, phone=phone):
+        if not await asyncio.to_thread(santa_window.SantaWindow().admit):
             return False
     except (OSError, ValueError):
-        # A broken reservation must not route an intended child call to a recording path.
-        logger.error("Santa admission unavailable: window state unreadable")
+        santa_window.log("Santa admission unavailable: window state unreadable", level="ERROR")
         ctx.shutdown(reason="Santa window unavailable")
         return True
-    if greeting is not None:
-        heard = participant.attributes.get("facetime.heard")
-        if heard == "speech":
-            greeting.use_bridge_speech()
-        elif heard == "chime":
-            greeting.use_chime_quiet(participant)
+    greeting.santa_selected = True
+    heard = participant.attributes.get("facetime.heard")
+    if heard == "speech":
+        greeting.use_bridge_speech()
+    elif heard == "chime":
+        greeting.use_chime_quiet(participant)
     await _run_santa_session(ctx, cfg, participant, greeting)
     return True
 
@@ -2685,10 +2796,6 @@ def call_tts_cfg(cfg: dict, room_name: str, facetime_verified: bool) -> dict:
     """Override only the voice ID, and only for a verified FaceTime call."""
     if not facetime_verified or not room_name.startswith(FACETIME_ROOM_PREFIX):
         return cfg
-    return _shitrat_tts_cfg(cfg)
-
-
-def _shitrat_tts_cfg(cfg: dict) -> dict:
     facetime = cfg.get("facetime")
     facetime_tts = facetime.get("tts") if isinstance(facetime, dict) else None
     voice_id = facetime_tts.get("voice_id") if isinstance(facetime_tts, dict) else None
@@ -3239,7 +3346,11 @@ async def entrypoint(ctx) -> None:
     _announce_worker(ctx)
     guest_room = ctx.room.name.startswith(GUEST_OUTBOUND_ROOM_PREFIX)
     if greeting is None:
-        await _run_connected_call(ctx, cfg, allowed_callers, guest_room, None, None)
+        # Keep the established SIP prefetch; guest outbound never probes private context.
+        slow_context_task = asyncio.create_task(
+            asyncio.sleep(0) if guest_room else asyncio.to_thread(_gather_context_slow)
+        )
+        await _run_connected_call(ctx, cfg, allowed_callers, guest_room, slow_context_task, None)
         return
     # Include room/agent startup in the listen budget; the greeting gate disarms it when ready.
     try:
@@ -3248,7 +3359,8 @@ async def entrypoint(ctx) -> None:
     except TimeoutError:
         if not greeting.timeout.expired():
             raise
-        greeting.leave_silently(ctx)
+        if not greeting.santa_selected:
+            greeting.leave_silently(ctx)
     finally:
         if not greeting.opener_queued:
             greeting.on_close()
@@ -3287,7 +3399,7 @@ async def _run_connected_call(
         participant_attrs,
         participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD,
     )
-    if await _maybe_run_santa(ctx, cfg, participant, caller_raw, allowed_callers, greeting):
+    if greeting is not None and await _maybe_run_santa(ctx, cfg, participant, caller_raw, greeting):
         return
     facetime_verified = facetime_room and bool(caller_raw)
     call_cfg = call_tts_cfg(cfg, ctx.room.name, facetime_verified)
@@ -3428,9 +3540,6 @@ async def _run_connected_call(
         participant.attributes.get("sip.trunkID", "-"),
     )
     if trusted:
-        if not facetime_room:
-            # Never start a private probe before admission; Santa and guests don't use it.
-            slow_context_task = asyncio.create_task(asyncio.to_thread(_gather_context_slow))
         context = await asyncio.to_thread(_gather_context_fast, verified)
     else:
         cancel_slow_context()
@@ -3800,7 +3909,6 @@ def _save_call_transcript(
 if __name__ == "__main__":
     cli.run_app(WorkerOptions(
         entrypoint_fnc=entrypoint,
-        job_executor_type=JobExecutorType.PROCESS,  # Santa's log suppression is job-local.
         prewarm_fnc=prewarm,   # VAD loads at process spawn, not on the caller's clock
         num_idle_processes=1,  # keep a warm process ready for instant pickup
         # livekit's default 10s init timeout kills the warm process when flagg

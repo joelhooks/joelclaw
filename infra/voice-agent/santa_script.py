@@ -14,7 +14,7 @@ NEXT_KID = (
     "Thanks for telling me! The grown-ups are in charge of presents. "
     "If someone else wants a go, pass them the phone. What's your first name?"
 )
-GOODBYE = "Merry Christmas from me and all the rats! Bye for now!"
+GOODBYE = "Merry Christmas from me and all the rats! Grown-ups, you can hang up now. Bye for now!"
 LINES = frozenset({OPENING, ASK_NAME, ASK_WISH, REPEAT_WISH, NEXT_KID, GOODBYE})
 
 
@@ -36,12 +36,19 @@ class SantaScript:
     def question(self) -> str:
         return REPEAT_WISH if self._turn is Turn.WISH else ASK_NAME
 
-    def on_silence(self) -> str | None:
-        if self._turn is Turn.HANDOFF:
-            self._turn = Turn.DONE
-            return GOODBYE
-        if self._turn is Turn.DONE or self._nudged:
+    @property
+    def quiet_seconds(self) -> float:
+        return 30.0 if self._turn is Turn.HANDOFF else 15.0
+
+    def finish(self) -> str | None:
+        if self._turn is Turn.DONE:
             return None
+        self._turn = Turn.DONE
+        return GOODBYE
+
+    def on_silence(self) -> str | None:
+        if self._turn in (Turn.HANDOFF, Turn.DONE) or self._nudged:
+            return self.finish()
         self._nudged = True
         return self.question
 

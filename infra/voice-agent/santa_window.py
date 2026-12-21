@@ -1,41 +1,35 @@
-"""Worker-local Santa admission. The CLI never takes a phone number in argv."""
+"""Worker-local Santa window for verified inbound FaceTime guests only."""
 
 import argparse
 import fcntl
-import getpass
 import json
-import logging
-import math
 import os
+import pwd
 import re
 import socket
 import subprocess
-import sys
 import tempfile
 import time
-import warnings
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Literal
 
-Channel = Literal["facetime", "sip"]
 DEFAULT_MINUTES = 30
 MAX_MINUTES = 120
-CHANNELS = ("facetime", "sip")
-STATE_DIR = Path.home() / ".local" / "state" / "switchboard-voice" / "santa"
+CLOCK_SKEW_S = 60
+UNIT = "voice-agent.service"
+STATE_DIRECTORY = "voice-agent/santa"
+STATE_DIR = Path("/var/lib") / STATE_DIRECTORY
 WORKER_CHECK = "Local service only. The desk must verify that this is the only dispatch worker."
-logger = logging.getLogger("joelclaw-voice.santa")
-logger.setLevel(logging.INFO)
 
 
-def canonical_phone(raw: str) -> str:
-    """Require an actual dialable number, not digits scraped from other attributes."""
-    number = raw.translate(str.maketrans("", "", " ().-"))
-    if re.fullmatch(r"[0-9]{10}", number):
-        return "+1" + number
-    if re.fullmatch(r"1[0-9]{10}", number):
-        return "+" + number
-    return number if re.fullmatch(r"\+[1-9][0-9]{9,14}", number) else ""
+def bridge_room(name: str) -> bool:
+    return re.fullmatch(r"facetime-[0-9]{10}", name) is not None
+
+
+def log(message: str, *, level: str = "INFO") -> None:
+    # LiveKit's parent process adds a room and job ID to child LogRecords.
+    # Write only these fixed, content-free messages directly to the service journal.
+    print(json.dumps({"level": level, "message": message}), flush=True)
 
 
 class SantaWindow:
@@ -44,13 +38,12 @@ class SantaWindow:
         self.state_path = directory / "window.json"
 
     @contextmanager
-    def _locked(self, *, create: bool = False):
-        if create:
-            self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if not self.directory.exists():
+    def _locked(self):
+        try:
+            fd = os.open(self.directory / "lock", os.O_RDWR | os.O_CREAT, 0o600)
+        except FileNotFoundError:
             yield False
             return
-        fd = os.open(self.directory / "lock", os.O_RDWR | os.O_CREAT, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             yield True
@@ -63,21 +56,15 @@ class SantaWindow:
                 state = json.load(file)
         except FileNotFoundError:
             return {}
-        if not isinstance(state, dict) or not set(state) <= set(CHANNELS):
+        if state == {}:
+            return state
+        if not isinstance(state, dict) or state.keys() != {"armed", "expires"}:
             raise ValueError("invalid Santa window state")
-        for channel, window in state.items():
-            keys = {"armed", "expires"} | ({"phone"} if channel == "sip" else set())
-            if not isinstance(window, dict) or set(window) != keys:
-                raise ValueError("invalid Santa window entry")
-            armed, expires = window["armed"], window["expires"]
-            if (type(armed) not in (int, float) or type(expires) not in (int, float)
-                    or not math.isfinite(armed) or not math.isfinite(expires)
-                    or not 0 < expires - armed <= MAX_MINUTES * 60):
-                raise ValueError("invalid Santa window expiry")
-            if channel == "sip":
-                phone = window["phone"]
-                if not isinstance(phone, str) or not phone or phone != canonical_phone(phone):
-                    raise ValueError("invalid Santa reservation")
+        armed, expires = state["armed"], state["expires"]
+        if (type(armed) not in (int, float) or type(expires) not in (int, float)
+                or not 0 <= armed < expires <= 253402300799
+                or expires - armed > MAX_MINUTES * 60):
+            raise ValueError("invalid Santa window expiry")
         return state
 
     def _write(self, state: dict) -> None:
@@ -96,114 +83,94 @@ class SantaWindow:
         finally:
             Path(temp).unlink(missing_ok=True)
 
-    def _read_active(self, now: float) -> dict:
+    def _active(self, now: float) -> dict:
         state = self._read()
-        expired = [channel for channel, window in state.items() if now >= window["expires"]]
-        if expired:
-            for channel in expired:
-                del state[channel]
-            self._write(state)
-            for channel in expired:
-                logger.info("Santa window event=expired channel=%s", channel)
+        if not state:
+            return state
+        if state["armed"] > now + CLOCK_SKEW_S:
+            raise ValueError("Santa window clock is too far in the future")
+        if now >= state["expires"]:
+            self._write({})
+            log("Santa window event=expired")
+            return {}
         return state
 
-    def arm(self, channel: Channel, *, phone: str = "", minutes: int = DEFAULT_MINUTES,
-            now: float | None = None) -> float:
-        if channel not in CHANNELS or type(minutes) is not int or not 1 <= minutes <= MAX_MINUTES:
+    def arm(self, *, minutes: int = DEFAULT_MINUTES, now: float | None = None) -> float:
+        if type(minutes) is not int or not 1 <= minutes <= MAX_MINUTES:
             raise ValueError("window must be between 1 and 120 minutes")
-        number = canonical_phone(phone) if channel == "sip" else ""
-        if channel == "sip" and not number:
-            raise ValueError("SIP requires a valid phone number")
-        with self._locked(create=True):
+        with self._locked() as present:
+            if not present:
+                raise OSError("Santa state directory was not provisioned")
             now = time.time() if now is None else now
-            state = self._read_active(now)
-            if channel in state:
+            if self._active(now):
                 raise ValueError("window already armed; disarm before replacing")
             expires = now + minutes * 60
-            state[channel] = {"armed": now, "expires": expires}
-            if number:
-                state[channel]["phone"] = number
-            self._write(state)
-            logger.info("Santa window event=armed channel=%s", channel)
-        return expires
+            self._write({"armed": now, "expires": expires})
+            log("Santa window event=armed")
+            return expires
 
-    def admit(self, channel: Channel, *, phone: str = "", now: float | None = None) -> bool:
+    def admit(self, *, now: float | None = None) -> bool:
         with self._locked() as present:
-            if not present:
-                return False
-            now = time.time() if now is None else now
-            state = self._read_active(now)
-            window = state.get(channel)
-            if not window or not window["armed"] <= now < window["expires"]:
-                return False
-            if channel == "sip":
-                if window["phone"] != canonical_phone(phone):
-                    return False
-                del state[channel]
-                self._write(state)
-                logger.info("Santa window event=consumed channel=sip")
-            return True
+            return present and bool(self._active(time.time() if now is None else now))
 
-    def disarm(self, channel: Channel, *, now: float | None = None) -> None:
+    def disarm(self) -> None:
         with self._locked() as present:
-            if present:
-                state = self._read_active(time.time() if now is None else now)
-                if state.pop(channel, None) is not None:
-                    self._write(state)
-                    logger.info("Santa window event=disarmed channel=%s", channel)
+            if present and self._read():
+                self._write({})
+                log("Santa window event=disarmed")
 
-    def status(self) -> dict[str, float]:
+    def status(self) -> float | None:
         with self._locked() as present:
-            if not present:
-                return {}
-            return {channel: window["expires"] for channel, window in self._read_active(time.time()).items()}
+            return self._active(time.time()).get("expires") if present else None
 
 
-def local_service_active() -> bool:
+def local_service() -> dict[str, str]:
     try:
-        return subprocess.run(
-            ["systemctl", "is-active", "--quiet", "voice-agent.service"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=3, check=False,
-        ).returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        return False
+        result = subprocess.run(
+            ["systemctl", "show", UNIT, "--property=ActiveState,User,StateDirectory"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=3, check=True, text=True,
+        )
+        return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    except (OSError, subprocess.SubprocessError):
+        return {}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     arm = commands.add_parser("arm")
-    arm.add_argument("channel", choices=CHANNELS)
     arm.add_argument("--minutes", type=int, default=DEFAULT_MINUTES)
-    disarm = commands.add_parser("disarm")
-    disarm.add_argument("channel", choices=CHANNELS)
+    commands.add_parser("disarm")
     commands.add_parser("status")
     args = parser.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(message)s")
-    # A local process is not an inventory of LiveKit's dispatch pool.
+
+    unit = local_service()
+    active = unit.get("ActiveState") == "active"
     service = {"worker_host": socket.gethostname().split(".", 1)[0] or "unknown",
-               "local_voice_service_active": local_service_active(), "note": WORKER_CHECK}
-    if args.command in ("arm", "status") and not service["local_voice_service_active"]:
+               "local_voice_service_active": active, "note": WORKER_CHECK}
+    if args.command != "disarm" and not active:
         print(json.dumps(service))
         parser.exit(2, "Santa window unavailable: local voice-agent.service is not confirmed active.\n")
-    window = SantaWindow()
+    try:
+        uid = pwd.getpwnam(unit.get("User", "")).pw_uid
+        state = STATE_DIR.stat()
+        if (uid != os.geteuid() or uid != state.st_uid or state.st_mode & 0o777 != 0o700
+                or not STATE_DIR.is_dir() or STATE_DIRECTORY not in unit.get("StateDirectory", "").split()):
+            raise ValueError("wrong user, directory or permissions")
+    except (KeyError, OSError, ValueError):
+        print(json.dumps(service))
+        parser.exit(2, "Santa window unavailable: run as the service user with its private StateDirectory configured.\n")
+
+    window = SantaWindow(STATE_DIR)
     try:
         if args.command == "arm":
-            phone = ""
-            if args.channel == "sip":
-                if not sys.stdin.isatty():
-                    parser.error("arm sip requires an interactive terminal for private phone input")
-                # getpass can warn and fall back to echoing stdin. Never allow that.
-                with warnings.catch_warnings():
-                    warnings.simplefilter("error", getpass.GetPassWarning)
-                    phone = getpass.getpass("Caller number (hidden): ")
-            window.arm(args.channel, phone=phone, minutes=args.minutes)
+            window.arm(minutes=args.minutes)
         elif args.command == "disarm":
-            window.disarm(args.channel)
+            window.disarm()
         print(json.dumps({**service, "expires_unix": window.status()}))
-    except (OSError, ValueError, EOFError, getpass.GetPassWarning):
-        parser.exit(2, "Santa window command failed; check local state or arguments. No phone was printed.\n")
+    except (OSError, ValueError):
+        parser.exit(2, "Santa window command failed; check local state or arguments.\n")
 
 
 if __name__ == "__main__":

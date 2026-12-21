@@ -91,51 +91,69 @@ The deploy executor also verifies exactly one `Guest transcript outcome` line in
 `outcome=saved` with `caller_turns` at least one, no skip or error, and exactly one file with
 matching room metadata. The observer does not read the worker's journal or transcripts.
 
-## Temporary Santa guest mode
+## Temporary Santa guest mode (FaceTime only)
 
-Nothing is armed by deployment. In the worker's environment, as the service user:
+While armed, Santa replaces the normal path for verified FaceTime guests in
+`facetime-<10 decimal digits>` rooms, inbound or outbound. Joel's locally trusted
+handles, smoke/canary rooms, and all SIP calls keep their existing routes. There is
+no SIP Santa arm. A window is not a reservation for a particular family. It defaults
+to 30 minutes, can be as short as one minute, and cannot renew or exceed 120 minutes.
+Calls keep the mode chosen at admission. `status` or the next eligible admission
+prunes expired state and logs expiry.
+
+Install `santa-state.conf` as the `voice-agent.service.d/santa-state.conf` drop-in:
+
+```ini
+[Service]
+StateDirectory=voice-agent/santa
+StateDirectoryMode=0700
+```
+
+On restart, systemd provisions `/var/lib/voice-agent/santa` for the service user.
+The CLI and job use that exact path, regardless of `HOME`. Nothing is armed by deploy.
+Run the CLI as the configured service user, in the deployed code directory:
 
 ```sh
 uv run --frozen python santa_window.py status
-uv run --frozen python santa_window.py arm facetime          # 30 minutes by default
-uv run --frozen python santa_window.py arm sip --minutes 30  # hidden prompt, not a shell arg
-uv run --frozen python santa_window.py disarm facetime
-uv run --frozen python santa_window.py disarm sip
+uv run --frozen python santa_window.py arm --minutes 10
+uv run --frozen python santa_window.py disarm
 ```
 
-FaceTime admits verified inbound guest calls during the window; it is not a reservation
-for a particular family. SIP admits one non-allowlisted inbound caller matching the
-number entered at the prompt. Caller ID is not authentication: Santa can only talk.
-Neither branch changes outbound calls or private authorization. Maximum arm time is
-120 minutes. Calls stay in their admission mode and still have the 10-minute guest
-cap. `status` or the next eligible admission prunes expired state and logs expiration;
-there is no timer process and no auto-renew. The SIP number is stored only in the
-service user's private state file, and removed on consume, disarm or expiry pruning.
-`arm` and `status` report the host and require its `voice-agent.service` to be active.
-This is a local check, not a count of LiveKit registrations. `disarm` can run with the
-service stopped. The desk must verify one dispatch worker before arming: a different
-worker can otherwise pick up on the normal recorded guest path.
+`arm` and `status` require the local service to be active and verify its user and
+private `StateDirectory`. `disarm` works with the service stopped. This is not a count
+of LiveKit registrations. The desk inventories dispatch workers before arming:
+a worker outside this window could otherwise pick up on the normal recorded path.
 
-Read every spoken line in `santa_script.py`. This path has no model, tools, or memory.
-It never repeats names or wishes or claims to have written them down. A quiet handoff
-after a wish gets one goodbye; the call ends after it plays. It uses Deepgram
-with `mip_opt_out=true`; the loopback WebSocket test observes that flag and actual PCM
-on the wire. Deepgram still processes caller audio and words and retains usage metadata.
-The worker reduces returned words to turn signals before SDK history and tracing.
-ElevenLabs Pro can retain the fixed reply text and rendered audio. It never receives
-caller speech, a transcript, or any text derived from caller words. LiveKit session
-recording and room text I/O are disabled; the worker starts no tracker or transcript
-save. On exit it writes a duration-only receipt: `Santa call happened duration_minutes=…`.
-Transport metadata is separate from this receipt.
+All spoken lines are in `santa_script.py`. No LLM, tools, tracker, recording, transcript,
+join-back or memory. The Deepgram request opts out of model improvement
+(`mip_opt_out=true`); Deepgram still processes caller audio/words and retains usage
+metadata. The worker reduces results to turn signals before conversation history or
+tracing. The ElevenLabs ShitRat voice already speaks to verified FaceTime guests.
+ElevenLabs Pro can retain the fixed reply text and rendered audio, but receives no
+caller words. The worker disables LiveKit session recording and room text I/O;
+it refuses preexisting room recording and stops if LiveKit signals recording mid-call.
+Santa emits content-free refusal/error lines and one duration receipt per opened call,
+without SDK room/participant log context. Transport metadata is separate.
 
-**Before a family call:** The desk rechecks the fleet worker inventory immediately
-before arming. During the window, run about eight synthetic inbound calls on the
-intended route. For each, require the expected `joelclaw.worker_host` on the LiveKit
-agent participant and the Santa opener. For SIP, each synthetic call needs a separate
-explicit one-use arm. If any call goes to another host or the normal path, don't proceed.
-Also confirm two replies, the opt-out request, one duration receipt per opened call,
-and no transcript, audio recording, call tracker, join-back or memory write.
-Check LiveKit/egress, SIP recording, and the FaceTime bridge separately; `record=False`
-and checking that the room is not already recording do not control those systems.
-Do not run in LiveKit's recording console. A grown-up should keep the kids off-mic
-until they hear the Santa-hat opener. If it isn't Santa, hang up without speaking.
+After a wish, the next child has 30 seconds to take over. Earlier in the script,
+Santa nudges once and says goodbye on the second quiet spell. At the guest cap,
+Santa reserves the last few seconds for the same goodbye. After playout (or the
+backstop), the worker deletes the LiveKit room to stop provider audio. The Mini
+bridge does not turn that into a FaceTime hang-up; the goodbye asks the grown-up
+to hang up.
+
+**Before a family call:** Recheck the single worker and run about eight synthetic
+bridge calls through the intended route in the same armed window. From an authorized
+operator environment with the usual LiveKit credentials, read each room without joining:
+
+```sh
+uv run --frozen python santa_observer.py "facetime-$ROOM_EPOCH" --worker-host "$EXPECTED_WORKER_HOST"
+```
+
+The observer uses server `ListParticipants`, not a second media participant. It checks
+the reported host and agent state, not the opener. Separately hear the Santa opener,
+replies and goodbye. Require the expected worker on every call, opt-out on the request,
+one duration receipt per opened call, and no retained call content or side effects.
+Audit LiveKit egress, provider account settings and bridge recording separately.
+Do not use LiveKit's recording console. A grown-up keeps the kids off-mic until the
+Santa-hat opener. If it isn't Santa, hang up without speaking.
