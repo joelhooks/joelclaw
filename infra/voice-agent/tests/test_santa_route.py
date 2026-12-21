@@ -48,49 +48,66 @@ def test_santa_admission_is_only_for_the_matching_guest_path(monkeypatch, tmp_pa
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("verified", [True, False])
-def test_inbound_marker_must_be_verified_before_santa_bypasses_guest_path(monkeypatch, tmp_path, verified):
+@pytest.mark.parametrize(("marker", "verified"), [
+    ("+15555550100", True), ("+1 (555) 555-0100", True), ("+15555550100", False),
+])
+def test_inbound_marker_must_be_verified_before_santa_bypasses_guest_path(monkeypatch, tmp_path, marker, verified):
     window = m.santa_window.SantaWindow(tmp_path / "santa")
     window.arm("facetime")
     monkeypatch.setattr(m.santa_window, "SantaWindow", lambda: window)
-    monkeypatch.setattr(m, "_run_santa_session", run_santa := AsyncMock())
+    async def read_tag(*_):
+        await asyncio.sleep(0)  # let the background participant attribute write land
+        publish.assert_awaited_once_with({"joelclaw.worker_host": "voice-test-host"})
+
+    monkeypatch.setattr(m, "_run_santa_session", run_santa := AsyncMock(side_effect=read_tag))
     monkeypatch.setattr(m, "_run_guest_session", default_guest := AsyncMock())
+    monkeypatch.setattr(m, "worker_host", lambda: "voice-test-host")
+    monkeypatch.setattr(m, "load_config", dict)
+    monkeypatch.delenv("CREDENTIALS_DIRECTORY", raising=False)
     monkeypatch.setattr(m, "_facetime_secret_cache", "test-key")
     name, identity, now = "facetime-test", "facetime-bridge-test", int(time.time())
-    claim = m.facetime_claim("test-key" if verified else "wrong-key", name, identity, m.FACETIME_GUEST_CALLER, now)
+    claim = m.facetime_claim("test-key" if verified else "wrong-key", name, identity, marker, now)
     participant = SimpleNamespace(identity=identity, kind=rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD, attributes={
-        "facetime.caller": m.FACETIME_GUEST_CALLER, "facetime.ts": str(now), "facetime.claim": claim,
+        "facetime.caller": marker, "facetime.ts": str(now), "facetime.claim": claim,
     })
-    ctx = SimpleNamespace(room=SimpleNamespace(name=name), shutdown=Mock(),
+    room = SimpleNamespace(name=name, local_participant=SimpleNamespace(set_attributes=(publish := AsyncMock())))
+    ctx = SimpleNamespace(room=room, connect=AsyncMock(), shutdown=Mock(),
                           wait_for_participant=AsyncMock(return_value=participant))
-
-    async def run():
-        gate = m._FaceTimeGreeting({})
-        async with gate.timeout:
-            await m._run_connected_call(ctx, {}, set(), False, None, gate)
-
-    asyncio.run(run())
+    asyncio.run(m.entrypoint(ctx))
     assert run_santa.await_count == int(verified)
     assert ctx.shutdown.call_count == int(not verified)
     default_guest.assert_not_awaited()
 
 
-def test_corrupt_state_cannot_send_the_expected_caller_to_recorded_guest(monkeypatch, tmp_path):
+@pytest.mark.parametrize("channel", ["facetime", "sip"])
+@pytest.mark.parametrize("broken", [True, False], ids=["unreadable-state", "missing-state"])
+def test_broken_state_fails_closed_but_missing_file_is_unarmed(monkeypatch, tmp_path, caplog, channel, broken):
+    number = "+15555550111"
     window = m.santa_window.SantaWindow(tmp_path / "santa")
-    window.arm("facetime")
-    window.state_path.write_text("{")
+    window.arm(channel, phone=number)
+    if broken:
+        window.state_path.write_text("bad state containing sensitive text")
+    else:
+        window.state_path.unlink()  # Directory and lock exist, only the state file is missing.
     monkeypatch.setattr(m.santa_window, "SantaWindow", lambda: window)
-    run_santa = AsyncMock()
-    monkeypatch.setattr(m, "_run_santa_session", run_santa)
+    monkeypatch.setattr(m, "_run_santa_session", run_santa := AsyncMock())
 
     async def run():
-        participant = SimpleNamespace(kind=rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD)
-        ctx = SimpleNamespace(room=SimpleNamespace(name="facetime-test"), shutdown=Mock())
-        assert await m._maybe_run_santa(ctx, {}, participant, m.FACETIME_GUEST_CALLER, set(), m._FaceTimeGreeting({}))
-        ctx.shutdown.assert_called_once()
+        ft = channel == "facetime"
+        kind = rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD if ft else rtc.ParticipantKind.PARTICIPANT_KIND_SIP
+        participant = SimpleNamespace(kind=kind, attributes={"sip.ruleID": "test", "sip.phoneNumber": number})
+        ctx = SimpleNamespace(room=SimpleNamespace(name="facetime-test" if ft else "sip-test"), shutdown=Mock())
+        raw = m.FACETIME_GUEST_CALLER if ft else number
+        greeting = m._FaceTimeGreeting({}) if ft else None
+        assert await m._maybe_run_santa(ctx, {}, participant, raw, set(), greeting) is broken
+        assert ctx.shutdown.call_count == int(broken)
         run_santa.assert_not_awaited()
 
     asyncio.run(run())
+    assert [r.getMessage() for r in caplog.records if r.levelname == "ERROR"] == (
+        ["Santa admission unavailable: window state unreadable"] if broken else []
+    )
+    assert "sensitive text" not in caplog.text
 
 
 @pytest.mark.parametrize("recording", ["local", "server", "second-participant"])
@@ -112,3 +129,15 @@ def test_no_provider_session_in_a_recorded_or_shared_room(monkeypatch, recording
     tts.assert_not_called()
     ctx.shutdown.assert_called_once_with(reason="Santa session ended")
     assert room.on.call_args_list == room.off.call_args_list
+
+
+def test_santa_failure_reports_one_error_type_after_logging_is_restored(caplog):
+    participant = SimpleNamespace(identity="test-caller", sid="PA_santa")
+    room = SimpleNamespace(name="santa-test", is_recording=False, remote_participants={participant.identity: participant},
+                           on=Mock(), off=Mock(side_effect=OSError("sensitive teardown detail")))
+    api = SimpleNamespace(room=SimpleNamespace(list_rooms=AsyncMock(side_effect=RuntimeError("sensitive setup detail"))))
+    ctx = SimpleNamespace(room=room, api=api, shutdown=Mock())
+    asyncio.run(m._run_santa_session(ctx, {}, participant, None))
+    ctx.shutdown.assert_called_once_with(reason="Santa session ended")
+    assert [r.getMessage() for r in caplog.records] == ["Santa session error type=RuntimeError"]
+    assert "sensitive" not in caplog.text

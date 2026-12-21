@@ -2337,7 +2337,14 @@ async def _run_santa_session(ctx, cfg: dict, participant, greeting: _FaceTimeGre
     session = None
     started = None
     stopped = None
+    error_type = None
     listeners = []
+    call_timeout = asyncio.timeout(GUEST_MAX_SECONDS)
+
+    def note_error(exc) -> None:
+        nonlocal error_type
+        if error_type is None:
+            error_type = type(exc).__name__
 
     def stop(*_args) -> None:
         nonlocal stopped
@@ -2399,12 +2406,24 @@ async def _run_santa_session(ctx, cfg: dict, participant, greeting: _FaceTimeGre
 
         @session.on("user_state_changed")
         def on_silence(event) -> None:
-            if event.new_state == "away" and agent.opened and not closed.is_set():
-                if line := agent.script.on_silence():
-                    agent.speak(line)
+            if event.new_state != "away" or not agent.opened or closed.is_set():
+                return
+            if line := agent.script.on_silence():
+                try:
+                    handle = agent.speak(line)
+                    if line == santa_script.GOODBYE:
+                        handle.add_done_callback(stop)
+                except Exception as exc:
+                    note_error(exc)
+                    stop()
 
-        session.on("close", stop)
-        async with asyncio.timeout(GUEST_MAX_SECONDS):
+        @session.on("close")
+        def on_session_close(event) -> None:
+            if event.error is not None:
+                note_error(event.error)
+            stop()
+
+        async with call_timeout:
             await session.start(agent=agent, room=room, room_options=options, record=False)
             if closed.is_set() or (greeting is not None and not await greeting.wait()):
                 return
@@ -2414,23 +2433,27 @@ async def _run_santa_session(ctx, cfg: dict, participant, greeting: _FaceTimeGre
             agent.opened = True
             started = time.monotonic()
             await closed.wait()
-    except TimeoutError:
-        if greeting is not None and greeting.timeout.expired():
-            raise
-    except Exception:
-        # No SDK/provider exception message may enter the journal or a join-back.
-        pass
+    except TimeoutError as exc:
+        if not call_timeout.expired():
+            note_error(exc)
+    except Exception as exc:
+        note_error(exc)
     finally:
         stop()
         try:
             if session is not None:
                 await session.aclose()
-        except Exception:
-            pass
+        except Exception as exc:
+            note_error(exc)
         finally:
             for event, handler in listeners:
-                room.off(event, handler)
+                try:
+                    room.off(event, handler)
+                except Exception as exc:
+                    note_error(exc)
             logging.disable(previous_log_level)
+            if error_type is not None:
+                logger.error("Santa session error type=%s", error_type)
             if started is not None and stopped is not None:
                 logger.info("Santa call happened duration_minutes=%.1f", max(0, stopped - started) / 60)
             ctx.shutdown(reason="Santa session ended")
@@ -2439,7 +2462,9 @@ async def _run_santa_session(ctx, cfg: dict, participant, greeting: _FaceTimeGre
 async def _maybe_run_santa(ctx, cfg: dict, participant, caller_raw: str, allowed_callers: set[str],
                            greeting: _FaceTimeGreeting | None) -> bool:
     if greeting is not None:
-        if caller_raw != FACETIME_GUEST_CALLER:  # verified inbound marker, never an outbound handle
+        # Match the same verified marker as normal guest routing, including its
+        # accepted display formatting. Never use an unsigned caller attribute.
+        if _canonical_facetime_handle(caller_raw) != _canonical_facetime_handle(FACETIME_GUEST_CALLER):
             return False
         channel, phone = "facetime", ""
     else:
@@ -2457,6 +2482,7 @@ async def _maybe_run_santa(ctx, cfg: dict, participant, caller_raw: str, allowed
             return False
     except (OSError, ValueError):
         # A broken reservation must not route an intended child call to a recording path.
+        logger.error("Santa admission unavailable: window state unreadable")
         ctx.shutdown(reason="Santa window unavailable")
         return True
     if greeting is not None:

@@ -8,6 +8,8 @@ import logging
 import math
 import os
 import re
+import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -21,6 +23,7 @@ DEFAULT_MINUTES = 30
 MAX_MINUTES = 120
 CHANNELS = ("facetime", "sip")
 STATE_DIR = Path.home() / ".local" / "state" / "switchboard-voice" / "santa"
+WORKER_CHECK = "Local service only. The desk must verify that this is the only dispatch worker."
 logger = logging.getLogger("joelclaw-voice.santa")
 logger.setLevel(logging.INFO)
 
@@ -156,6 +159,17 @@ class SantaWindow:
             return {channel: window["expires"] for channel, window in self._read_active(time.time()).items()}
 
 
+def local_service_active() -> bool:
+    try:
+        return subprocess.run(
+            ["systemctl", "is-active", "--quiet", "voice-agent.service"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=3, check=False,
+        ).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -167,6 +181,12 @@ def main() -> None:
     commands.add_parser("status")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(message)s")
+    # A local process is not an inventory of LiveKit's dispatch pool.
+    service = {"worker_host": socket.gethostname().split(".", 1)[0] or "unknown",
+               "local_voice_service_active": local_service_active(), "note": WORKER_CHECK}
+    if args.command in ("arm", "status") and not service["local_voice_service_active"]:
+        print(json.dumps(service))
+        parser.exit(2, "Santa window unavailable: local voice-agent.service is not confirmed active.\n")
     window = SantaWindow()
     try:
         if args.command == "arm":
@@ -181,7 +201,7 @@ def main() -> None:
             window.arm(args.channel, phone=phone, minutes=args.minutes)
         elif args.command == "disarm":
             window.disarm(args.channel)
-        print(json.dumps({"expires_unix": window.status()}))
+        print(json.dumps({**service, "expires_unix": window.status()}))
     except (OSError, ValueError, EOFError, getpass.GetPassWarning):
         parser.exit(2, "Santa window command failed; check local state or arguments. No phone was printed.\n")
 

@@ -111,9 +111,14 @@ Neither branch changes outbound calls or private authorization. Maximum arm time
 cap. `status` or the next eligible admission prunes expired state and logs expiration;
 there is no timer process and no auto-renew. The SIP number is stored only in the
 service user's private state file, and removed on consume, disarm or expiry pruning.
+`arm` and `status` report the host and require its `voice-agent.service` to be active.
+This is a local check, not a count of LiveKit registrations. `disarm` can run with the
+service stopped. The desk must verify one dispatch worker before arming: a different
+worker can otherwise pick up on the normal recorded guest path.
 
 Read every spoken line in `santa_script.py`. This path has no model, tools, or memory.
-It never repeats names or wishes or claims to have written them down. It uses Deepgram
+It never repeats names or wishes or claims to have written them down. A quiet handoff
+after a wish gets one goodbye; the call ends after it plays. It uses Deepgram
 with `mip_opt_out=true`; the loopback WebSocket test observes that flag and actual PCM
 on the wire. Deepgram still processes caller audio and words and retains usage metadata.
 The worker reduces returned words to turn signals before SDK history and tracing.
@@ -123,9 +128,13 @@ recording and room text I/O are disabled; the worker starts no tracker or transc
 save. On exit it writes a duration-only receipt: `Santa call happened duration_minutes=…`.
 Transport metadata is separate from this receipt.
 
-**Before a family call:** Have the desk verify with synthetic speech on the deployed
-route. Confirm one Santa opener, two replies, the opt-out request, one duration
-receipt, and no transcript, audio recording, call tracker, join-back or memory write.
+**Before a family call:** The desk rechecks the fleet worker inventory immediately
+before arming. During the window, run about eight synthetic inbound calls on the
+intended route. For each, require the expected `joelclaw.worker_host` on the LiveKit
+agent participant and the Santa opener. For SIP, each synthetic call needs a separate
+explicit one-use arm. If any call goes to another host or the normal path, don't proceed.
+Also confirm two replies, the opt-out request, one duration receipt per opened call,
+and no transcript, audio recording, call tracker, join-back or memory write.
 Check LiveKit/egress, SIP recording, and the FaceTime bridge separately; `record=False`
 and checking that the room is not already recording do not control those systems.
 Do not run in LiveKit's recording console. A grown-up should keep the kids off-mic

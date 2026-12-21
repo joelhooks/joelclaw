@@ -14,27 +14,33 @@ NEXT_KID = (
     "Thanks for telling me! The grown-ups are in charge of presents. "
     "If someone else wants a go, pass them the phone. What's your first name?"
 )
-LINES = frozenset({OPENING, ASK_NAME, ASK_WISH, REPEAT_WISH, NEXT_KID})
+GOODBYE = "Merry Christmas from me and all the rats! Bye for now!"
+LINES = frozenset({OPENING, ASK_NAME, ASK_WISH, REPEAT_WISH, NEXT_KID, GOODBYE})
 
 
-class Question(Enum):
+class Turn(Enum):
     NAME = auto()
     WISH = auto()
+    HANDOFF = auto()
+    DONE = auto()
 
 
 class SantaScript:
     """Name → wish → handoff to the next kid. Repairs stay on the same question."""
 
     def __init__(self) -> None:
-        self._question = Question.NAME
+        self._turn = Turn.NAME
         self._nudged = False
 
     @property
     def question(self) -> str:
-        return ASK_NAME if self._question is Question.NAME else REPEAT_WISH
+        return REPEAT_WISH if self._turn is Turn.WISH else ASK_NAME
 
     def on_silence(self) -> str | None:
-        if self._nudged:
+        if self._turn is Turn.HANDOFF:
+            self._turn = Turn.DONE
+            return GOODBYE
+        if self._turn is Turn.DONE or self._nudged:
             return None
         self._nudged = True
         return self.question
@@ -43,17 +49,17 @@ class SantaScript:
         # STT may emit several finals in one turn. A parent prompt followed by
         # an answer can advance; a repair after an answer asks again instead.
         tokens = signals.split()
-        if not tokens:
+        if self._turn is Turn.DONE or not tokens:
             return None
         self._nudged = False
         if tokens[-1] == "repeat":
             return self.question
         if tokens[-1] != "answer":
             return None
-        if self._question is Question.NAME:
-            self._question = Question.WISH
+        if self._turn is not Turn.WISH:
+            self._turn = Turn.WISH
             return ASK_WISH
-        self._question = Question.NAME
+        self._turn = Turn.HANDOFF
         return NEXT_KID
 
 

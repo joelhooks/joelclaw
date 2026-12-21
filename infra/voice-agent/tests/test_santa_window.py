@@ -1,4 +1,7 @@
+import json
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -55,3 +58,67 @@ def test_bad_state_raises_instead_of_disarming_a_live_window(window):
     with pytest.raises(ValueError):
         window.admit("facetime", now=101)
     assert "broken" in window.state_path.read_text()
+
+
+@pytest.fixture
+def invoke(monkeypatch, window, capsys):
+    monkeypatch.setattr(santa, "SantaWindow", lambda: window)
+    monkeypatch.setattr(santa.socket, "gethostname", lambda: "voice-test.example")
+    check = Mock(return_value=SimpleNamespace(returncode=0))
+    monkeypatch.setattr(santa.subprocess, "run", check)
+
+    def cli(*args):
+        monkeypatch.setattr(santa.sys, "argv", ["santa_window.py", *args])
+        try:
+            santa.main()
+        finally:
+            assert check.call_args.args[0] == ["systemctl", "is-active", "--quiet", "voice-agent.service"]
+        return json.loads(capsys.readouterr().out)
+
+    return cli, check
+
+
+def test_cli_arm_status_disarm(invoke, window, monkeypatch):
+    cli, check = invoke
+    phone = "+15555550111"
+    monkeypatch.setattr(santa.sys, "stdin", SimpleNamespace(isatty=lambda: True))
+    hidden = Mock(return_value=phone)
+    monkeypatch.setattr(santa.getpass, "getpass", hidden)
+    armed = cli("arm", "sip")
+    hidden.assert_called_once()
+    assert phone not in str(armed)
+    assert armed["worker_host"] == "voice-test"
+    assert armed["local_voice_service_active"] is True
+    assert "desk" in armed["note"] and "only dispatch worker" in armed["note"]
+    assert armed == cli("status")
+    # Operators must still be able to clear an arm after the service stops.
+    check.return_value.returncode = 3
+    disarmed = cli("disarm", "sip")
+    assert disarmed["local_voice_service_active"] is False
+    assert disarmed["expires_unix"] == {}
+    assert not window.admit("sip", phone=phone)
+
+
+def test_cli_sip_arm_refuses_to_prompt_without_tty(invoke, window, monkeypatch, capsys):
+    cli, _ = invoke
+    monkeypatch.setattr(santa.sys, "stdin", SimpleNamespace(isatty=lambda: False))
+    hidden = Mock(return_value="+15555550111")
+    monkeypatch.setattr(santa.getpass, "getpass", hidden)
+    with pytest.raises(SystemExit, match="2"):
+        cli("arm", "sip")
+    assert "requires an interactive terminal" in capsys.readouterr().err
+    hidden.assert_not_called()
+    assert not window.state_path.exists()
+
+
+@pytest.mark.parametrize("args", [("arm", "facetime"), ("status",)])
+def test_cli_arm_and_status_refuse_if_service_isnt_confirmed_active(invoke, window, capsys, args):
+    cli, check = invoke
+    check.side_effect = santa.subprocess.TimeoutExpired(check, 3)
+    with pytest.raises(SystemExit, match="2"):
+        cli(*args)
+    output = capsys.readouterr()
+    assert "not confirmed active" in output.err
+    assert json.loads(output.out) == {"worker_host": "voice-test", "local_voice_service_active": False,
+                                     "note": santa.WORKER_CHECK}
+    assert not window.state_path.exists()

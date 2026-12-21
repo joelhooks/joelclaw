@@ -29,3 +29,14 @@ def test_parent_prompt_then_answer_in_one_sdk_turn():
     script = santa.SantaScript()
     assert script.on_turn("repeat answer") == santa.ASK_WISH
     assert script.on_turn("answer repeat") == santa.REPEAT_WISH
+
+
+def test_quiet_after_handoff_gets_one_goodbye_and_no_more_replies():
+    script = santa.SantaScript()
+    assert script.on_turn("answer") == santa.ASK_WISH
+    assert script.on_turn("answer") == santa.NEXT_KID
+    assert script.on_turn("repeat") == santa.ASK_NAME
+    assert script.on_silence() == santa.GOODBYE
+    assert santa.GOODBYE in santa.LINES
+    assert script.on_silence() is None
+    assert script.on_turn("answer") is None
