@@ -140,9 +140,9 @@ def test_sessions_use_modern_options():
             starts.append(node)
         if isinstance(node.func, ast.Attribute) and node.func.attr == "on" and node.args:
             subscriptions.append(node.args[0])
-    assert sum(any(k.arg == "turn_handling" for k in n.keywords) for n in sessions) == 5
-    # The own-number SIP canary also pins its input participant and disables text input.
-    assert sum(any(k.arg == "room_options" for k in n.keywords) for n in starts) == 5
+    assert sum(any(k.arg == "turn_handling" for k in n.keywords) for n in sessions) == 6
+    # SIP canary and Santa also pin their input participant and disable text input.
+    assert sum(any(k.arg == "room_options" for k in n.keywords) for n in starts) == 6
     assert not any(k.arg == "room_input_options" for n in starts for k in n.keywords)
     assert not any(isinstance(n, ast.Constant) and n.value == "metrics_collected" for n in subscriptions)
     assert sum(isinstance(n, ast.Constant) and n.value == "conversation_item_added" for n in subscriptions) == 2
