@@ -2253,7 +2253,7 @@ async def _run_guest_session(
         closed.set()
         heartbeat_task.cancel()
         call_tracker.track_session_end(ctx.room.name, "disconnect")
-        _save_guest_transcript(session, ctx.room.name, caller)
+        _save_guest_transcript(session, ctx.room.name, caller, job_id=getattr(getattr(ctx, "job", None), "id", "-"))
 
     prompt = (
         "A caller just connected. Greet them: you're ShitRat, Joel's rat — "
@@ -2284,12 +2284,19 @@ async def _run_guest_session(
     ctx.shutdown(reason="guest session cap")
 
 
-def _save_guest_transcript(session: AgentSession, room_name: str, caller: str, amd: dict | None = None) -> None:
+def _save_guest_transcript(
+    session: AgentSession, room_name: str, caller: str, amd: dict | None = None, *, job_id: str = "-",
+) -> None:
     """Save guest transcript to a quarantined dir. Deliberately NO Inngest event —
     untrusted caller words must never flow into the observation/memory pipeline."""
+    caller_turns = agent_turns = None
+    outcome, error_type = "error", "-"
     try:
         lines = _history_lines(session, "Caller")
+        caller_turns = sum(line.startswith("**Caller**: ") for line in lines)
+        agent_turns = len(lines) - caller_turns
         if len(lines) < 2:
+            outcome = "skipped_short_history"
             return
         timestamp = datetime.now().strftime("%Y-%m-%d-%H%M%S")
         guest_dir = Path.home() / ".joelclaw" / "workspace" / "memory" / "voice" / "guests"
@@ -2302,9 +2309,12 @@ def _save_guest_transcript(session: AgentSession, room_name: str, caller: str, a
             + "---\n\n"
             f"# Guest Call — {caller} — {timestamp}\n\n" + "\n\n".join(lines) + "\n"
         )
-        logger.info("Guest transcript saved: %s (%d turns, no event fired)", filepath, len(lines))
-    except Exception as e:
-        logger.error("Failed to save guest transcript: %s", e)
+        outcome = "saved"
+    except Exception as exc:
+        error_type = type(exc).__name__
+    finally:
+        logger.info("Guest transcript outcome room=%s job=%s outcome=%s caller_turns=%s agent_turns=%s error_type=%s",
+                    room_name, job_id, outcome, caller_turns, agent_turns, error_type)
 
 
 # --- Guest outbound: a call we place to one of Joel's friends, on his behalf ---
@@ -2875,7 +2885,8 @@ async def _run_guest_outbound_session(ctx, cfg: dict, spec: dict) -> None:
             ended.set()
             heartbeat_task.cancel()
             call_tracker.track_session_end(ctx.room.name, "disconnect")
-            _save_guest_transcript(session, ctx.room.name, who, amd_note)
+            _save_guest_transcript(session, ctx.room.name, who, amd_note,
+                                   job_id=getattr(getattr(ctx, "job", None), "id", "-"))
 
         if ended.is_set():
             return

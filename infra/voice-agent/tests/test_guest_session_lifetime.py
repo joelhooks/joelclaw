@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from livekit.agents import llm
 
 import main as m
 
@@ -59,7 +60,7 @@ def test_guest_entrypoint_returns_when_session_closes(monkeypatch, during_goodby
                     call.cancel()
                     await asyncio.gather(call, return_exceptions=True)
         assert len(replies) == reply_count
-        save_transcript.assert_called_once_with(session, ctx.room.name, caller)
+        save_transcript.assert_called_once_with(session, ctx.room.name, caller, job_id="-")
         ctx.shutdown.assert_not_called()
 
     asyncio.run(run())
@@ -67,12 +68,16 @@ def test_guest_entrypoint_returns_when_session_closes(monkeypatch, during_goodby
 
 @pytest.mark.parametrize("phase", ["amd", "playout", "first-turn", "voicemail-tail", "call-cap", "goodbye"])
 @pytest.mark.parametrize("end_signal", ["room", "session"])
-def test_sip_outbound_guest_returns_as_soon_as_the_call_ends(monkeypatch, phase, end_signal):
+def test_sip_outbound_guest_returns_as_soon_as_the_call_ends(monkeypatch, tmp_path, caplog, phase, end_signal):
     async def run():
         session_events = {}
         room_events = {}
         waiting = asyncio.Event()
-        save_transcript = Mock()
+        with_real_turn = phase == "call-cap" and end_signal == "room"
+        history = llm.ChatContext()
+        if with_real_turn:
+            history.add_message(role="assistant", content="Hello, who's calling?")
+        save_transcript = Mock(wraps=m._save_guest_transcript) if with_real_turn else Mock()
         play_wait_cancelled = asyncio.Event()
 
         class Handle:
@@ -102,9 +107,9 @@ def test_sip_outbound_guest_returns_as_soon_as_the_call_ends(monkeypatch, phase,
             on=lambda event, handler: room_events.update({event: handler}),
             off=Mock(side_effect=lambda event, _: room_events.pop(event)),
         )
-        ctx = SimpleNamespace(room=room, shutdown=Mock(), delete_room=AsyncMock())
+        ctx = SimpleNamespace(room=room, job=SimpleNamespace(id="AJ_test"), shutdown=Mock(), delete_room=AsyncMock())
         session = SimpleNamespace(
-            on=register_session_event, start=AsyncMock(), say=Mock(side_effect=say),
+            on=register_session_event, start=AsyncMock(), say=Mock(side_effect=say), history=history,
             generate_reply=Mock(side_effect=lambda **_: waiting.set()),
         )
         spec = {"name": "Test", "topic": "canary", "brief": "test", "opener": "Hello.", "voicemail": "Test."}
@@ -121,6 +126,7 @@ def test_sip_outbound_guest_returns_as_soon_as_the_call_ends(monkeypatch, phase,
         detector = SimpleNamespace(execute=execute)
         amd = AsyncMock()
         amd.__aenter__.return_value = detector
+        monkeypatch.setenv("HOME", str(tmp_path))
         monkeypatch.setattr(m, "AMD", Mock(return_value=amd))
         monkeypatch.setattr(m, "AgentSession", Mock(return_value=session))
         for name in ("build_tts", "build_llm", "_vad_for", "_turn_handling_options", "call_tracker"):
@@ -148,8 +154,21 @@ def test_sip_outbound_guest_returns_as_soon_as_the_call_ends(monkeypatch, phase,
 
         if end_signal == "room":
             save_transcript.assert_not_called()
+            assert not list(tmp_path.rglob("*.md"))
+            if with_real_turn:
+                # As in SDK teardown, history can be finalized between room deletion and close.
+                history.add_message(role="user", content="This is a real caller turn.")
             session_events["close"](None)
         save_transcript.assert_called_once()
+        if with_real_turn:
+            (transcript,) = tmp_path.rglob("*.md")
+            text = transcript.read_text()
+            assert f"room: {room.name}" in text
+            assert "**Caller**: This is a real caller turn." in text
+            assert [r.getMessage() for r in caplog.records if "Guest transcript outcome" in r.getMessage()] == [
+                f"Guest transcript outcome room={room.name} job=AJ_test outcome=saved caller_turns=1 agent_turns=1 error_type=-",
+            ]
+            assert "This is a real caller turn." not in caplog.text
         assert room_events == {}
         ctx.shutdown.assert_not_called()
         ctx.delete_room.assert_not_awaited()
@@ -158,3 +177,30 @@ def test_sip_outbound_guest_returns_as_soon_as_the_call_ends(monkeypatch, phase,
         amd.__aexit__.assert_awaited_once()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("cannot_write", [False, True], ids=["short-history", "write-error"])
+def test_guest_transcript_non_save_outcomes_are_counted_without_text(monkeypatch, tmp_path, caplog, cannot_write):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    history = llm.ChatContext()
+    history.add_message(role="assistant", content="This content must not go into logs.")
+    if cannot_write:
+        (tmp_path / ".joelclaw").touch()  # Block creation of the transcript directory.
+        history.add_message(role="user", content="Neither should this real caller turn.")
+
+    m._save_guest_transcript(SimpleNamespace(history=history), "call-outbound-guest-test", "Test", job_id="AJ_test")
+
+    (outcome,) = [r for r in caplog.records if r.getMessage().startswith("Guest transcript ")]
+    assert outcome.levelname == "INFO"
+    if cannot_write:
+        assert outcome.getMessage() == (
+            "Guest transcript outcome room=call-outbound-guest-test job=AJ_test outcome=error "
+            "caller_turns=1 agent_turns=1 error_type=NotADirectoryError"
+        )
+    else:
+        assert outcome.getMessage() == (
+            "Guest transcript outcome room=call-outbound-guest-test job=AJ_test outcome=skipped_short_history "
+            "caller_turns=0 agent_turns=1 error_type=-"
+        )
+    assert "This content" not in caplog.text and "real caller turn" not in caplog.text
+    assert not list(tmp_path.rglob("*.md"))
