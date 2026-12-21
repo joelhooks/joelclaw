@@ -77,8 +77,9 @@ whole agent process and every answered call went silent (2026-12-11).
 It dials only our own Telnyx number into a `call-outbound-guest-canary-*` room and listens
 as a hidden participant. After the exact canary opener, the own-number answering leg says one
 fixed reply. The observer reports `first_audio_result` and waits up to 20 s for that reply's
-final transcription on the SIP caller's audio track. No matching final means the canary fails,
-even if the opener was audible. A matching final sets `caller_turn_heard`; the observer gives
+final transcription on the SIP caller's audio track. Both sides accept the exact words across
+consecutive finals, so a recognizer pause does not fail the check. No match means the canary
+fails, even if the opener was audible. A match sets `caller_turn_heard`; the observer gives
 the turn a short time to commit, then deletes the room. The call is capped at 120 s.
 
 The JSON names the room, worker host and agent identity (`agent-<job id>`). The deploy executor

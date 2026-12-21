@@ -112,10 +112,19 @@ def test_fixed_canary_answer_is_only_on_exact_opener_one_time_on_own_sip_leg(mon
         agent = session.start.await_args.kwargs["agent"]
         monkeypatch.setattr(type(agent), "session", property(lambda _: session))
         recognized = opener.replace("ShitRat's", "Shit Rat’s").replace(",", "").upper()
-        for heard in ("This is not the guest canary.", f"{opener} And something extra.", recognized, opener):
+        async def finish_turn(heard):
             message = llm.ChatMessage(role="user", content=[heard])
             with pytest.raises(main.StopResponse):
                 await agent.on_user_turn_completed(None, message)
+
+        front, tail = recognized.split(" RAT’S", 1)
+        tail = "RAT’S" + tail
+        for heard in ("This is not the guest canary.", f"{opener} And something extra.", front):
+            await finish_turn(heard)
+            session.say.assert_not_called()
+        await finish_turn(tail)
+        session.say.assert_called_once_with(phrase)
+        await finish_turn(opener)
         session.say.assert_called_once_with(phrase)
 
     asyncio.run(run())
@@ -157,7 +166,7 @@ def test_first_audio_pass_does_not_hide_caller_turn_timeout(monkeypatch, caller_
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("final_kind", ["matching", "wrong-text", "other-track"])
+@pytest.mark.parametrize("final_kind", ["matching", "split", "extra-word", "missing-middle", "wrong-text", "other-track"])
 def test_canary_listens_for_matching_caller_final_before_deleting_room(monkeypatch, final_kind):
     async def run():
         events = {}
@@ -174,30 +183,41 @@ def test_canary_listens_for_matching_caller_final_before_deleting_room(monkeypat
             disconnect=AsyncMock(),
         )
         track = SimpleNamespace(kind=rtc.TrackKind.KIND_AUDIO)
-        read_final = asyncio.Event()
+        finals = {
+            "split": ["I can hear you clearly.", "Thanks for checking the line."],
+            "extra-word": ["I can hear you very clearly.", "Thanks for checking the line."],
+            "missing-middle": ["I can hear you clearly.", "Something else.", "Thanks for checking the line."],
+            "wrong-text": ["This is not the synthetic reply."],
+        }.get(final_kind, ["I can hear you clearly. Thanks for checking the line."])
+        read_finals = []
 
-        async def final_text():
-            read_final.set()
-            if final_kind == "wrong-text":
-                return "This is not the synthetic reply."
-            return "I can hear you clearly. Thanks for checking the line."
+        def reader_for(index, text):
+            async def final_text():
+                if index == 0:
+                    await asyncio.sleep(0)  # The first reader can finish after the next arrives.
+                read_finals.append(text)
+                return text
 
-        async def connect(*_, **__):
-            events["track_subscribed"](track, None, agent)
-            reader = SimpleNamespace(info=SimpleNamespace(attributes={
+            return SimpleNamespace(info=SimpleNamespace(attributes={
                 "lk.transcribed_track_id": "TR_other" if final_kind == "other-track" else "TR_sip",
                 "lk.transcription_final": "true",
             }), read_all=final_text)
-            events[canary.TRANSCRIPTION_TOPIC](reader, caller.identity)
+
+        async def connect(*_, **__):
+            events["track_subscribed"](track, None, agent)
+            for index, text in enumerate(finals):
+                events[canary.TRANSCRIPTION_TOPIC](reader_for(index, text), caller.identity)
 
         async def audio_events(*_, **__):
             for _ in range(16):
                 yield SimpleNamespace(frame=SimpleNamespace(data=_tone(4000, 320), sample_rate=16000,
                                                             samples_per_channel=320))
 
+        deleted_after_reading = []
+
         async def delete_room(request):
             assert request.room.startswith(canary.ROOM_PREFIX)
-            assert read_final.is_set() is (final_kind != "other-track")
+            deleted_after_reading.extend(read_finals)
 
         room.connect = connect
         client = SimpleNamespace(
@@ -214,8 +234,10 @@ def test_canary_listens_for_matching_caller_final_before_deleting_room(monkeypat
         verdict = await canary.run("+15555550111", 1)
         client.room.delete_room.assert_awaited_once()
         assert verdict["first_audio_result"] == "pass"
-        assert verdict["caller_turn_heard"] is (final_kind == "matching")
-        assert verdict["result"] == ("pass" if final_kind == "matching" else "fail")
+        matched = final_kind in {"matching", "split"}
+        assert verdict["caller_turn_heard"] is matched
+        assert verdict["result"] == ("pass" if matched else "fail")
         assert verdict["agent_text"] is None
+        assert deleted_after_reading == ([] if final_kind == "other-track" else finals)
 
     asyncio.run(run())

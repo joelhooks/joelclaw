@@ -28,7 +28,7 @@ import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from guest_canary_contract import CANARY_CALLER_REPLY, CANARY_GUEST_OPENER, matches_canary_line
+from guest_canary_contract import CANARY_CALLER_REPLY, CANARY_GUEST_OPENER, CanaryLine
 
 if TYPE_CHECKING:
     from livekit import rtc
@@ -169,6 +169,7 @@ async def run(own_number: str, timeout_s: float) -> dict:
     room = rtc.Room()
     spoke = asyncio.Event()
     heard_caller_turn = asyncio.Event()
+    caller_finals: asyncio.Queue[rtc.TextStreamReader] = asyncio.Queue()
     tasks: set[asyncio.Task] = set()
 
     def note_agent(participant: rtc.RemoteParticipant) -> None:
@@ -188,20 +189,26 @@ async def run(own_number: str, timeout_s: float) -> dict:
             if obs.meter.add(frame_rms(frame.data), duration, time.monotonic()):
                 spoke.set()
 
-    async def read_text(reader: rtc.TextStreamReader, identity: str) -> None:
-        # For caller speech, accept only the outbound worker's final stamped
-        # with the SIP participant's audio track (SDK non-delta text stream).
-        caller_final = is_caller_final(room.remote_participants.get(identity), reader.info.attributes or {})
-        if not caller_final and not identity.startswith("agent-"):
-            return
+    async def read_caller_finals() -> None:
+        reply = CanaryLine(CANARY_CALLER_REPLY)
+        while not heard_caller_turn.is_set():
+            # Read streams in header order, not read_all completion order.
+            reader = await caller_finals.get()
+            try:
+                text = await reader.read_all()
+            except rtc.StreamError:
+                reply.reset()  # Do not stitch words across an incomplete final.
+                continue
+            if reply.add_final(text):
+                obs.caller_turn_heard = True
+                heard_caller_turn.set()
+
+    async def read_agent_text(reader: rtc.TextStreamReader) -> None:
         try:
             text = await reader.read_all()
         except rtc.StreamError:
-            return  # An incomplete stream is not evidence.
-        if caller_final and matches_canary_line(text, CANARY_CALLER_REPLY):
-            obs.caller_turn_heard = True
-            heard_caller_turn.set()
-        elif identity.startswith("agent-") and text.strip():
+            return
+        if text.strip():
             obs.agent_text.append(text.strip())
 
     @room.on("participant_connected")
@@ -223,12 +230,18 @@ async def run(own_number: str, timeout_s: float) -> dict:
             tasks.add(task)
 
     def _text(reader: rtc.TextStreamReader, identity: str) -> None:
-        task = asyncio.ensure_future(read_text(reader, identity))
-        tasks.add(task)
+        # Accept caller finals only from the SIP participant's audio track.
+        if identity.startswith("agent-"):
+            tasks.add(asyncio.create_task(read_agent_text(reader)))
+        elif not heard_caller_turn.is_set() and is_caller_final(
+            room.remote_participants.get(identity), reader.info.attributes or {},
+        ):
+            caller_finals.put_nowait(reader)
 
     room.register_text_stream_handler(TRANSCRIPTION_TOPIC, _text)
 
     try:
+        tasks.add(asyncio.create_task(read_caller_finals()))
         req = build_request(own_number, room_name)
         await lkapi.sip.create_sip_participant(api.CreateSIPParticipantRequest(
             sip_trunk_id=req["sip_trunk_id"],

@@ -33,7 +33,7 @@ import yaml
 import call_tracker
 import pronounce
 import flagg_remote
-from guest_canary_contract import CANARY_CALLER_REPLY, CANARY_GUEST_OPENER, matches_canary_line
+from guest_canary_contract import CANARY_CALLER_REPLY, CANARY_GUEST_OPENER, CanaryLine
 import ratking_cli
 import voice_desk
 import voice_snapshot
@@ -2455,10 +2455,11 @@ class _SyntheticCanaryAgent(Agent):
     def __init__(self) -> None:
         super().__init__(instructions="You are a voice canary.")
         self._caller_reply_sent = False
+        self._opener = CanaryLine(CANARY_GUEST_OPENER)
 
     async def on_user_turn_completed(self, turn_ctx, new_message) -> None:
         text = new_message.text_content if new_message is not None else ""
-        if not self._caller_reply_sent and matches_canary_line(text or "", CANARY_GUEST_OPENER):
+        if not self._caller_reply_sent and self._opener.add_final(text or ""):
             self._caller_reply_sent = True
             self.session.say(CANARY_CALLER_REPLY)
         raise StopResponse()
