@@ -47,7 +47,10 @@ class BodyDecoder {
   private seenJsonl = false;
   private escape = "";
   private surrogate = "";
-  private readonly decoder = new TextDecoder("utf-8", { fatal: true });
+  private started = false;
+  // ignoreBOM: some Bun versions drop U+FEFF at the start of every streamed
+  // chunk, not just the stream. Keep every mark; strip one leading mark below.
+  private readonly decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   // eslint-disable-next-line no-control-regex -- Reject raw controls forbidden inside JSON strings.
   private readonly special = /["\\\x00-\x1f]/gu;
   constructor(private readonly sink: (bytes: Uint8Array) => void) {}
@@ -57,7 +60,12 @@ class BodyDecoder {
       throw new IntakeRequestError(413, "metadata_too_large");
   }
   push(bytes: Uint8Array, final = false): void {
-    const text = this.decoder.decode(bytes, { stream: !final });
+    let text = this.decoder.decode(bytes, { stream: !final });
+    if (!this.started && text) {
+      this.started = true;
+      // A mark before the opening brace was always accepted; JSON.parse is not.
+      if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+    }
     const output: string[] = [];
     for (let i = 0; i < text.length; ) {
       const c = text[i]!;
@@ -231,7 +239,9 @@ export async function receiveInlineBody(
 export function inlineBody(metadata: object, path: string): ReadableStream<Uint8Array> {
   const prefix = JSON.stringify(metadata);
   const reader = Bun.file(path).stream().getReader();
-  const decoder = new TextDecoder("utf-8", { fatal: true });
+  // ignoreBOM: the blob's bytes are the payload, including a leading U+FEFF
+  // or one that starts a file chunk.
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   let phase: "prefix" | "blob" | "done" = "prefix";
   return new ReadableStream({
     async pull(controller) {

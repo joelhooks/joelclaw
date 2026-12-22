@@ -2,8 +2,10 @@ import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  closeSync,
   existsSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -52,7 +54,7 @@ import {
   transferBackToAppender,
   transferToLegacy,
 } from "../src/intake/store";
-import { inlineBody } from "../src/intake/stream";
+import { inlineBody, receiveInlineBody } from "../src/intake/stream";
 import { createSessionsDb, indexWithWriter, SOURCE, turnLines } from "./fixtures";
 
 const cleanups: Array<() => void> = [];
@@ -112,6 +114,41 @@ function requestBody(run_id = "r1", jsonl = turnLines(3)) {
     to_offset: Buffer.byteLength(jsonl),
     jsonl_sha256: createHash("sha256").update(jsonl).digest("hex"),
   };
+}
+const BOM = "\uFEFF";
+const sha = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
+/** Deterministic PRNG so a failing chunking replays exactly. */
+function seeded(seed: number): () => number {
+  return () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+/** A request body that arrives in exactly these transport chunks. */
+function chunked(chunks: Uint8Array[]): ReadableStream<Uint8Array> {
+  const queue = [...chunks];
+  return new ReadableStream<Uint8Array>({
+    pull(c) {
+      const next = queue.shift();
+      if (next) c.enqueue(next);
+      else c.close();
+    },
+  });
+}
+function cutAt(wire: Uint8Array, cuts: number[]): Uint8Array[] {
+  const edges = [0, ...cuts, wire.length];
+  return edges.slice(1).map((end, i) => wire.subarray(edges[i]!, end));
+}
+function postStream(f: ReturnType<typeof fixture>, body: ReadableStream<Uint8Array>) {
+  return f.handler(
+    new Request(`${f.url}/api/runs`, {
+      method: "POST",
+      headers: { authorization: "Bearer ingest" },
+      body,
+    }),
+  );
 }
 function runCount(path: string): number {
   const db = new Database(path, { readonly: true });
@@ -356,6 +393,82 @@ describe("streamed capture intake", () => {
     expect(response.status).toBe(202);
     const row = owedPage(f.store)[0]!;
     expect(readFileSync(blobPath(f.store, row.id), "utf8")).toBe(jsonl);
+  });
+  test.each([
+    ["no leading mark", ""],
+    ["a mark before the opening brace", BOM],
+  ])("byte-order marks survive a cut at every byte (%s)", async (_name, lead) => {
+    const f = fixture();
+    const jsonl = `a${BOM}b\n${BOM}${BOM}{"x":"${BOM}"}\n`;
+    const tags = [`${BOM}tag`];
+    const wire = Buffer.from(
+      lead + JSON.stringify({ run_id: "bom", agent_runtime: "pi", tags, jsonl }),
+    );
+    const path = join(f.root, "cut.jsonl");
+    for (let cut = 1; cut < wire.length; cut++) {
+      const fd = openSync(path, "w");
+      try {
+        const received = await receiveInlineBody(
+          new Request(f.url, { method: "POST", body: chunked(cutAt(wire, [cut])) }),
+          fd,
+        );
+        expect({ cut, bytes: received.bytes, sha256: received.sha256 }).toEqual({
+          cut,
+          bytes: Buffer.byteLength(jsonl),
+          sha256: sha(jsonl),
+        });
+        expect(received.metadata.tags).toEqual(tags);
+      } finally {
+        closeSync(fd);
+      }
+      expect(readFileSync(path, "utf8")).toBe(jsonl);
+    }
+  });
+  test("many byte-order marks under random transport chunk sizes keep bytes and sha", async () => {
+    const f = fixture();
+    for (const seed of [1, 2, 3, 4, 5, 6, 7, 8]) {
+      const random = seeded(seed);
+      const lines: string[] = [];
+      for (let i = 0; i < 300; i++) {
+        const marks = BOM.repeat(1 + Math.floor(random() * 3));
+        lines.push(`{"i":${i},"t":"${marks}π${marks}🐀"}${marks}`);
+      }
+      const jsonl = `${lines.join("\n")}\n`;
+      const wire = Buffer.from(
+        JSON.stringify({
+          run_id: `bom-${seed}`,
+          agent_runtime: "pi",
+          machine_id: "machine",
+          jsonl,
+          jsonl_bytes: Buffer.byteLength(jsonl),
+          jsonl_sha256: sha(jsonl),
+        }),
+      );
+      const cuts: number[] = [];
+      for (let at = 0; ; ) {
+        at += 1 + Math.floor(random() * 48);
+        if (at >= wire.length) break;
+        cuts.push(at);
+      }
+      const response = await postStream(f, chunked(cutAt(wire, cuts)));
+      expect({ seed, status: response.status }).toEqual({ seed, status: 202 });
+      const row = owedPage(f.store, 0, 100).find((r) => r.metadata.run_id === `bom-${seed}`)!;
+      const blob = readFileSync(blobPath(f.store, row.id));
+      expect(blob.length).toBe(Buffer.byteLength(jsonl));
+      expect(sha(blob)).toBe(sha(jsonl));
+    }
+  });
+  test("content that starts with a byte-order mark is stored byte for byte", async () => {
+    const f = fixture();
+    const jsonl = `${BOM}${turnLines(2)}`;
+    const body = requestBody("leading-bom", jsonl);
+    expect(body.jsonl_sha256).toBe(sha(Buffer.from(jsonl)));
+    const wire = Buffer.from(JSON.stringify({ machine_id: "machine", ...body }));
+    const start = wire.indexOf(Buffer.from(BOM));
+    const response = await postStream(f, chunked(cutAt(wire, [start])));
+    expect(response.status).toBe(202);
+    const row = owedPage(f.store)[0]!;
+    expect(readFileSync(blobPath(f.store, row.id))).toEqual(Buffer.from(jsonl));
   });
   test.each([
     '{"jsonl":"a","jsonl":"b","run_id":"r","agent_runtime":"pi"}',
@@ -1164,6 +1277,39 @@ describe("drain-to-legacy", () => {
       inlineBody(row.metadata, blobPath(f.store, row.id)),
     ).json()) as { jsonl: string };
     expect(body.jsonl).toBe(requestBody().jsonl);
+  });
+  test.each([
+    ["a leading mark", 0],
+    ["no leading mark", 64 * 1024],
+  ])("streamed outgoing body keeps marks that start file chunks (%s)", async (_name, first) => {
+    const f = fixture();
+    // Marks at every 64 KiB offset, so whatever power-of-two size the file
+    // stream reads in, some of its chunks start with a mark.
+    const bytes = Buffer.alloc(1024 * 1024 + 7, "x");
+    for (let at = first; at + 3 <= bytes.length; at += 64 * 1024) bytes.write(BOM, at, "utf8");
+    expect(bytes[0] === 0xef).toBe(first === 0);
+    for (let at = 1000; at < bytes.length; at += 4096) bytes.write("\n", at, "utf8");
+    const path = join(f.root, "outgoing.jsonl");
+    writeFileSync(path, bytes);
+    const metadata = {
+      ...requestBody("outgoing-bom"),
+      jsonl: undefined,
+      machine_id: "machine",
+      to_offset: bytes.length,
+      jsonl_sha256: sha(bytes),
+    };
+    // The outgoing encoder alone: buffer its wire and decode it in one piece.
+    const wire = Buffer.from(await new Response(inlineBody(metadata, path)).arrayBuffer());
+    const sent = Buffer.from((JSON.parse(wire.toString("utf8")) as { jsonl: string }).jsonl);
+    expect(sent.length).toBe(bytes.length);
+    expect(sha(sent)).toBe(sha(bytes));
+    // And end to end through the streamed intake.
+    const response = await postStream(f, inlineBody(metadata, path));
+    expect(response.status).toBe(202);
+    const row = owedPage(f.store)[0]!;
+    const stored = readFileSync(blobPath(f.store, row.id));
+    expect(stored.length).toBe(bytes.length);
+    expect(sha(stored)).toBe(sha(bytes));
   });
 });
 
