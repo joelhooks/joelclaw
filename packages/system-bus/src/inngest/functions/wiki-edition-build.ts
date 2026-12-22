@@ -26,7 +26,9 @@ const FIELD_MAX_CHARS = 80;
 
 const WIKI_CWD =
   process.env.JOELCLAW_WIKI_CWD ?? join(homedir(), "Code", "joelhooks", "joelclaw-wiki");
-const COMMAND_TIMEOUT_MS = 600_000;
+// Longer than the wiki CLI's own 20-minute limit, so the CLI reports its real
+// error instead of being killed. Two extraction attempts can take 800 s.
+const COMMAND_TIMEOUT_MS = 1_320_000;
 // The static site build prerenders every Brain page and outgrew 10 minutes in
 // November 2026, so the edition JSON was saved while the served site went stale.
 const SITE_BUILD_TIMEOUT_MS = 1_800_000;

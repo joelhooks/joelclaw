@@ -259,7 +259,7 @@ describe("wiki edition build keeps the real error from a rejected execFile", () 
     const edition = errorOf(
       await runBuildEdition(rejectingExec(timedOut).exec, clockAfter(limits.COMMAND_TIMEOUT_MS)),
     );
-    expect(edition).toBe("timeout after 600s (600000ms, SIGTERM): still fetching gmail");
+    expect(edition).toBe("timeout after 1320s (1320000ms, SIGTERM): still fetching gmail");
     const editionShort = errorOf(
       await runBuildEdition(
         rejectingExec(timedOut).exec,
@@ -473,7 +473,7 @@ describe("wiki edition build keeps the real error from a rejected execFile", () 
       ),
     );
     expect(timedOutJson.length).toBeLessThanOrEqual(limits.PHASE_ERROR_MAX_CHARS);
-    expect(timedOutJson).toStartWith("timeout after 600s (600000ms, SIGTERM): failed: zzz");
+    expect(timedOutJson).toStartWith("timeout after 1320s (1320000ms, SIGTERM): failed: zzz");
   });
 });
 
@@ -566,7 +566,7 @@ describe("wiki edition build follow-ups to the error review", () => {
     let monotonic = 0;
     spyOn(performance, "now").mockImplementation(() => (monotonic += limits.SITE_BUILD_TIMEOUT_MS));
     expect(errorOf(await runBuildEdition(rejectingExec(killed).exec))).toBe(
-      "timeout after 600s (600000ms, SIGTERM): stopping",
+      "timeout after 1320s (1320000ms, SIGTERM): stopping",
     );
     expect(errorOf(await runBuildStatic(built, rejectingExec(killed).exec))).toBe(
       "timeout after 1800s (1800000ms, SIGTERM): stderr:\nstopping",
