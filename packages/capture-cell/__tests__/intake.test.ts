@@ -1278,12 +1278,16 @@ describe("drain-to-legacy", () => {
     ).json()) as { jsonl: string };
     expect(body.jsonl).toBe(requestBody().jsonl);
   });
-  test("streamed outgoing body keeps a leading mark and marks that start file chunks", async () => {
+  test.each([
+    ["a leading mark", 0],
+    ["no leading mark", 64 * 1024],
+  ])("streamed outgoing body keeps marks that start file chunks (%s)", async (_name, first) => {
     const f = fixture();
     // Marks at every 64 KiB offset, so whatever power-of-two size the file
     // stream reads in, some of its chunks start with a mark.
     const bytes = Buffer.alloc(1024 * 1024 + 7, "x");
-    for (let at = 0; at + 3 <= bytes.length; at += 64 * 1024) bytes.write(BOM, at, "utf8");
+    for (let at = first; at + 3 <= bytes.length; at += 64 * 1024) bytes.write(BOM, at, "utf8");
+    expect(bytes[0] === 0xef).toBe(first === 0);
     for (let at = 1000; at < bytes.length; at += 4096) bytes.write("\n", at, "utf8");
     const path = join(f.root, "outgoing.jsonl");
     writeFileSync(path, bytes);
@@ -1294,6 +1298,12 @@ describe("drain-to-legacy", () => {
       to_offset: bytes.length,
       jsonl_sha256: sha(bytes),
     };
+    // The outgoing encoder alone: buffer its wire and decode it in one piece.
+    const wire = Buffer.from(await new Response(inlineBody(metadata, path)).arrayBuffer());
+    const sent = Buffer.from((JSON.parse(wire.toString("utf8")) as { jsonl: string }).jsonl);
+    expect(sent.length).toBe(bytes.length);
+    expect(sha(sent)).toBe(sha(bytes));
+    // And end to end through the streamed intake.
     const response = await postStream(f, inlineBody(metadata, path));
     expect(response.status).toBe(202);
     const row = owedPage(f.store)[0]!;
