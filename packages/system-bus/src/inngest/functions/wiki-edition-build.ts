@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { notifyAgent } from "../../lib/notify-agent";
-import { notifyJoel, redactJoelMessage } from "../../lib/notify-joel";
+import { redactJoelMessage } from "../../lib/notify-joel";
 import { emitOtelEvent } from "../../observability/emit";
 import { inngest } from "../client";
 import { redactSecrets } from "./observation-secrets";
@@ -375,7 +375,30 @@ function buildNotification(input: {
   ].join("\n");
 }
 
+/** A failed or blocked build is the capture-perf desk's to retry; it never needs Joel. */
+const WIKI_BUILD_DESK = "capture-perf/capture-perf-desk";
+
+function buildNoticeSummary(failed: boolean, blockedCount: number): string {
+  if (failed) return "Wiki edition build failed";
+  return `Wiki edition built with ${blockedCount} blocked source run${blockedCount === 1 ? "" : "s"}`;
+}
+
+type NoticeOutcome = { sent: true } | { sent: false; code: string };
+
+/**
+ * A step error reaches the handler as Inngest's StepError, which keeps only the
+ * name and message; the notifyAgent code survives only inside the message.
+ */
+function noticeFailureCode(error: unknown): string {
+  const message = error instanceof Error ? error.message : "";
+  return (
+    /^Agent notification (?:failed|delivery uncertain) \(([a-z_]+)\)/u.exec(message)?.[1] ??
+    "unexpected"
+  );
+}
+
 export const __wikiEditionBuildTestUtils = {
+  WIKI_BUILD_DESK,
   parseEditionBuild,
   blockedSourceRuns,
   buildNotification,
@@ -401,7 +424,7 @@ export const wikiEditionBuild = inngest.createFunction(
     concurrency: { limit: 1 },
   },
   [{ cron: "TZ=America/Los_Angeles 0 6 * * *" }, { event: "wiki/edition.build.requested" }],
-  async ({ step, runId }) => {
+  async ({ step }) => {
     const buildEdition = await step.run(
       "build-edition",
       (): Promise<BuildStepResult> => runBuildEdition(),
@@ -487,19 +510,35 @@ export const wikiEditionBuild = inngest.createFunction(
       );
     }
 
+    // A definite failure (refused, lease held, spawn failed) throws out of the
+    // step so Inngest retries it. An uncertain delivery is non-retriable: the
+    // message may already be in the desk's mailbox, so it is not resent. If the
+    // worker dies after sending but before Inngest saves the step result, the
+    // step runs again and the desk can get the notice twice; that is fine for a
+    // desk message. The catch sits outside the step, so a notice failure never
+    // replaces the build error below. notifyAgent records failures in OTEL.
+    let notice: NoticeOutcome | undefined;
     if (failed || blockedRuns.length > 0) {
-      await step.run("notify-wiki-edition-build-receipt", () =>
-        notifyJoel({
-          runId,
-          kind: "needs_joel",
-          source: "wiki-edition-build",
-          message: buildNotification({
-            buildEdition,
-            buildStatic,
-            blockedCount: blockedRuns.length,
-          }),
-        }),
-      );
+      try {
+        notice = await step.run(
+          "notify-wiki-edition-build-receipt",
+          async (): Promise<NoticeOutcome> => {
+            await notifyAgent({
+              to: WIKI_BUILD_DESK,
+              source: "wiki-edition-build",
+              summary: buildNoticeSummary(failed, blockedRuns.length),
+              message: buildNotification({
+                buildEdition,
+                buildStatic,
+                blockedCount: blockedRuns.length,
+              }),
+            });
+            return { sent: true };
+          },
+        );
+      } catch (error) {
+        notice = { sent: false, code: noticeFailureCode(error) };
+      }
     }
 
     if (!buildEdition.ok) throw new Error(buildEdition.error);
@@ -510,6 +549,7 @@ export const wikiEditionBuild = inngest.createFunction(
       editionId: buildEdition.editionId,
       blockedSourceRunCount: blockedRuns.length,
       sourceRunCount: sourceRuns.length,
+      ...(notice ? { notice } : {}),
     };
   },
 );
