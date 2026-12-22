@@ -1,5 +1,4 @@
 import { execFile } from "node:child_process";
-import { mkdir, unlink, writeFile } from "node:fs/promises";
 import { isIP } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -9,7 +8,6 @@ export type NotifyJoelInput = {
   message: string;
   links?: string[];
   source: string;
-  runId?: string;
 };
 
 type Result = { code: number | null; stdout: string };
@@ -59,37 +57,18 @@ export function redactJoelMessage(message: string): string {
     .slice(0, 1_500);
 }
 
-export async function notifyJoel(
-  input: NotifyJoelInput,
-  execute = run,
-  state = join(homedir(), ".local/state/joelclaw/wiki-notices"),
-): Promise<void> {
-  const wiki = input.source === "wiki-edition-build";
-  const sender = wiki ? "joelclaw/wiki-notices" : process.env.RATKING_NAME;
+export async function notifyJoel(input: NotifyJoelInput, execute = run): Promise<void> {
+  const sender = process.env.RATKING_NAME;
   if (!sender || sender === "off") throw new Error("Joel notice not sent: no sender");
   const args = [
     join(homedir(), "Code/joelhooks/dark-wizard/scripts/message-shitrat.mjs"),
-    "--as", sender, "--kind", input.kind,
+    "--as",
+    sender,
+    "--kind",
+    input.kind,
     ...(input.links ?? []).flatMap((link) => ["--link", link]),
     redactJoelMessage(input.message),
   ];
-
-  // Inngest can replay a failed step or lose its result after dispatch. One attempt
-  // per build run unless the CLI explicitly confirms a safe retry.
-  if (wiki) {
-    if (!input.runId || !/^[a-z0-9_-]{1,128}$/i.test(input.runId)) {
-      throw new Error("Joel notice not sent: missing build run ID");
-    }
-    await mkdir(state, { recursive: true, mode: 0o700 });
-    try {
-      await writeFile(join(state, input.runId), "", { flag: "wx", mode: 0o600 });
-    } catch (error) {
-      if (error instanceof Error && "code" in error && error.code === "EEXIST") {
-        throw new Error("Joel notice already attempted for this run; check Messages");
-      }
-      throw error;
-    }
-  }
   const { code, stdout } = await execute(args);
   let receipt: unknown;
   try {
@@ -98,12 +77,16 @@ export async function notifyJoel(
     receipt = null;
   }
   if (receipt && typeof receipt === "object" && "status" in receipt && "ok" in receipt) {
-    if (code === 0 && receipt.ok === true && receipt.status === "delivered" &&
-        "guid" in receipt && typeof receipt.guid === "string" && receipt.guid.trim()) return;
+    if (
+      code === 0 &&
+      receipt.ok === true &&
+      receipt.status === "delivered" &&
+      "guid" in receipt &&
+      typeof receipt.guid === "string" &&
+      receipt.guid.trim()
+    )
+      return;
     if (code === 1 && receipt.ok === false && receipt.status === "not sent") {
-      if (wiki && input.runId && "safeToRetry" in receipt && receipt.safeToRetry === true) {
-        await unlink(join(state, input.runId));
-      }
       throw new Error("Joel notice not sent");
     }
   }

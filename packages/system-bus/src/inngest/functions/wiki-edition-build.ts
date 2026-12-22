@@ -3,8 +3,8 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { notifyAgent } from "../../lib/notify-agent";
-import { notifyJoel, redactJoelMessage } from "../../lib/notify-joel";
+import { NotifyAgentError, NotifyAgentUncertainError, notifyAgent } from "../../lib/notify-agent";
+import { redactJoelMessage } from "../../lib/notify-joel";
 import { emitOtelEvent } from "../../observability/emit";
 import { inngest } from "../client";
 import { redactSecrets } from "./observation-secrets";
@@ -375,7 +375,18 @@ function buildNotification(input: {
   ].join("\n");
 }
 
+/** A failed or blocked build is the capture-perf desk's to retry; it never needs Joel. */
+const WIKI_BUILD_DESK = "capture-perf/capture-perf-desk";
+
+function buildNoticeSummary(failed: boolean, blockedCount: number): string {
+  if (failed) return "Wiki edition build failed";
+  return `Wiki edition built with ${blockedCount} blocked source run${blockedCount === 1 ? "" : "s"}`;
+}
+
+type NoticeOutcome = { sent: true } | { sent: false; code: string };
+
 export const __wikiEditionBuildTestUtils = {
+  WIKI_BUILD_DESK,
   parseEditionBuild,
   blockedSourceRuns,
   buildNotification,
@@ -401,7 +412,7 @@ export const wikiEditionBuild = inngest.createFunction(
     concurrency: { limit: 1 },
   },
   [{ cron: "TZ=America/Los_Angeles 0 6 * * *" }, { event: "wiki/edition.build.requested" }],
-  async ({ step, runId }) => {
+  async ({ step }) => {
     const buildEdition = await step.run(
       "build-edition",
       (): Promise<BuildStepResult> => runBuildEdition(),
@@ -487,20 +498,34 @@ export const wikiEditionBuild = inngest.createFunction(
       );
     }
 
-    if (failed || blockedRuns.length > 0) {
-      await step.run("notify-wiki-edition-build-receipt", () =>
-        notifyJoel({
-          runId,
-          kind: "needs_joel",
-          source: "wiki-edition-build",
-          message: buildNotification({
-            buildEdition,
-            buildStatic,
-            blockedCount: blockedRuns.length,
-          }),
-        }),
-      );
-    }
+    // One attempt per run. The step always resolves, so Inngest memoizes it and a
+    // function retry never resends; an uncertain delivery may already be in the
+    // desk's mailbox. notifyAgent records every failure in OTEL, and a notice
+    // failure must never replace the build error below.
+    const notice =
+      failed || blockedRuns.length > 0
+        ? await step.run("notify-wiki-edition-build-receipt", async (): Promise<NoticeOutcome> => {
+            try {
+              await notifyAgent({
+                to: WIKI_BUILD_DESK,
+                source: "wiki-edition-build",
+                summary: buildNoticeSummary(failed, blockedRuns.length),
+                message: buildNotification({
+                  buildEdition,
+                  buildStatic,
+                  blockedCount: blockedRuns.length,
+                }),
+              });
+              return { sent: true };
+            } catch (error) {
+              const code =
+                error instanceof NotifyAgentError || error instanceof NotifyAgentUncertainError
+                  ? error.code
+                  : "unexpected";
+              return { sent: false, code };
+            }
+          })
+        : undefined;
 
     if (!buildEdition.ok) throw new Error(buildEdition.error);
     if (buildStatic?.ok === false) throw new Error(buildStatic.error);
@@ -510,6 +535,7 @@ export const wikiEditionBuild = inngest.createFunction(
       editionId: buildEdition.editionId,
       blockedSourceRunCount: blockedRuns.length,
       sourceRunCount: sourceRuns.length,
+      ...(notice ? { notice } : {}),
     };
   },
 );

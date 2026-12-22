@@ -5,6 +5,7 @@ import * as telemetry from "../../observability/emit";
 import { __wikiEditionBuildTestUtils, wikiEditionBuild } from "./wiki-edition-build";
 
 const {
+  WIKI_BUILD_DESK,
   blockedSourceRuns,
   buildNotification,
   parseEditionBuild,
@@ -588,8 +589,8 @@ describe("wiki edition build wiring through the handler", () => {
       return answer as { stdout: string; stderr: string };
     });
     const emit = spyOn(telemetry, "emitOtelEvent").mockResolvedValue({} as never);
-    spyOn(notification, "notifyAgent").mockResolvedValue(undefined);
-    const notifyJoel = spyOn(joel, "notifyJoel").mockResolvedValue(undefined);
+    const notify = spyOn(notification, "notifyAgent").mockResolvedValue(undefined);
+    const joelNotice = spyOn(joel, "notifyJoel").mockResolvedValue(undefined);
     const steps: string[] = [];
     const ctx = {
       step: {
@@ -604,10 +605,14 @@ describe("wiki edition build wiring through the handler", () => {
       (value) => ({ ok: true as const, value }),
       (error: unknown) => ({ ok: false as const, error }),
     );
-    return { commands, steps, notifyJoel, emit, outcome };
+    expect(joelNotice).not.toHaveBeenCalled();
+    const deskNotices = notify.mock.calls
+      .map(([input]) => input)
+      .filter((input) => input.to === WIKI_BUILD_DESK);
+    return { commands, steps, deskNotices, emit, outcome };
   }
 
-  test("exit 0 without one JSON object reaches Joel's receipt and OTEL with redacted stderr", async () => {
+  test("exit 0 without one JSON object reaches the desk notice and OTEL with redacted stderr", async () => {
     const run = await runHandler({
       edition: () => ({
         stdout: "[wiki] loading private-stdout-content\n",
@@ -622,7 +627,7 @@ describe("wiki edition build wiring through the handler", () => {
     expect(run.commands).toEqual([EDITION_ARGS]);
     expect(run.steps).not.toContain("build-static");
     expect(run.outcome.ok).toBe(false);
-    const message = run.notifyJoel.mock.calls[0]?.[0].message ?? "";
+    const message = run.deskNotices[0]?.message ?? "";
     expect(message).toContain(`failed: ${expected}`);
     expect(run.emit).toHaveBeenLastCalledWith(
       expect.objectContaining({ success: false, error: expected }),
@@ -634,7 +639,7 @@ describe("wiki edition build wiring through the handler", () => {
     }
   });
 
-  test("an edition failure skips the static build and its composed error reaches Joel's receipt", async () => {
+  test("an edition failure skips the static build and its composed error reaches the desk notice", async () => {
     const run = await runHandler({
       edition: () =>
         execRejection({
@@ -648,8 +653,8 @@ describe("wiki edition build wiring through the handler", () => {
     expect(run.commands).toEqual([EDITION_ARGS]);
     expect(run.steps).not.toContain("build-static");
     expect(run.outcome.ok).toBe(false);
-    expect(run.notifyJoel).toHaveBeenCalledTimes(1);
-    expect(run.notifyJoel.mock.calls[0]?.[0].message).toContain(
+    expect(run.deskNotices).toHaveLength(1);
+    expect(run.deskNotices[0]?.message).toContain(
       "failed: build-edition: exit 1: failed: gmail quota exceeded",
     );
   });
@@ -666,10 +671,10 @@ describe("wiki edition build wiring through the handler", () => {
     expect(run.commands).toEqual([EDITION_ARGS, ["run", "build"]]);
     expect(run.steps).toContain("build-static");
     expect(run.outcome).toMatchObject({ ok: true, value: { status: "built" } });
-    expect(run.notifyJoel).not.toHaveBeenCalled();
+    expect(run.deskNotices).toEqual([]);
   });
 
-  test("a static failure's composed error reaches Joel's receipt", async () => {
+  test("a static failure's composed error reaches the desk notice", async () => {
     const run = await runHandler({
       edition: () => ({
         stdout: JSON.stringify({ state: "built", editionId: "fixture-edition" }),
@@ -679,7 +684,7 @@ describe("wiki edition build wiring through the handler", () => {
     });
     expect(run.commands).toEqual([EDITION_ARGS, ["run", "build"]]);
     expect(run.outcome.ok).toBe(false);
-    expect(run.notifyJoel.mock.calls[0]?.[0].message).toContain(
+    expect(run.deskNotices[0]?.message).toContain(
       "failed: build-static: exit 1: stderr:\nsearch-index: duplicate id foo",
     );
   });
@@ -760,112 +765,185 @@ describe("wiki edition build", () => {
     expect(result.error).not.toContain("x".repeat(1_482));
   });
 
-  test("failures go to Joel and the morning receipt goes to Rat King", async () => {
+  /** Fixed step results; successful steps are memoized the way Inngest replays a retried run. */
+  function fixtureRun(build: unknown, staticResult: unknown = build) {
     const handler = (wikiEditionBuild as unknown as { fn: (ctx: unknown) => Promise<unknown> }).fn;
+    const sends: Array<[string, unknown]> = [];
+    const steps: string[] = [];
+    const memo = new Map<string, unknown>();
+    const ctx = {
+      runId: "fixture-build-run",
+      step: {
+        run: async (id: string, fn: () => Promise<unknown>) => {
+          steps.push(id);
+          if (id === "build-edition") return build;
+          if (id === "build-static") return staticResult;
+          if (id === "compose-morning-receipt") return "fixture morning receipt";
+          if (memo.has(id)) return memo.get(id);
+          const result = await fn();
+          memo.set(id, result);
+          return result;
+        },
+        sendEvent: async (id: string, payload: unknown) => {
+          sends.push([id, payload]);
+        },
+      },
+    };
+    return { run: () => handler(ctx), sends, steps };
+  }
+
+  const failedBuild = () =>
+    buildEditionFailure({
+      stdout: JSON.stringify({
+        state: "failed",
+        error: "fixture error",
+        sourceRuns: [{ kind: "mail", status: "blocked" }],
+      }),
+    });
+  const blockedBuild = () =>
+    parseEditionBuild(
+      JSON.stringify({
+        state: "built",
+        editionId: "fixture-edition",
+        sourceRuns: [{ kind: "mail", status: "blocked" }],
+      }),
+    );
+
+  test("a failed build notifies the desk once, never Joel, and the run keeps the build error", async () => {
     const emit = spyOn(telemetry, "emitOtelEvent").mockResolvedValue({} as never);
     const notify = spyOn(notification, "notifyAgent").mockResolvedValue(undefined);
-    const notifyJoel = spyOn(joel, "notifyJoel").mockResolvedValue(undefined);
-    for (const failure of [true, false]) {
-      const build = failure
-        ? buildEditionFailure({
-            stdout: JSON.stringify({
-              state: "failed",
-              error: "fixture error",
-              sourceRuns: [{ kind: "mail", status: "blocked" }],
-            }),
-          })
-        : parseEditionBuild(
-            JSON.stringify({
-              state: "built",
-              editionId: "fixture-edition",
-              sourceRuns: [{ kind: "mail", status: "blocked" }],
-            }),
-          );
-      const sends: Array<[string, unknown]> = [];
-      const steps: string[] = [];
-      const ctx = {
-        runId: "fixture-build-run",
-        step: {
-          run: async (id: string, fn: () => Promise<unknown>) => {
-            steps.push(id);
-            if (id === "build-edition" || id === "build-static") return build;
-            if (id === "compose-morning-receipt") return "fixture morning receipt";
-            return fn();
-          },
-          sendEvent: async (id: string, payload: unknown) => {
-            sends.push([id, payload]);
-          },
-        },
-      };
-      if (failure) await expect(handler(ctx)).rejects.toThrow("failed: fixture error");
-      else await expect(handler(ctx)).resolves.toMatchObject({ status: "blocked" });
-      // A failed edition copies no source runs, so its receipt counts none.
-      expect(notifyJoel).toHaveBeenLastCalledWith({
-        runId: "fixture-build-run",
-        kind: "needs_joel",
-        source: "wiki-edition-build",
-        message: expect.stringContaining(`blocked source runs: ${failure ? 0 : 1}`),
+    const joelNotice = spyOn(joel, "notifyJoel").mockResolvedValue(undefined);
+    const fixture = fixtureRun(failedBuild());
+
+    await expect(fixture.run()).rejects.toThrow("failed: fixture error");
+    // Inngest retries the function after the build error; the notice step is memoized.
+    await expect(fixture.run()).rejects.toThrow("failed: fixture error");
+
+    expect(joelNotice).not.toHaveBeenCalled();
+    expect(notify).toHaveBeenCalledTimes(1);
+    // A failed edition copies no source runs, so its receipt counts none.
+    expect(notify).toHaveBeenLastCalledWith({
+      to: "capture-perf/capture-perf-desk",
+      source: "wiki-edition-build",
+      summary: "Wiki edition build failed",
+      message: expect.stringContaining("blocked source runs: 0"),
+    });
+    const message = notify.mock.calls[0]?.[0].message ?? "";
+    expect(message).toContain("failed: build-edition: failed: fixture error");
+    expect(message).not.toContain("mail");
+    expect(fixture.steps).toContain("notify-wiki-edition-build-receipt");
+    expect(fixture.sends).toEqual([]);
+    expect(emit).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        error: "build-edition: failed: fixture error",
+        metadata: expect.objectContaining({ buildState: "failed", failedSourceRunKinds: [] }),
+      }),
+    );
+  });
+
+  test("blocked source runs notify the desk, not quiet, and the run still resolves", async () => {
+    spyOn(telemetry, "emitOtelEvent").mockResolvedValue({} as never);
+    const notify = spyOn(notification, "notifyAgent").mockResolvedValue(undefined);
+    const joelNotice = spyOn(joel, "notifyJoel").mockResolvedValue(undefined);
+    const fixture = fixtureRun(blockedBuild());
+
+    await expect(fixture.run()).resolves.toEqual({
+      status: "blocked",
+      editionId: "fixture-edition",
+      blockedSourceRunCount: 1,
+      sourceRunCount: 1,
+      notice: { sent: true },
+    });
+    expect(joelNotice).not.toHaveBeenCalled();
+    expect(notify).toHaveBeenCalledTimes(2);
+    expect(notify).toHaveBeenCalledWith({
+      to: "switchboard/ea",
+      source: "wiki-edition-build",
+      summary: "Wiki edition built",
+      message: "fixture morning receipt",
+    });
+    expect(notify).toHaveBeenLastCalledWith({
+      to: "capture-perf/capture-perf-desk",
+      source: "wiki-edition-build",
+      summary: "Wiki edition built with 1 blocked source run",
+      message: expect.stringContaining("blocked source runs: 1"),
+    });
+    expect(notify.mock.calls.at(-1)?.[0].message).toContain("source run kinds: blocked: mail");
+  });
+
+  test("a notice failure leaves the build error as the run's error and is never resent", async () => {
+    spyOn(telemetry, "emitOtelEvent").mockResolvedValue({} as never);
+    const notify = spyOn(notification, "notifyAgent").mockResolvedValue(undefined);
+    for (const [error, code] of [
+      [new notification.NotifyAgentUncertainError("uncertain", 3), "uncertain"],
+      [new notification.NotifyAgentUncertainError("timeout"), "timeout"],
+      [new notification.NotifyAgentError("lease_held", 4), "lease_held"],
+      [new Error("fixture notice crash"), "unexpected"],
+    ] as const) {
+      notify.mockClear();
+      notify.mockRejectedValueOnce(error);
+      const failed = fixtureRun(failedBuild());
+      await expect(failed.run()).rejects.toThrow("failed: fixture error");
+      await expect(failed.run()).rejects.toThrow("failed: fixture error");
+      expect(notify).toHaveBeenCalledTimes(1);
+
+      notify.mockClear();
+      notify
+        .mockResolvedValueOnce(undefined) // morning receipt
+        .mockRejectedValueOnce(error);
+      const blocked = fixtureRun(blockedBuild());
+      await expect(blocked.run()).resolves.toMatchObject({
+        status: "blocked",
+        notice: { sent: false, code },
       });
-      if (failure) {
-        const message = notifyJoel.mock.calls.at(-1)?.[0].message ?? "";
-        expect(message).toContain("failed: build-edition: failed: fixture error");
-        expect(message).not.toContain("mail");
-      }
-      expect(steps).toContain("notify-wiki-edition-build-receipt");
-      if (failure) {
-        expect(sends).toEqual([]);
-        expect(notify).not.toHaveBeenCalled();
-        expect(emit).toHaveBeenLastCalledWith(
-          expect.objectContaining({
-            error: "build-edition: failed: fixture error",
-            metadata: expect.objectContaining({
-              buildState: "failed",
-              failedSourceRunKinds: [],
-            }),
-          }),
-        );
-      } else {
-        expect(sends.map(([id]) => id)).toEqual(["wiki-edition-built"]);
-        expect(steps).toContain("notify-morning-receipt");
-        expect(notify).toHaveBeenCalledTimes(1);
-        expect(notify).toHaveBeenLastCalledWith({
-          to: "switchboard/ea",
-          source: "wiki-edition-build",
-          summary: "Wiki edition built",
-          message: "fixture morning receipt",
-        });
-        notify.mockClear();
-      }
-      const uncertain = new notification.NotifyAgentUncertainError("uncertain", 3);
-      (failure ? notifyJoel : notify).mockRejectedValueOnce(uncertain);
-      await expect(handler(ctx)).rejects.toBe(uncertain);
+      expect(notify).toHaveBeenCalledTimes(2);
     }
   });
 
-  test("static failure details reach build telemetry and the Joel notice", async () => {
-    const handler = (wikiEditionBuild as unknown as { fn: (ctx: unknown) => Promise<unknown> }).fn;
+  test("a clean build is unchanged: morning receipt only, no desk notice", async () => {
+    spyOn(telemetry, "emitOtelEvent").mockResolvedValue({} as never);
+    const notify = spyOn(notification, "notifyAgent").mockResolvedValue(undefined);
+    const joelNotice = spyOn(joel, "notifyJoel").mockResolvedValue(undefined);
+    const fixture = fixtureRun(
+      parseEditionBuild(JSON.stringify({ state: "built", editionId: "fixture-edition" })),
+    );
+    await expect(fixture.run()).resolves.toEqual({
+      status: "built",
+      editionId: "fixture-edition",
+      blockedSourceRunCount: 0,
+      sourceRunCount: 0,
+    });
+    expect(fixture.sends.map(([id]) => id)).toEqual(["wiki-edition-built"]);
+    expect(fixture.steps).toContain("notify-morning-receipt");
+    expect(fixture.steps).not.toContain("notify-wiki-edition-build-receipt");
+    expect(joelNotice).not.toHaveBeenCalled();
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenLastCalledWith({
+      to: "switchboard/ea",
+      source: "wiki-edition-build",
+      summary: "Wiki edition built",
+      message: "fixture morning receipt",
+    });
+    const uncertain = new notification.NotifyAgentUncertainError("uncertain", 3);
+    notify.mockRejectedValueOnce(uncertain);
+    const clean = parseEditionBuild(
+      JSON.stringify({ state: "built", editionId: "fixture-edition" }),
+    );
+    await expect(fixtureRun(clean).run()).rejects.toBe(uncertain);
+  });
+
+  test("static failure details reach build telemetry and the desk notice", async () => {
     const emit = spyOn(telemetry, "emitOtelEvent").mockResolvedValue({} as never);
-    const notify = spyOn(joel, "notifyJoel").mockResolvedValue(undefined);
+    const notify = spyOn(notification, "notifyAgent").mockResolvedValue(undefined);
     const build = parseEditionBuild(
       JSON.stringify({ state: "built", editionId: "fixture-edition" }),
     );
     const failure = buildStaticFailure(
       Object.assign(new Error("Static build failed"), { stderr: "vite adapter fixture error" }),
     );
-    await expect(
-      handler({
-        step: {
-          run: async (id: string, fn: () => Promise<unknown>) => {
-            if (id === "build-edition") return build;
-            if (id === "build-static") return failure;
-            return fn();
-          },
-          sendEvent: () => {
-            throw new Error("unexpected morning send");
-          },
-        },
-      }),
-    ).rejects.toThrow("vite adapter fixture error");
+    const fixture = fixtureRun(build, failure);
+    await expect(fixture.run()).rejects.toThrow("vite adapter fixture error");
+    expect(fixture.sends).toEqual([]);
     expect(emit).toHaveBeenLastCalledWith(
       expect.objectContaining({
         error: expect.stringContaining("vite adapter fixture error"),
@@ -874,8 +952,13 @@ describe("wiki edition build", () => {
         }),
       }),
     );
+    expect(notify).toHaveBeenCalledTimes(1);
     expect(notify).toHaveBeenLastCalledWith(
-      expect.objectContaining({ message: expect.stringContaining("vite adapter fixture error") }),
+      expect.objectContaining({
+        to: "capture-perf/capture-perf-desk",
+        summary: "Wiki edition build failed",
+        message: expect.stringContaining("vite adapter fixture error"),
+      }),
     );
   });
 

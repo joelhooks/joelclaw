@@ -1,64 +1,59 @@
-import { describe, expect, mock, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { notifyJoel, redactJoelMessage } from "./notify-joel";
 
-const input = { kind: "needs_joel" as const, message: "Backup needs attention", source: "wiki-edition-build", runId: "test" };
+const input = {
+  kind: "needs_joel" as const,
+  message: "Backup needs attention",
+  source: "fixture-source",
+};
 const delivered = '{"ok":true,"status":"delivered","guid":"fixture"}';
+const previousName = process.env.RATKING_NAME;
+beforeEach(() => {
+  process.env.RATKING_NAME = "fixture/sender";
+});
+afterEach(() => {
+  if (previousName === undefined) delete process.env.RATKING_NAME;
+  else process.env.RATKING_NAME = previousName;
+});
 
 describe("notifyJoel", () => {
-  test("only a matching exit and receipt count; no replay after an ambiguous attempt", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "wiki-notice-"));
-    try {
-      for (const [i, result] of [
-        { code: 0, stdout: '{"ok":true,"status":"delivered","guid":" "}' },
-        { code: 3, stdout: delivered },
-        { code: null, stdout: "private stderr" },
-        { code: 1, stdout: '{"ok":false,"status":"not sent"}' },
-      ].entries()) {
-        const execute = mock(async () => result);
-        const page = () => notifyJoel({ ...input, runId: String(i) }, execute, dir);
-        await expect(page()).rejects.toThrow(result.code === 1 ? "not sent" : "unknown");
-        await expect(page()).rejects.toThrow("already attempted");
-        expect(execute).toHaveBeenCalledTimes(1);
-      }
-    } finally {
-      rmSync(dir, { recursive: true });
+  test("only a matching exit and receipt count as delivered", async () => {
+    for (const result of [
+      { code: 0, stdout: '{"ok":true,"status":"delivered","guid":" "}' },
+      { code: 3, stdout: delivered },
+      { code: null, stdout: "private stderr" },
+      { code: 1, stdout: '{"ok":false,"status":"not sent"}' },
+    ]) {
+      const execute = mock(async () => result);
+      await expect(notifyJoel(input, execute)).rejects.toThrow(
+        result.code === 1 ? "not sent" : "unknown",
+      );
+      expect(execute).toHaveBeenCalledTimes(1);
     }
+    await expect(
+      notifyJoel(input, async () => ({ code: 0, stdout: delivered })),
+    ).resolves.toBeUndefined();
   });
 
-  test("a proven safe refusal releases the claim for the build retry", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "wiki-notice-"));
-    try {
-      const page = mock(async () => ({
-        code: 1, stdout: '{"ok":false,"status":"not sent","safeToRetry":true}',
-      }));
-      await expect(notifyJoel(input, page, dir)).rejects.toThrow("not sent");
-      await notifyJoel(input, async () => ({ code: 0, stdout: delivered }), dir);
-      await expect(notifyJoel(input, page, dir)).rejects.toThrow("already attempted");
-      expect(page).toHaveBeenCalledTimes(1);
-    } finally {
-      rmSync(dir, { recursive: true });
-    }
+  test("refuses to send without a sender name", async () => {
+    process.env.RATKING_NAME = "off";
+    const execute = mock(async () => ({ code: 0, stdout: delivered }));
+    await expect(notifyJoel(input, execute)).rejects.toThrow("no sender");
+    expect(execute).not.toHaveBeenCalled();
   });
 
   test("signs the notice and redacts paths before dispatch", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "wiki-notice-"));
     const execute = mock(async (_args: string[]) => ({ code: 0, stdout: delivered }));
-    try {
-      await notifyJoel({
+    await notifyJoel(
+      {
         ...input,
         message: "fix the storage `/volume/private/snapshots` and C:\\private\\dump.rdb",
-      }, execute, dir);
-    } finally {
-      rmSync(dir, { recursive: true });
-    }
-    const args = execute.mock.calls[0]![0];
-    expect(args.slice(1, 5)).toEqual(["--as", "joelclaw/wiki-notices", "--kind", "needs_joel"]);
-    expect(args.at(-1)).toBe(
-      "fix the storage snapshots and dump.rdb",
+      },
+      execute,
     );
+    const args = execute.mock.calls[0]![0];
+    expect(args.slice(1, 5)).toEqual(["--as", "fixture/sender", "--kind", "needs_joel"]);
+    expect(args.at(-1)).toBe("fix the storage snapshots and dump.rdb");
     expect(redactJoelMessage("fix ~/private/storage and ../private/snapshots")).toBe(
       "fix storage and snapshots",
     );
