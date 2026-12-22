@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
+import { StepError } from "inngest";
 import * as notification from "../../lib/notify-agent";
 import * as joel from "../../lib/notify-joel";
 import * as telemetry from "../../observability/emit";
@@ -765,12 +766,15 @@ describe("wiki edition build", () => {
     expect(result.error).not.toContain("x".repeat(1_482));
   });
 
-  /** Fixed step results; successful steps are memoized the way Inngest replays a retried run. */
+  /** wikiEditionBuild has retries: 1, so each step gets two attempts. */
+  const MAX_ATTEMPTS = 2;
+
+  /** Fixed build results; other steps run with Inngest's retry and memoization semantics. */
   function fixtureRun(build: unknown, staticResult: unknown = build) {
     const handler = (wikiEditionBuild as unknown as { fn: (ctx: unknown) => Promise<unknown> }).fn;
     const sends: Array<[string, unknown]> = [];
     const steps: string[] = [];
-    const memo = new Map<string, unknown>();
+    const memo = new Map<string, { data: unknown } | { error: StepError }>();
     const ctx = {
       runId: "fixture-build-run",
       step: {
@@ -779,10 +783,25 @@ describe("wiki edition build", () => {
           if (id === "build-edition") return build;
           if (id === "build-static") return staticResult;
           if (id === "compose-morning-receipt") return "fixture morning receipt";
-          if (memo.has(id)) return memo.get(id);
-          const result = await fn();
-          memo.set(id, result);
-          return result;
+          const saved = memo.get(id);
+          if (saved && "error" in saved) throw saved.error;
+          if (saved) return saved.data;
+          // Inngest 3.54.2: a retriable step error goes back to the server for
+          // another attempt; NonRetriableError or the last attempt fails the step,
+          // which then rejects in the handler as a StepError with name and message only.
+          for (let attempt = 0; ; attempt++) {
+            try {
+              const data = await fn();
+              memo.set(id, { data });
+              return data;
+            } catch (thrown) {
+              const error = thrown as Error;
+              if (error.name !== "NonRetriableError" && attempt + 1 < MAX_ATTEMPTS) continue;
+              const failed = new StepError(id, { name: error.name, message: error.message });
+              memo.set(id, { error: failed });
+              throw failed;
+            }
+          }
         },
         sendEvent: async (id: string, payload: unknown) => {
           sends.push([id, payload]);
@@ -854,6 +873,7 @@ describe("wiki edition build", () => {
       sourceRunCount: 1,
       notice: { sent: true },
     });
+    expect(fixture.sends.map(([id]) => id)).toEqual(["wiki-edition-built"]);
     expect(joelNotice).not.toHaveBeenCalled();
     expect(notify).toHaveBeenCalledTimes(2);
     expect(notify).toHaveBeenCalledWith({
@@ -871,32 +891,86 @@ describe("wiki edition build", () => {
     expect(notify.mock.calls.at(-1)?.[0].message).toContain("source run kinds: blocked: mail");
   });
 
-  test("a notice failure leaves the build error as the run's error and is never resent", async () => {
+  /** The desk notice rejects `times` times (Infinity: always); everything else sends. */
+  function deskRejects(error: Error, times = Number.POSITIVE_INFINITY) {
+    let failures = 0;
+    return spyOn(notification, "notifyAgent").mockImplementation(async (input) => {
+      if (input.to === WIKI_BUILD_DESK && failures < times) {
+        failures++;
+        throw error;
+      }
+    });
+  }
+  const deskCalls = (notify: { mock: { calls: Array<[{ to: string }, ...unknown[]]> } }) =>
+    notify.mock.calls.filter(([input]) => input.to === WIKI_BUILD_DESK).length;
+
+  test("a definite notice failure is retried, then sent", async () => {
     spyOn(telemetry, "emitOtelEvent").mockResolvedValue({} as never);
-    const notify = spyOn(notification, "notifyAgent").mockResolvedValue(undefined);
+    const lease = new notification.NotifyAgentError("lease_held", 4);
+
+    let notify = deskRejects(lease, 1);
+    const failed = fixtureRun(failedBuild());
+    await expect(failed.run()).rejects.toThrow("failed: fixture error");
+    await expect(failed.run()).rejects.toThrow("failed: fixture error");
+    expect(deskCalls(notify)).toBe(2);
+    mock.restore();
+
+    spyOn(telemetry, "emitOtelEvent").mockResolvedValue({} as never);
+    notify = deskRejects(lease, 1);
+    await expect(fixtureRun(blockedBuild()).run()).resolves.toMatchObject({
+      status: "blocked",
+      notice: { sent: true },
+    });
+    expect(deskCalls(notify)).toBe(2);
+  });
+
+  test("a notice that keeps failing still ends the run with the build error", async () => {
     for (const [error, code] of [
-      [new notification.NotifyAgentUncertainError("uncertain", 3), "uncertain"],
-      [new notification.NotifyAgentUncertainError("timeout"), "timeout"],
       [new notification.NotifyAgentError("lease_held", 4), "lease_held"],
+      [new notification.NotifyAgentError("refused", 2), "refused"],
+      [new notification.NotifyAgentError("spawn_failed"), "spawn_failed"],
       [new Error("fixture notice crash"), "unexpected"],
     ] as const) {
-      notify.mockClear();
-      notify.mockRejectedValueOnce(error);
+      spyOn(telemetry, "emitOtelEvent").mockResolvedValue({} as never);
+      let notify = deskRejects(error);
       const failed = fixtureRun(failedBuild());
       await expect(failed.run()).rejects.toThrow("failed: fixture error");
       await expect(failed.run()).rejects.toThrow("failed: fixture error");
-      expect(notify).toHaveBeenCalledTimes(1);
+      expect(deskCalls(notify)).toBe(MAX_ATTEMPTS);
+      mock.restore();
 
-      notify.mockClear();
-      notify
-        .mockResolvedValueOnce(undefined) // morning receipt
-        .mockRejectedValueOnce(error);
-      const blocked = fixtureRun(blockedBuild());
-      await expect(blocked.run()).resolves.toMatchObject({
+      spyOn(telemetry, "emitOtelEvent").mockResolvedValue({} as never);
+      notify = deskRejects(error);
+      await expect(fixtureRun(blockedBuild()).run()).resolves.toMatchObject({
         status: "blocked",
         notice: { sent: false, code },
       });
-      expect(notify).toHaveBeenCalledTimes(2);
+      expect(deskCalls(notify)).toBe(MAX_ATTEMPTS);
+      mock.restore();
+    }
+  });
+
+  test("an uncertain notice is not resent and the run keeps the build error", async () => {
+    for (const [error, code] of [
+      [new notification.NotifyAgentUncertainError("uncertain", 3), "uncertain"],
+      [new notification.NotifyAgentUncertainError("timeout"), "timeout"],
+    ] as const) {
+      spyOn(telemetry, "emitOtelEvent").mockResolvedValue({} as never);
+      let notify = deskRejects(error);
+      const failed = fixtureRun(failedBuild());
+      await expect(failed.run()).rejects.toThrow("failed: fixture error");
+      await expect(failed.run()).rejects.toThrow("failed: fixture error");
+      expect(deskCalls(notify)).toBe(1);
+      mock.restore();
+
+      spyOn(telemetry, "emitOtelEvent").mockResolvedValue({} as never);
+      notify = deskRejects(error);
+      await expect(fixtureRun(blockedBuild()).run()).resolves.toMatchObject({
+        status: "blocked",
+        notice: { sent: false, code },
+      });
+      expect(deskCalls(notify)).toBe(1);
+      mock.restore();
     }
   });
 
@@ -929,7 +1003,12 @@ describe("wiki edition build", () => {
     const clean = parseEditionBuild(
       JSON.stringify({ state: "built", editionId: "fixture-edition" }),
     );
-    await expect(fixtureRun(clean).run()).rejects.toBe(uncertain);
+    // Unchanged: an uncertain morning receipt still fails the run, unretried.
+    const morning = fixtureRun(clean);
+    const rejection = await morning.run().catch((error: unknown) => error);
+    expect(rejection).toBeInstanceOf(StepError);
+    expect((rejection as StepError).message).toBe(uncertain.message);
+    expect(notify).toHaveBeenCalledTimes(2);
   });
 
   test("static failure details reach build telemetry and the desk notice", async () => {
