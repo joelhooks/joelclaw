@@ -3,6 +3,7 @@ import { ConvexHttpClient } from "convex/browser";
 import matter from "gray-matter";
 import { cacheLife, cacheTag } from "next/cache";
 import { api } from "@/lib/convex-api";
+import { isSearchable } from "./content-search";
 import {
   readConvexDeployKey,
   readConvexUrl,
@@ -179,6 +180,14 @@ function contentFingerprint(content: string): string {
 }
 
 export async function getAllPosts(): Promise<PostMeta[]> {
+  return readPosts("list");
+}
+
+export async function getSearchPosts() {
+  return readPosts("search");
+}
+
+async function readPosts(view: "list" | "search"): Promise<(PostMeta & { content?: string })[]> {
   "use cache";
   cacheLife("days");
   cacheTag("articles");
@@ -204,12 +213,18 @@ export async function getAllPosts(): Promise<PostMeta[]> {
 
   const docs = [...articleDocs, ...tutorialDocs, ...essayDocs, ...noteDocs];
 
+  return projectPosts(docs, view);
+}
+
+export function projectPosts(docs: unknown[], view: "list" | "search") {
   return docs
     .map((doc) => {
+      if (view === "search" && !isSearchable(doc)) return null;
       const fields = parsePostFields(asRecord(doc).fields);
       if (!fields) return null;
       if (!shouldIncludeDrafts() && fields.draft) return null;
-      return toPostMeta(fields);
+      const meta = toPostMeta(fields);
+      return view === "search" ? { ...meta, content: fields.content } : meta;
     })
     .filter((post): post is PostMeta => post !== null)
     .sort((a, b) => compareDateDesc(a.date, b.date));

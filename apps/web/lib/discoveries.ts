@@ -4,6 +4,7 @@ import matter from "gray-matter";
 import { cacheLife, cacheTag } from "next/cache";
 import path from "path";
 import { api } from "@/lib/convex-api";
+import { isSearchable } from "./content-search";
 import {
   readConvexDeployKey,
   readConvexUrl,
@@ -184,7 +185,7 @@ function sortDiscoveries(a: DiscoveryMeta, b: DiscoveryMeta): number {
   return (b._mtime ?? 0) - (a._mtime ?? 0);
 }
 
-function getAllDiscoveriesFromFilesystem(): DiscoveryMeta[] {
+function getAllDiscoveriesFromFilesystem(view: "list" | "search"): DiscoveryMeta[] {
   if (!fs.existsSync(discoveriesDir)) return [];
   const files = fs
     .readdirSync(discoveriesDir)
@@ -196,6 +197,7 @@ function getAllDiscoveriesFromFilesystem(): DiscoveryMeta[] {
       const raw = fs.readFileSync(filePath, "utf-8");
       const mtime = fs.statSync(filePath).mtimeMs;
       const { data, content } = matter(raw);
+      if (view === "search" && !isSearchable({ fields: data })) return null;
 
       const defaultSlug = slugify(filename.replace(/\.md$/, ""));
       const slug = asOptionalString(data.slug) ?? defaultSlug;
@@ -209,8 +211,10 @@ function getAllDiscoveriesFromFilesystem(): DiscoveryMeta[] {
         tags: Array.isArray(data.tags) ? data.tags.map(String) : [],
         relevance: asOptionalString(data.relevance) ?? "",
         _mtime: mtime,
+        ...(view === "search" ? { content } : {}),
       } satisfies DiscoveryMeta;
     })
+    .filter((item) => item !== null)
     .sort(sortDiscoveries);
 }
 
@@ -259,7 +263,34 @@ function getDiscoverySlugsFromFilesystem(): string[] {
     });
 }
 
+export function projectDiscoveries(docs: unknown[], view: "list" | "search") {
+  return docs
+    .map((doc) => {
+      if (view === "search" && !isSearchable(doc)) return null;
+      const record = asRecord(doc);
+      const fields = parseDiscoveryFields(
+        record.fields,
+        slugFromResourceId(record.resourceId),
+      );
+      if (!fields) return null;
+      const meta = toDiscoveryMeta(fields, asOptionalNumber(record.updatedAt));
+      if (view === "list") return meta;
+      const summary = asOptionalString(asRecord(record.fields).summary);
+      return { ...meta, content: [summary, fields.content].filter(Boolean).join(" ") };
+    })
+    .filter((entry): entry is DiscoveryMeta => entry !== null)
+    .sort(sortDiscoveries);
+}
+
 export async function getAllDiscoveries(): Promise<DiscoveryMeta[]> {
+  return readDiscoveries("list");
+}
+
+export async function getSearchDiscoveries() {
+  return readDiscoveries("search");
+}
+
+async function readDiscoveries(view: "list" | "search"): Promise<(DiscoveryMeta & { content?: string })[]> {
   "use cache";
   cacheLife("days");
   cacheTag("discoveries");
@@ -274,7 +305,7 @@ export async function getAllDiscoveries(): Promise<DiscoveryMeta[]> {
     return fallbackOrThrow({
       message:
         "CONVEX_URL or NEXT_PUBLIC_CONVEX_URL is required for discovery reads (runtime filesystem fallback disabled)",
-      fallback: getAllDiscoveriesFromFilesystem,
+      fallback: () => getAllDiscoveriesFromFilesystem(view),
     });
   }
 
@@ -287,27 +318,16 @@ export async function getAllDiscoveries(): Promise<DiscoveryMeta[]> {
     if (!Array.isArray(docs)) {
       return fallbackOrThrow({
         message: "Convex listByType returned a non-array payload for discoveries",
-        fallback: getAllDiscoveriesFromFilesystem,
+        fallback: () => getAllDiscoveriesFromFilesystem(view),
       });
     }
 
-    const discoveries = docs
-      .map((doc) => {
-        const record = asRecord(doc);
-        const fields = parseDiscoveryFields(
-          record.fields,
-          slugFromResourceId(record.resourceId),
-        );
-        if (!fields) return null;
-        return toDiscoveryMeta(fields, asOptionalNumber(record.updatedAt));
-      })
-      .filter((entry): entry is DiscoveryMeta => entry !== null)
-      .sort(sortDiscoveries);
+    const discoveries = projectDiscoveries(docs, view);
 
-    if (docs.length > 0 && discoveries.length === 0) {
+    if (view === "list" && docs.length > 0 && discoveries.length === 0) {
       return fallbackOrThrow({
         message: "Convex returned discovery docs but none passed schema parsing",
-        fallback: getAllDiscoveriesFromFilesystem,
+        fallback: () => getAllDiscoveriesFromFilesystem(view),
       });
     }
 
@@ -316,7 +336,7 @@ export async function getAllDiscoveries(): Promise<DiscoveryMeta[]> {
     return fallbackOrThrow({
       message: "Convex discovery query failed",
       error,
-      fallback: getAllDiscoveriesFromFilesystem,
+      fallback: () => getAllDiscoveriesFromFilesystem(view),
     });
   }
 }
