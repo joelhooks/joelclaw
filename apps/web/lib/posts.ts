@@ -3,7 +3,7 @@ import { ConvexHttpClient } from "convex/browser";
 import matter from "gray-matter";
 import { cacheLife, cacheTag } from "next/cache";
 import { api } from "@/lib/convex-api";
-import { isSearchable } from "./content-search";
+import { checkProjection, isSearchable } from "./content-search";
 import {
   readConvexDeployKey,
   readConvexUrl,
@@ -213,7 +213,7 @@ async function readPosts(view: "list" | "search"): Promise<(PostMeta & { content
 
   const docs = [...articleDocs, ...tutorialDocs, ...essayDocs, ...noteDocs];
 
-  return projectPosts(docs, view);
+  return checkProjection(view, docs.length, projectPosts(docs, view));
 }
 
 export function projectPosts(docs: unknown[], view: "list" | "search") {

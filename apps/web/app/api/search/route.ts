@@ -49,6 +49,7 @@ type SearchResult = {
   totalFound: number;
   collections: string[];
   authenticated: boolean;
+  unavailable?: string[];
   requestedCollection?: string;
 };
 
@@ -153,9 +154,11 @@ const PUBLIC_COLLECTION_NAMES = [...sources.keys()];
 const PRIVATE_COLLECTION_NAMES = ["vault_notes", "transcripts"];
 
 function unavailable(command: string, collection?: string) {
-  const subject = collection ? `Search in '${collection}'` : "Search";
+  const message = collection
+    ? `Search in '${collection}' isn't available on this site.`
+    : "Search is not available right now. Please try again later.";
   return NextResponse.json(
-    errorEnvelope(command, "SEARCH_UNAVAILABLE", `${subject} is not available right now. Please try again later.`),
+    errorEnvelope(command, "SEARCH_UNAVAILABLE", message),
     { status: 503 },
   );
 }
@@ -212,10 +215,6 @@ function discoveryResponse(request: NextRequest) {
       {
         command: `curl -sS "${origin}/api/search?q=kubernetes+self-hosted"`,
         description: "Running services on a personal k8s cluster (Talos + Colima)",
-      },
-      {
-        command: `curl -sS "${origin}/api/docs"`,
-        description: "Docs API — search books, PDFs, and chunked technical documents",
       },
       {
         command: `curl -sS "${origin}/feed.xml"`,
@@ -275,8 +274,11 @@ export async function GET(request: NextRequest) {
   }
 
   const limit = Math.max(1, Math.min(Number(request.nextUrl.searchParams.get("limit")) || 10, 50));
-  const hits = await searchContent(q, source ? [source] : [...sources.values()], limit);
-  if (!hits) return unavailable(command);
+  const result = await searchContent(q, requestedCollection && source
+    ? [[requestedCollection, source]]
+    : [...sources], limit);
+  if (!result) return unavailable(command);
+  const { hits } = result;
 
   const origin = request.nextUrl.origin;
   const topHit = hits[0];
@@ -286,6 +288,7 @@ export async function GET(request: NextRequest) {
     totalFound: hits.length,
     collections: [...new Set(hits.map((hit) => hit.collection))],
     authenticated: authed,
+    ...(result.unavailable.length ? { unavailable: result.unavailable } : {}),
     requestedCollection,
   };
 
@@ -300,10 +303,6 @@ export async function GET(request: NextRequest) {
       {
         command: `curl -sS "${origin}/api/search?q=${encodeURIComponent(q)}&limit=${Math.min(limit + 10, 50)}${requestedCollection ? `&collection=${encodeURIComponent(requestedCollection)}` : ""}"`,
         description: "Expand search (more results)",
-      },
-      {
-        command: `curl -sS "${origin}/api/docs/search?q=${encodeURIComponent(q)}&perPage=5"`,
-        description: "Search docs/books (chunked documents)",
       },
     ]),
   );

@@ -4,7 +4,7 @@ import matter from "gray-matter";
 import { cacheLife, cacheTag } from "next/cache";
 import path from "path";
 import { api } from "@/lib/convex-api";
-import { isSearchable } from "./content-search";
+import { checkProjection, isSearchable } from "./content-search";
 import {
   readConvexDeployKey,
   readConvexUrl,
@@ -191,7 +191,7 @@ function getAllDiscoveriesFromFilesystem(view: "list" | "search"): DiscoveryMeta
     .readdirSync(discoveriesDir)
     .filter((f) => f.endsWith(".md"));
 
-  return files
+  const items = files
     .map((filename) => {
       const filePath = path.join(discoveriesDir, filename);
       const raw = fs.readFileSync(filePath, "utf-8");
@@ -216,6 +216,7 @@ function getAllDiscoveriesFromFilesystem(view: "list" | "search"): DiscoveryMeta
     })
     .filter((item) => item !== null)
     .sort(sortDiscoveries);
+  return checkProjection(view, files.length, items);
 }
 
 function getDiscoveryFromFilesystem(slug: string) {
@@ -309,29 +310,12 @@ async function readDiscoveries(view: "list" | "search"): Promise<(DiscoveryMeta 
     });
   }
 
+  let docs: unknown;
   try {
-    const docs = await convex.query(api.contentResources.listByType, {
+    docs = await convex.query(api.contentResources.listByType, {
       type: "discovery",
       limit: 5000,
     });
-
-    if (!Array.isArray(docs)) {
-      return fallbackOrThrow({
-        message: "Convex listByType returned a non-array payload for discoveries",
-        fallback: () => getAllDiscoveriesFromFilesystem(view),
-      });
-    }
-
-    const discoveries = projectDiscoveries(docs, view);
-
-    if (view === "list" && docs.length > 0 && discoveries.length === 0) {
-      return fallbackOrThrow({
-        message: "Convex returned discovery docs but none passed schema parsing",
-        fallback: () => getAllDiscoveriesFromFilesystem(view),
-      });
-    }
-
-    return discoveries;
   } catch (error) {
     return fallbackOrThrow({
       message: "Convex discovery query failed",
@@ -339,6 +323,24 @@ async function readDiscoveries(view: "list" | "search"): Promise<(DiscoveryMeta 
       fallback: () => getAllDiscoveriesFromFilesystem(view),
     });
   }
+
+  if (!Array.isArray(docs)) {
+    return fallbackOrThrow({
+      message: "Convex listByType returned a non-array payload for discoveries",
+      fallback: () => getAllDiscoveriesFromFilesystem(view),
+    });
+  }
+
+  const discoveries = projectDiscoveries(docs, view);
+
+  if (view === "list" && docs.length > 0 && discoveries.length === 0) {
+    return fallbackOrThrow({
+      message: "Convex returned discovery docs but none passed schema parsing",
+      fallback: () => getAllDiscoveriesFromFilesystem(view),
+    });
+  }
+
+  return checkProjection(view, docs.length, discoveries);
 }
 
 export async function getDiscovery(slug: string) {

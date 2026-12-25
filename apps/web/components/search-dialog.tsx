@@ -109,7 +109,7 @@ export function SearchDialog() {
   const [results, setResults] = useState<SearchResult[]>([]);
   const [activeIndex, setActiveIndex] = useState(0);
   const [loading, setLoading] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [message, setMessage] = useState("");
   const [totalFound, setTotalFound] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const resultsRef = useRef<HTMLDivElement>(null);
@@ -149,7 +149,7 @@ export function SearchDialog() {
     if (!open) {
       abortRef.current?.abort();
       setLoading(false);
-      setFailed(false);
+      setMessage("");
       setQuery("");
       setResults([]);
       setActiveIndex(0);
@@ -159,7 +159,7 @@ export function SearchDialog() {
 
   const handleSearch = useCallback(async (value: string) => {
     abortRef.current?.abort();
-    setFailed(false);
+    setMessage("");
     setQuery(value);
     setActiveIndex(0);
 
@@ -174,11 +174,13 @@ export function SearchDialog() {
     abortRef.current = controller;
 
     setLoading(true);
+    let failureMessage = "Search is unavailable right now. Please try again later.";
     try {
       const resp = await fetch(
         `/api/search?q=${encodeURIComponent(value)}`,
         { signal: controller.signal }
       );
+      if (resp.status === 429) failureMessage = "Too many searches. Wait a moment and try again.";
       if (!resp.ok) throw new Error("Search failed");
       const data = await resp.json();
       if (controller.signal.aborted) return;
@@ -194,11 +196,14 @@ export function SearchDialog() {
           collection: h.collection,
         }));
 
+      if (!mapped.length && r.unavailable?.length) {
+        setMessage("Search is partly unavailable. Please try again later.");
+      }
       setResults(mapped);
       setTotalFound(r.totalFound || 0);
     } catch {
       if (!controller.signal.aborted) {
-        setFailed(true);
+        setMessage(failureMessage);
         setResults([]);
         setTotalFound(0);
       }
@@ -364,8 +369,8 @@ export function SearchDialog() {
                   </div>
                 ) : (
                   <div className="py-12 text-center text-sm text-neutral-500">
-                    {failed ? (
-                      <span role="alert">Search is unavailable right now. Please try again later.</span>
+                    {message ? (
+                      <span role="alert">{message}</span>
                     ) : (
                       <>No results for &ldquo;{query}&rdquo;</>
                     )}

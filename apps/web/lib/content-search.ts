@@ -32,6 +32,14 @@ export function isSearchable(record: unknown): boolean {
   return isRecord(record) && isListed(record) && isRecord(record.fields) && isListed(record.fields);
 }
 
+// Run inside the cached reader so a rejected batch can't become a cached empty index.
+export function checkProjection<T>(view: "list" | "search", inputCount: number, items: T[]): T[] {
+  if (view === "search" && inputCount > 0 && items.length === 0) {
+    throw new Error("No records passed search projection");
+  }
+  return items;
+}
+
 function normalize(value: string): string {
   return value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 }
@@ -42,10 +50,11 @@ export function matchDocuments(query: string, documents: SearchDocument[], limit
 
   const hits: SearchHit[] = [];
   for (const { tags, content, ...hit } of documents) {
-    const title = normalize(hit.title);
-    const text = normalize([hit.snippet, tags?.join(" "), content].join(" "));
-    if (!words.every((word) => title.includes(word) || text.includes(word))) continue;
-    const titleMatches = words.filter((word) => title.includes(word)).length;
+    // Normalization makes spaces the only word boundaries, including the first.
+    const title = " " + normalize(hit.title);
+    const text = " " + normalize([hit.snippet, tags?.join(" "), content].join(" "));
+    if (!words.every((word) => title.includes(" " + word) || text.includes(" " + word))) continue;
+    const titleMatches = words.filter((word) => title.includes(" " + word)).length;
     hits.push({
       ...hit,
       snippet: (hit.snippet || content || "").slice(0, 400),
@@ -57,20 +66,29 @@ export function matchDocuments(query: string, documents: SearchDocument[], limit
 
 export type SearchSource = () => Promise<SearchDocument[]>;
 
-export async function searchContent(query: string, sources: SearchSource[], limit: number) {
-  const perCollection = Math.max(3, Math.ceil(limit / sources.length));
-  const results = await Promise.allSettled(sources.map(async (load) =>
-    matchDocuments(query, await load(), perCollection),
-  ));
-  if (results.every((result) => result.status === "rejected")) return null;
+export async function searchContent(query: string, sources: [string, SearchSource][], limit: number) {
+  const results = await Promise.all(sources.map(async ([name, load]) => {
+    try {
+      return { name, hits: matchDocuments(query, await load(), limit) };
+    } catch (error) {
+      console.error("Search source unavailable:", name, error);
+      return { name, hits: null };
+    }
+  }));
 
+  const unavailable: string[] = [];
   const seen = new Map<string, SearchHit>();
   for (const result of results) {
-    if (result.status === "rejected") continue;
-    for (const hit of result.value) {
+    if (!result.hits) {
+      unavailable.push(result.name);
+      continue;
+    }
+    for (const hit of result.hits) {
       const existing = seen.get(hit.url);
       if (!existing || hit.score > existing.score) seen.set(hit.url, hit);
     }
   }
-  return [...seen.values()].sort((a, b) => b.score - a.score).slice(0, limit);
+  if (unavailable.length === sources.length) return null;
+  const hits = [...seen.values()].sort((a, b) => b.score - a.score).slice(0, limit);
+  return { hits, unavailable };
 }
