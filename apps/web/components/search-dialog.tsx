@@ -109,6 +109,7 @@ export function SearchDialog() {
   const [results, setResults] = useState<SearchResult[]>([]);
   const [activeIndex, setActiveIndex] = useState(0);
   const [loading, setLoading] = useState(false);
+  const [message, setMessage] = useState("");
   const [totalFound, setTotalFound] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const resultsRef = useRef<HTMLDivElement>(null);
@@ -146,6 +147,9 @@ export function SearchDialog() {
   // Reset on close
   useEffect(() => {
     if (!open) {
+      abortRef.current?.abort();
+      setLoading(false);
+      setMessage("");
       setQuery("");
       setResults([]);
       setActiveIndex(0);
@@ -153,30 +157,34 @@ export function SearchDialog() {
     }
   }, [open]);
 
-  // Typesense search via /api/search
   const handleSearch = useCallback(async (value: string) => {
+    abortRef.current?.abort();
+    setMessage("");
     setQuery(value);
     setActiveIndex(0);
 
     if (!value.trim()) {
+      setLoading(false);
       setResults([]);
       setTotalFound(0);
       return;
     }
 
-    // Cancel previous in-flight request
-    abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
 
     setLoading(true);
+    let failureMessage = "Search is unavailable right now. Please try again later.";
     try {
       const resp = await fetch(
         `/api/search?q=${encodeURIComponent(value)}`,
         { signal: controller.signal }
       );
+      if (resp.status === 429) failureMessage = "Too many searches. Wait a moment and try again.";
       if (!resp.ok) throw new Error("Search failed");
       const data = await resp.json();
+      if (controller.signal.aborted) return;
+      if (data.ok === false) throw new Error("Search failed");
 
       const r = data.result || data; // HATEOAS envelope or legacy
       const mapped: SearchResult[] = (r.hits || [])
@@ -188,15 +196,19 @@ export function SearchDialog() {
           collection: h.collection,
         }));
 
+      if (!mapped.length && r.unavailable?.length) {
+        setMessage("Search is partly unavailable. Please try again later.");
+      }
       setResults(mapped);
       setTotalFound(r.totalFound || 0);
-    } catch (e: any) {
-      if (e.name !== "AbortError") {
+    } catch {
+      if (!controller.signal.aborted) {
+        setMessage(failureMessage);
         setResults([]);
         setTotalFound(0);
       }
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
   }, []);
 
@@ -285,8 +297,7 @@ export function SearchDialog() {
               {query && (
                 <button
                   onClick={() => {
-                    setQuery("");
-                    setResults([]);
+                    handleSearch("");
                     inputRef.current?.focus();
                   }}
                   className="text-neutral-500 hover:text-neutral-300 transition-colors"
@@ -327,10 +338,9 @@ export function SearchDialog() {
                               {result.excerpt && (
                                 <p
                                   className="mt-1 text-xs text-neutral-400 leading-relaxed line-clamp-2 search-excerpt"
-                                  dangerouslySetInnerHTML={{
-                                    __html: result.excerpt,
-                                  }}
-                                />
+                                >
+                                  {result.excerpt}
+                                </p>
                               )}
                             </div>
                           </button>
@@ -359,7 +369,11 @@ export function SearchDialog() {
                   </div>
                 ) : (
                   <div className="py-12 text-center text-sm text-neutral-500">
-                    No results for &ldquo;{query}&rdquo;
+                    {message ? (
+                      <span role="alert">{message}</span>
+                    ) : (
+                      <>No results for &ldquo;{query}&rdquo;</>
+                    )}
                   </div>
                 )}
               </div>

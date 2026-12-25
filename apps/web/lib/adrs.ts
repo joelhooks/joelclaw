@@ -6,6 +6,7 @@ import {
   toAdrRouteSlug,
 } from "@/lib/adr-route";
 import { api } from "@/lib/convex-api";
+import { checkProjection, isSearchable } from "./content-search";
 import {
   readConvexDeployKey,
   readConvexUrl,
@@ -324,6 +325,14 @@ async function resolveCanonicalAdrSlug(slug: string): Promise<string> {
 }
 
 export async function getAllAdrs(): Promise<AdrMeta[]> {
+  return readAdrs("list");
+}
+
+export async function getSearchAdrs() {
+  return readAdrs("search");
+}
+
+async function readAdrs(view: "list" | "search"): Promise<AdrMeta[]> {
   "use cache";
   cacheLife("days");
   cacheTag("adrs");
@@ -340,7 +349,8 @@ export async function getAllAdrs(): Promise<AdrMeta[]> {
     throw new Error("Convex listByType returned a non-array payload for ADRs");
   }
 
-  return normalizeAdrList(docs);
+  const items = normalizeAdrList(view === "search" ? docs.filter(isSearchable) : docs);
+  return checkProjection(view, docs.length, items);
 }
 
 export async function getAdr(slug: string) {
