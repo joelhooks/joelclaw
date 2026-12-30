@@ -46,6 +46,19 @@ def test_greeting(monkeypatch, caplog, tmp_path, path, heard, opens, opener, end
         session_options = {}
         face = not path.startswith("sip")
         heard_on_bridge = face and heard == "speech"
+        chime = face and heard == "chime"
+        chime_audio = asyncio.Queue()
+
+        class BridgeAudio:
+            async def __aiter__(self):
+                while True:
+                    yield m.rtc.AudioFrameEvent(await chime_audio.get())
+
+            async def aclose(self):
+                pass
+
+        raw_audio = Mock(return_value=BridgeAudio())
+        monkeypatch.setattr(m.rtc.AudioStream, "from_participant", raw_audio)
         caller = m.FACETIME_GUEST_CALLER if path == "guest" else JOEL_EMAIL
         participant = SimpleNamespace(
             sid="bridge-sid", identity=IDENT, kind=m.rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD,
@@ -78,7 +91,7 @@ def test_greeting(monkeypatch, caplog, tmp_path, path, heard, opens, opener, end
             shutdown=lambda *, reason: shutdowns.append(reason), add_shutdown_callback=Mock(),
             delete_room=AsyncMock(side_effect=lambda: hangups.append(True)),
         )
-        cfg = {"facetime": {"joel_handles": [JOEL_EMAIL], "listen_timeout_s": 1 if opens else 0.15},
+        cfg = {"facetime": {"joel_handles": [JOEL_EMAIL], "listen_timeout_s": 10 if opens else 1},
                "security": {"allowed_callers": [JOEL_NUMBER]}}
         monkeypatch.setattr(m, "load_config", lambda: cfg)
         soft_cap_s, hard_cap_s = 0.10, 0.45
@@ -120,7 +133,7 @@ def test_greeting(monkeypatch, caplog, tmp_path, path, heard, opens, opener, end
             usage = stt.RecognitionUsage(audio_duration=1.0) if event_kind == kind.RECOGNITION_USAGE else None
             consumed = asyncio.Event()
             incoming.put_nowait((stt.SpeechEvent(type=event_kind, alternatives=alternatives, recognition_usage=usage), consumed))
-            await asyncio.wait_for(consumed.wait(), 0.5)
+            await asyncio.wait_for(consumed.wait(), 5)
 
         class FakeSession:
             def __init__(self, *, turn_handling, **_):
@@ -154,7 +167,8 @@ def test_greeting(monkeypatch, caplog, tmp_path, path, heard, opens, opener, end
                 greeting.set()
                 return SimpleNamespace(wait_for_playout=AsyncMock())
 
-            def generate_reply(self, *, user_input):
+            def generate_reply(self, *, user_input, allow_interruptions=True):
+                assert allow_interruptions is not face
                 spoken.append(("generate", user_input))
                 greeting.set()
 
@@ -163,10 +177,10 @@ def test_greeting(monkeypatch, caplog, tmp_path, path, heard, opens, opener, end
         gate = None
         call = asyncio.create_task(m.entrypoint(ctx))
         try:
-            await asyncio.wait_for(started.wait(), 0.5)
+            await asyncio.wait_for(started.wait(), 5)
             if heard_on_bridge:
                 # The Mini heard the opener. No new transcript is needed after startup.
-                await asyncio.wait_for(greeting.wait(), 0.5)
+                await asyncio.wait_for(greeting.wait(), 5)
                 assert "FaceTime greeting held until caller speech" not in caplog.text
             elif face:
                 assert not spoken
@@ -182,9 +196,17 @@ def test_greeting(monkeypatch, caplog, tmp_path, path, heard, opens, opener, end
                     await input_event(kind.START_OF_SPEECH)
                     first = kind.FINAL_TRANSCRIPT if path.startswith("locked") else kind.INTERIM_TRANSCRIPT
                     await input_event(first, "Hello, test phrase?")
-                    # Greeting starts without waiting for the first utterance's endpoint.
-                    await asyncio.wait_for(greeting.wait(), 0.5)
-                assert caplog.text.count("FaceTime greeting held until caller speech") == 1
+                    if chime:
+                        assert not spoken  # A chime join waits for quiet, even with a word.
+                        frame = m.rtc.AudioFrame(
+                            data=bytes(640), sample_rate=16_000, num_channels=1, samples_per_channel=320,
+                        )
+                        for _ in range(150):
+                            chime_audio.put_nowait(frame)
+                    # Greeting doesn't also wait for the STT endpoint.
+                    await asyncio.wait_for(greeting.wait(), 5)
+                held = "FaceTime greeting held for quiet after chime" if chime else "FaceTime greeting held until caller speech"
+                assert caplog.text.count(held) == 1
                 assert "test phrase" not in caplog.text
             if face:
                 if ending == "late-final":
@@ -223,14 +245,16 @@ def test_greeting(monkeypatch, caplog, tmp_path, path, heard, opens, opener, end
                     ]
             assert session_options["preemptive_generation"]["enabled"] is True
             if not opens:
-                await asyncio.wait_for(call, 0.5)
+                await asyncio.wait_for(call, 5)
                 assert len(shutdowns) == 1
-                assert caplog.text.count("FaceTime no caller speech in 0.15 s, leaving") == 1
+                missing = "quiet or caller speech after chime" if chime else "caller speech"
+                assert caplog.text.count(f"FaceTime no {missing} in 1 s, leaving") == 1
                 assert "FaceTime caller spoke" not in caplog.text
                 assert not spoken and not hangups and not spawn.called
+                assert raw_audio.called is chime
                 return
 
-            await asyncio.wait_for(greeting.wait(), 0.5)
+            await asyncio.wait_for(greeting.wait(), 5)
             assert len(spoken) == 1
             mode, prompt = spoken[0]
             assert opener in prompt
@@ -239,8 +263,12 @@ def test_greeting(monkeypatch, caplog, tmp_path, path, heard, opens, opener, end
             if heard_on_bridge:
                 assert caplog.text.count("FaceTime bridge heard caller speech; greeting at join") == 1
                 assert "FaceTime caller spoke after" not in caplog.text
+            elif chime:
+                assert caplog.text.count("FaceTime chime followed by 3 s of quiet; greeting") == 1
+                assert raw_audio.call_args.kwargs["participant"] is participant
             elif face:
                 assert caplog.text.count("FaceTime caller spoke after") == 1
+                raw_audio.assert_not_called()
             else:
                 assert "FaceTime greeting" not in caplog.text
         finally:
