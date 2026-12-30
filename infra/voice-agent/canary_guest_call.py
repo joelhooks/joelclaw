@@ -1,4 +1,4 @@
-"""Answered guest-call canary: dial our own Telnyx number as a guest call and prove the agent speaks.
+"""Answered guest-call canary: verify the agent speaks and hears our synthetic reply.
 
 Run it through canary-guest-call.sh, which leases the credentials. Off by default: without
 --place-call it only prints the plan. It never takes a number: the destination is always our
@@ -9,10 +9,10 @@ How it proves speech: it dials into a fresh call-outbound-guest-canary-* room (t
 in main.py), joins that room as a hidden listener, and waits for audio with real energy on the
 agent participant's track. Text the agent publishes on lk.transcription is kept as a second
 witness. It reports the worker host the agent tagged itself with (joelclaw.worker_host) and the
-agent identity (agent-<job id>, greppable in that worker's log), then deletes the room, which
-hangs up both legs.
+agent identity (agent-<job id>, greppable in that worker's log). It waits for a matching
+SIP caller final before deleting the room. The executor checks the worker's save separately.
 
-Exit codes: 0 the agent spoke; 1 it did not (or the call never connected); 2 bad setup.
+Exit codes: 0 both speech checks passed; 1 a check failed; 2 bad setup.
 """
 
 from __future__ import annotations
@@ -23,23 +23,35 @@ import asyncio
 import json
 import math
 import os
+import re
 import sys
 import time
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+from guest_canary_contract import CANARY_CALLER_REPLY, CANARY_GUEST_OPENER, CanaryLine
+
+if TYPE_CHECKING:
+    from livekit import rtc
 
 ROOM_PREFIX = "call-outbound-guest-canary-"
 OUTBOUND_TRUNK_ID = "ST_KAQ9ZS6xW6Fo"
 WORKER_HOST_ATTRIBUTE = "joelclaw.worker_host"
 TRANSCRIPTION_TOPIC = "lk.transcription"
+SIP_IDENTITY = "guest"
 CANARY_SPEC = {
     "guest_name": "Canary",
     "guest_topic": "canary",
-    "guest_opener": "Hi, this is ShitRat's guest call canary checking the line.",
+    "guest_opener": CANARY_GUEST_OPENER,
     "guest_voicemail": "This is ShitRat's guest call canary. Goodbye.",
 }
 SPEECH_RMS = 300.0          # int16 RMS; silence and comfort noise sit far below
 SPEECH_MIN_S = 0.3          # this much voiced audio counts as the agent speaking
 DEFAULT_TIMEOUT_S = 75.0
+CALLER_TURN_TIMEOUT_S = 20.0
+# A raw STT final can precede LiveKit's turn commit. Allow the guest's 2.5 s
+# endpointing window before deletion; the worker journal proves the save.
+CALLER_TURN_COMMIT_GRACE_S = 3.0
 MAX_CALL_S = 120
 
 
@@ -53,7 +65,7 @@ def build_request(own_number: str, room: str) -> dict:
         "sip_trunk_id": OUTBOUND_TRUNK_ID,
         "sip_call_to": own_number,
         "room_name": room,
-        "participant_identity": "guest",
+        "participant_identity": SIP_IDENTITY,
         "participant_name": CANARY_SPEC["guest_name"],
         "participant_attributes": dict(CANARY_SPEC),
         "wait_until_answered": False,
@@ -98,23 +110,54 @@ class Observation:
     worker_host: str = ""
     meter: SpeechMeter = field(default_factory=SpeechMeter)
     agent_text: list[str] = field(default_factory=list)
+    caller_turn_heard: bool = False
     error: str = ""
 
     def verdict(self) -> dict:
         spoke = self.meter.spoke
         first = self.meter.first_voiced_at
         return {
-            "result": "pass" if spoke else "fail",
+            "result": "pass" if spoke and self.caller_turn_heard and not self.error else "fail",
+            "first_audio_result": "pass" if spoke else "fail",
+            "caller_turn_heard": self.caller_turn_heard,
             "room": self.room,
             "answered": self.answered,
             "agent_identity": self.agent_identity or None,
             "worker_host": self.worker_host or None,
+            "outbound_action_log_regex": rf"Guest outbound action=(opener|voicemail|hangup) room={re.escape(self.room)}( |$)",
             "agent_spoke": spoke,
             "voiced_s": round(self.meter.voiced_s, 2),
             "first_speech_after_s": round(first - self.started_at, 2) if first else None,
             "agent_text": " ".join(self.agent_text)[:300] or None,
             "error": self.error or None,
         }
+
+
+def is_caller_final(participant: rtc.RemoteParticipant | None, attributes: dict[str, str]) -> bool:
+    from livekit import rtc
+
+    if (participant is None or participant.identity != SIP_IDENTITY
+            or participant.kind != rtc.ParticipantKind.PARTICIPANT_KIND_SIP
+            or attributes.get("lk.transcription_final") != "true"):
+        return False
+    publication = participant.track_publications.get(attributes.get("lk.transcribed_track_id", ""))
+    return publication is not None and publication.kind == rtc.TrackKind.KIND_AUDIO
+
+
+async def wait_for_call_proof(
+    obs: Observation, heard_audio: asyncio.Event, heard_caller_turn: asyncio.Event, first_audio_timeout_s: float,
+) -> None:
+    try:
+        await asyncio.wait_for(heard_audio.wait(), timeout=first_audio_timeout_s)
+    except TimeoutError:
+        obs.error = "no agent speech before timeout"
+        return
+    try:
+        await asyncio.wait_for(heard_caller_turn.wait(), timeout=CALLER_TURN_TIMEOUT_S)
+    except TimeoutError:
+        obs.error = "no matching SIP caller final before timeout"
+        return
+    await asyncio.sleep(CALLER_TURN_COMMIT_GRACE_S)
 
 
 async def run(own_number: str, timeout_s: float) -> dict:
@@ -127,6 +170,8 @@ async def run(own_number: str, timeout_s: float) -> dict:
     lkapi = api.LiveKitAPI(url, os.environ["LIVEKIT_API_KEY"], os.environ["LIVEKIT_API_SECRET"])
     room = rtc.Room()
     spoke = asyncio.Event()
+    heard_caller_turn = asyncio.Event()
+    caller_finals: asyncio.Queue[rtc.TextStreamReader] = asyncio.Queue()
     tasks: set[asyncio.Task] = set()
 
     def note_agent(participant: rtc.RemoteParticipant) -> None:
@@ -135,7 +180,7 @@ async def run(own_number: str, timeout_s: float) -> dict:
             obs.worker_host = participant.attributes.get(WORKER_HOST_ATTRIBUTE, obs.worker_host)
 
     def note_guest(participant: rtc.RemoteParticipant) -> None:
-        if participant.identity == "guest" and participant.attributes.get("sip.callStatus") == "active":
+        if participant.identity == SIP_IDENTITY and participant.attributes.get("sip.callStatus") == "active":
             obs.answered = True
 
     async def listen(track: rtc.RemoteAudioTrack) -> None:
@@ -146,9 +191,26 @@ async def run(own_number: str, timeout_s: float) -> dict:
             if obs.meter.add(frame_rms(frame.data), duration, time.monotonic()):
                 spoke.set()
 
-    async def read_text(reader: rtc.TextStreamReader, identity: str) -> None:
-        text = await reader.read_all()
-        if identity.startswith("agent-") and text.strip():
+    async def read_caller_finals() -> None:
+        reply = CanaryLine(CANARY_CALLER_REPLY)
+        while not heard_caller_turn.is_set():
+            # Read streams in header order, not read_all completion order.
+            reader = await caller_finals.get()
+            try:
+                text = await reader.read_all()
+            except rtc.StreamError:
+                reply.reset()  # Do not stitch words across an incomplete final.
+                continue
+            if reply.add_final(text):
+                obs.caller_turn_heard = True
+                heard_caller_turn.set()
+
+    async def read_agent_text(reader: rtc.TextStreamReader) -> None:
+        try:
+            text = await reader.read_all()
+        except rtc.StreamError:
+            return
+        if text.strip():
             obs.agent_text.append(text.strip())
 
     @room.on("participant_connected")
@@ -170,12 +232,18 @@ async def run(own_number: str, timeout_s: float) -> dict:
             tasks.add(task)
 
     def _text(reader: rtc.TextStreamReader, identity: str) -> None:
-        task = asyncio.ensure_future(read_text(reader, identity))
-        tasks.add(task)
+        # Accept caller finals only from the SIP participant's audio track.
+        if identity.startswith("agent-"):
+            tasks.add(asyncio.create_task(read_agent_text(reader)))
+        elif not heard_caller_turn.is_set() and is_caller_final(
+            room.remote_participants.get(identity), reader.info.attributes or {},
+        ):
+            caller_finals.put_nowait(reader)
 
     room.register_text_stream_handler(TRANSCRIPTION_TOPIC, _text)
 
     try:
+        tasks.add(asyncio.create_task(read_caller_finals()))
         req = build_request(own_number, room_name)
         await lkapi.sip.create_sip_participant(api.CreateSIPParticipantRequest(
             sip_trunk_id=req["sip_trunk_id"],
@@ -202,11 +270,7 @@ async def run(own_number: str, timeout_s: float) -> dict:
         for participant in room.remote_participants.values():
             note_agent(participant)
             note_guest(participant)
-        try:
-            await asyncio.wait_for(spoke.wait(), timeout=timeout_s)
-            await asyncio.sleep(1.0)  # let the transcription text catch up
-        except asyncio.TimeoutError:
-            obs.error = f"no agent speech within {timeout_s:.0f}s"
+        await wait_for_call_proof(obs, spoke, heard_caller_turn, timeout_s)
     except Exception as error:  # report, never crash without a verdict
         obs.error = f"{type(error).__name__}: {str(error)[:200]}"
     finally:
@@ -215,10 +279,11 @@ async def run(own_number: str, timeout_s: float) -> dict:
             note_guest(participant)
         for task in tasks:
             task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         try:
             await lkapi.room.delete_room(api.DeleteRoomRequest(room=room_name))
-        except Exception:
-            pass
+        except Exception as error:
+            obs.error = obs.error or f"could not delete canary room: {type(error).__name__}"
         try:
             await room.disconnect()
         except Exception:
@@ -248,8 +313,9 @@ def main() -> int:
         return 2
     if not args.place_call:
         print("plan: dial our own line as a guest call into a "
-              f"{ROOM_PREFIX}<ts> room, listen hidden for up to {args.timeout:.0f}s, "
-              "then delete the room. Add --place-call to run it.")
+              f"{ROOM_PREFIX}<ts> room, listen hidden for up to {args.timeout:.0f}s for agent audio "
+              f"and {CALLER_TURN_TIMEOUT_S:.0f}s for the SIP caller final, then delete the room. "
+              "Add --place-call to run it.")
         return 2
 
     verdict = asyncio.run(run(own_number, args.timeout))
